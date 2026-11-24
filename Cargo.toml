@@ -1,0 +1,19 @@
+[package]
+name = "mymd"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust Markdown viewer and editor with side-by-side preview, drag-and-drop, IntelliSense hints, zoom, and theme system"
+
+[dependencies]
+eframe = "0.37"
+egui = "0.37"
+egui_extras = { version = "0.37", features = ["all_loaders"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+
+[dev-dependencies]
+tempfile = "3"
