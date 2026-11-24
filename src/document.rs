@@ -1,6 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::model::{DocumentStats, HeadingAnchor};
+use crate::model::{slugify_heading, DocumentStats, HeadingAnchor};
 
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -25,27 +26,62 @@ impl Document {
     }
 
     pub fn new_welcome() -> Self {
-        Self::new_empty()
+        let content = WELCOME_MARKDOWN.to_owned();
+        let headings = extract_headings(&content);
+        let stats = compute_stats(&content);
+        Self {
+            path: None,
+            saved_content: content.clone(),
+            content,
+            revision: 1,
+            headings,
+            stats,
+        }
     }
 
-    pub fn open(_path: PathBuf) -> Result<Self, String> {
-        todo!("Implemented by Stage 1 Delegate 1")
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        let bytes = std::fs::read(&path)
+            .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
+        let raw = String::from_utf8(bytes)
+            .map_err(|err| format!("File '{}' is not valid UTF-8: {err}", path.display()))?;
+        let content = raw.replace("\r\n", "\n");
+        let headings = extract_headings(&content);
+        let stats = compute_stats(&content);
+        Ok(Self {
+            path: Some(path),
+            saved_content: content.clone(),
+            content,
+            revision: 1,
+            headings,
+            stats,
+        })
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        todo!("Implemented by Stage 1 Delegate 1")
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| "Document has no file path; use Save As instead.".to_owned())?;
+        self.save_as(path)
     }
 
-    pub fn save_as(&mut self, _path: PathBuf) -> Result<(), String> {
-        todo!("Implemented by Stage 1 Delegate 1")
+    pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+        std::fs::write(&path, self.content.as_bytes())
+            .map_err(|err| format!("Failed to write '{}': {err}", path.display()))?;
+        self.path = Some(path);
+        self.saved_content = self.content.clone();
+        Ok(())
     }
 
-    pub fn set_content(&mut self, _content: String) {
-        todo!("Implemented by Stage 1 Delegate 1")
+    pub fn set_content(&mut self, content: String) {
+        self.content = content;
+        self.mark_modified();
     }
 
     pub fn mark_modified(&mut self) {
-        todo!("Implemented by Stage 1 Delegate 1")
+        self.headings = extract_headings(&self.content);
+        self.stats = compute_stats(&self.content);
+        self.revision = self.revision.saturating_add(1);
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -64,15 +100,487 @@ impl Document {
         self.path.as_deref().and_then(Path::parent)
     }
 
-    pub fn toggle_task_at_byte(&mut self, _byte_offset: usize) -> bool {
-        todo!("Implemented by Stage 1 Delegate 1")
+    /// Toggle a Markdown task list checkbox (`[ ]` <-> `[x]`/`[X]`) on the line containing `byte_offset`.
+    pub fn toggle_task_at_byte(&mut self, byte_offset: usize) -> bool {
+        if self.content.is_empty() {
+            return false;
+        }
+
+        let mut offset = byte_offset.min(self.content.len());
+        while offset > 0 && !self.content.is_char_boundary(offset) {
+            offset -= 1;
+        }
+
+        let line_start = self.content[..offset]
+            .rfind('\n')
+            .map_or(0, |idx| idx + 1);
+        let line_end = self.content[offset..]
+            .find('\n')
+            .map_or(self.content.len(), |idx| offset + idx);
+        let line = &self.content[line_start..line_end];
+
+        let marker_rel = find_direct_marker_around(line, offset - line_start)
+            .or_else(|| find_task_marker_in_line(line));
+
+        let Some(rel_idx) = marker_rel else {
+            return false;
+        };
+
+        let abs_idx = line_start + rel_idx;
+        let replacement = match &self.content[abs_idx..abs_idx + 3] {
+            "[ ]" => "x",
+            "[x]" | "[X]" => " ",
+            _ => return false,
+        };
+
+        self.content
+            .replace_range(abs_idx + 1..abs_idx + 2, replacement);
+        self.mark_modified();
+        true
     }
 }
 
-pub fn extract_headings(_text: &str) -> Vec<HeadingAnchor> {
-    Vec::new()
+fn find_direct_marker_around(line: &str, rel_offset: usize) -> Option<usize> {
+    for delta in 0..=2usize {
+        if let Some(start) = rel_offset.checked_sub(delta) {
+            if start + 3 <= line.len() && line.is_char_boundary(start) && line.is_char_boundary(start + 3) {
+                let slice = &line[start..start + 3];
+                if matches!(slice, "[ ]" | "[x]" | "[X]") {
+                    return Some(start);
+                }
+            }
+        }
+    }
+    None
 }
 
-pub fn compute_stats(_text: &str) -> DocumentStats {
-    DocumentStats::default()
+fn find_task_marker_in_line(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    // Skip optional indentation and blockquote `>` prefixes.
+    loop {
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'>' {
+            i += 1;
+            if i < len && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Match list item marker: `-`, `*`, `+`, or `<digits>.` / `<digits>)`.
+    if i >= len {
+        return None;
+    }
+    if matches!(bytes[i], b'-' | b'*' | b'+') {
+        i += 1;
+    } else if bytes[i].is_ascii_digit() {
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < len && matches!(bytes[i], b'.' | b')') {
+            i += 1;
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    // Require at least one space or tab after the list marker.
+    let ws_start = i;
+    while i < len && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == ws_start {
+        return None;
+    }
+
+    if i + 3 <= len {
+        let marker = &line[i..i + 3];
+        if matches!(marker, "[ ]" | "[x]" | "[X]") {
+            let after = i + 3;
+            if after == len || matches!(bytes[after], b' ' | b'\t' | b'\r') {
+                return Some(i);
+            }
+        }
+    }
+
+    None
+}
+
+/// Parse ATX headings (`#`..`######`), ignoring fenced code blocks, and deduplicate GitHub-style slugs.
+pub fn extract_headings(text: &str) -> Vec<HeadingAnchor> {
+    let mut headings = Vec::new();
+    let mut used_slugs: HashSet<String> = HashSet::new();
+    let mut slug_counts: HashMap<String, usize> = HashMap::new();
+    let mut active_fence: Option<(u8, usize)> = None;
+
+    let mut line_num = 1usize;
+    let mut pos = 0usize;
+
+    while pos < text.len() {
+        let line_end = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
+        let raw_line = &text[pos..line_end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if let Some((fence_char, fence_len)) = active_fence {
+            if is_closing_fence(line, fence_char, fence_len) {
+                active_fence = None;
+            }
+        } else if let Some(fence) = parse_opening_fence(line) {
+            active_fence = Some(fence);
+        } else if let Some((level, title)) = parse_atx_heading(line) {
+            let base = slugify_heading(&title);
+            let slug = if !used_slugs.contains(&base) {
+                used_slugs.insert(base.clone());
+                base
+            } else {
+                let mut idx = *slug_counts.get(&base).unwrap_or(&0) + 1;
+                loop {
+                    let candidate = format!("{base}-{idx}");
+                    if !used_slugs.contains(&candidate) {
+                        slug_counts.insert(base, idx);
+                        used_slugs.insert(candidate.clone());
+                        break candidate;
+                    }
+                    idx += 1;
+                }
+            };
+
+            headings.push(HeadingAnchor {
+                level,
+                title,
+                slug,
+                line: line_num,
+                byte_offset: pos,
+            });
+        }
+
+        if line_end == text.len() {
+            break;
+        }
+        pos = line_end + 1;
+        line_num += 1;
+    }
+
+    headings
+}
+
+fn strip_up_to_three_spaces(line: &str) -> Option<&str> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        None
+    } else {
+        Some(&line[leading_spaces..])
+    }
+}
+
+fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
+    let trimmed = strip_up_to_three_spaces(line)?;
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &trimmed[count..];
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_fence(line: &str, fence_char: u8, min_len: usize) -> bool {
+    let Some(trimmed) = strip_up_to_three_spaces(line) else {
+        return false;
+    };
+    let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
+    if count < min_len {
+        return false;
+    }
+    trimmed[count..]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
+}
+
+fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
+    let trimmed = strip_up_to_three_spaces(line)?;
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+
+    let content = rest.trim_matches(|c| c == ' ' || c == '\t');
+    let title = if content.ends_with('#') {
+        let without_closing = content.trim_end_matches('#');
+        if without_closing.is_empty()
+            || without_closing.ends_with(' ')
+            || without_closing.ends_with('\t')
+        {
+            without_closing.trim_end_matches(|c| c == ' ' || c == '\t')
+        } else {
+            content
+        }
+    } else {
+        content
+    };
+
+    Some((hashes as u8, title.to_owned()))
+}
+
+pub fn compute_stats(text: &str) -> DocumentStats {
+    if text.is_empty() {
+        return DocumentStats::default();
+    }
+
+    DocumentStats {
+        lines: text.lines().count(),
+        words: text.split_whitespace().count(),
+        chars: text.chars().count(),
+        bytes: text.len(),
+    }
+}
+
+const WELCOME_MARKDOWN: &str = r#"# Welcome to MyMD
+
+MyMD is a fast, pure-Rust **Markdown viewer & editor** with live side-by-side preview, interactive task lists, syntax-highlighted code blocks, and smart editing assistance.
+
+> [!NOTE]
+> Use the **Split**, **Editor**, or **Preview** view toggles in the toolbar to switch layouts at any time.
+
+## Quick Tips & Shortcuts
+
+- **Drag & Drop**: Drop `.md` / text files anywhere to open them, or drop images (`.png`, `.jpg`, `.svg`, `.webp`) into the editor to insert relative Markdown image links.
+- **Slash Commands**: Type `/` at the start of a line to insert headings, tables, callouts, task lists, or fenced code blocks.
+- **IntelliSense Hints**: Press `Ctrl+Space` (or type `[`, `#`, `:`, or `` ``` ``) for link, heading, emoji, path, and language completions.
+- **Zoom**: Adjust editor and preview scale with `Ctrl++`, `Ctrl+-`, and `Ctrl+0` to reset.
+- **Themes**: Switch between built-in or custom JSON themes from the theme selector in the toolbar.
+
+> [!TIP]
+> Click any checkbox in the preview pane to toggle `- [ ]` and `- [x]` directly in the source document!
+
+## Interactive Task List
+
+- [x] Explore the live side-by-side Markdown preview
+- [ ] Try toggling this task directly from the preview pane
+- [ ] Press `Ctrl+Space` or type `/` in the editor to trigger completions
+- [ ] Drop an image or `.md` file onto the window
+
+## Feature Overview Table
+
+| Feature | Shortcut / Trigger | Description |
+| :--- | :--- | :--- |
+| Save / Save As | `Ctrl+S` / `Ctrl+Shift+S` | Write UTF-8 Markdown to disk |
+| Open File | `Ctrl+O` | Open any Markdown or UTF-8 text file |
+| IntelliSense | `Ctrl+Space` or `/` | Snippets, headings, languages, paths |
+| Zoom In / Out / Reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Scale UI from 50% to 250% |
+
+### Rust Code Example
+
+```rust
+use mymd::document::Document;
+
+fn main() {
+    let mut doc = Document::new_welcome();
+    println!(
+        "{} ({} words, {} headings)",
+        doc.display_title(),
+        doc.stats.words,
+        doc.headings.len()
+    );
+}
+```
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn new_empty_and_welcome_defaults() {
+        let empty = Document::new_empty();
+        assert_eq!(empty.path, None);
+        assert!(empty.content.is_empty());
+        assert!(!empty.is_dirty());
+        assert_eq!(empty.display_title(), "Untitled.md");
+        assert_eq!(empty.base_dir(), None);
+        assert_eq!(empty.revision, 1);
+        assert_eq!(empty.stats, DocumentStats::default());
+        assert!(empty.headings.is_empty());
+
+        let welcome = Document::new_welcome();
+        assert!(!welcome.is_dirty());
+        assert_eq!(welcome.revision, 1);
+        assert!(!welcome.content.is_empty());
+        assert!(welcome.headings.len() >= 4);
+        assert!(welcome.stats.lines > 10);
+        assert!(welcome.stats.words > 50);
+        assert!(welcome.content.contains("> [!NOTE]"));
+        assert!(welcome.content.contains("> [!TIP]"));
+        assert!(welcome.content.contains("- [ ]"));
+        assert!(welcome.content.contains("- [x]"));
+        assert!(welcome.content.contains("```rust"));
+    }
+
+    #[test]
+    fn open_normalizes_crlf_and_save_roundtrips() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("sample.md");
+        std::fs::write(&file_path, b"# Title\r\n\r\nHello world\r\n").unwrap();
+
+        let mut doc = Document::open(file_path.clone()).unwrap();
+        assert_eq!(doc.content, "# Title\n\nHello world\n");
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.display_title(), "sample.md");
+        assert_eq!(doc.base_dir(), Some(dir.path()));
+        assert_eq!(doc.headings.len(), 1);
+        assert_eq!(doc.headings[0].title, "Title");
+
+        doc.set_content("# Updated\n\nBody text".to_owned());
+        assert!(doc.is_dirty());
+        assert_eq!(doc.revision, 2);
+        assert_eq!(doc.headings[0].title, "Updated");
+
+        doc.save().unwrap();
+        assert!(!doc.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "# Updated\n\nBody text"
+        );
+
+        let second_path = dir.path().join("copy.md");
+        doc.save_as(second_path.clone()).unwrap();
+        assert_eq!(doc.path.as_deref(), Some(second_path.as_path()));
+        assert!(!doc.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&second_path).unwrap(),
+            "# Updated\n\nBody text"
+        );
+    }
+
+    #[test]
+    fn open_rejects_invalid_utf8_and_save_without_path_fails() {
+        let dir = tempdir().unwrap();
+        let bad_path = dir.path().join("bad.md");
+        std::fs::write(&bad_path, [0xff, 0xfe, 0x00, 0x61]).unwrap();
+        assert!(Document::open(bad_path).is_err());
+
+        let mut empty = Document::new_empty();
+        assert!(empty.save().is_err());
+    }
+
+    #[test]
+    fn extract_headings_ignores_fences_strips_closing_hashes_and_dedups_slugs() {
+        let md = "\
+# Intro ###
+Some text
+```rust
+# Not a heading inside backticks
+```
+~~~markdown
+## Not a heading inside tildes
+~~~
+## Intro
+### Intro
+#### Intro 1
+## C++ & Rust #
+#####   Trailing No Space#
+####### Seven hashes is not a heading
+#NoSpace
+    # Four spaces is indented code
+   ### Three spaces is valid
+#
+";
+        let headings = extract_headings(md);
+        let summary: Vec<(u8, &str, &str, usize)> = headings
+            .iter()
+            .map(|h| (h.level, h.title.as_str(), h.slug.as_str(), h.line))
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                (1, "Intro", "intro", 1),
+                (2, "Intro", "intro-1", 9),
+                (3, "Intro", "intro-2", 10),
+                (4, "Intro 1", "intro-1-1", 11),
+                (2, "C++ & Rust", "c-rust", 12),
+                (5, "Trailing No Space#", "trailing-no-space", 13),
+                (3, "Three spaces is valid", "three-spaces-is-valid", 17),
+                (1, "", "", 18),
+            ]
+        );
+
+        for h in &headings {
+            let line_slice = &md[h.byte_offset..];
+            let expected_line_text = md.lines().nth(h.line - 1).unwrap();
+            assert!(line_slice.starts_with(expected_line_text));
+        }
+    }
+
+    #[test]
+    fn compute_stats_counts_lines_words_chars_bytes() {
+        assert_eq!(compute_stats(""), DocumentStats::default());
+
+        let text = "Hi 🚀\n世界 test\n";
+        let stats = compute_stats(text);
+        assert_eq!(stats.lines, 2);
+        assert_eq!(stats.words, 4);
+        assert_eq!(stats.chars, text.chars().count());
+        assert_eq!(stats.bytes, text.len());
+    }
+
+    #[test]
+    fn toggle_task_at_byte_handles_utf8_and_formats() {
+        let mut doc = Document::new_empty();
+        doc.set_content(
+            "Title 🚀\n- [ ] First task 世界\n  * [X] Second task\n1. [ ] Ordered\nPlain [ ] text\n"
+                .to_owned(),
+        );
+        let rev_before = doc.revision;
+
+        // Point inside the emoji on line 1 (no task) -> false
+        assert!(!doc.toggle_task_at_byte(7));
+        assert_eq!(doc.revision, rev_before);
+
+        // Point mid-UTF-8 char on line 2 ("世界") -> toggles line 2 `[ ]` -> `[x]`
+        let line2_start = doc.content.find("- [ ] First").unwrap();
+        let cjk_byte = doc.content.find('世').unwrap() + 1;
+        assert!(doc.toggle_task_at_byte(cjk_byte));
+        assert!(doc.content.contains("- [x] First task 世界"));
+        assert_eq!(doc.revision, rev_before + 1);
+
+        // Toggle back using line start offset
+        assert!(doc.toggle_task_at_byte(line2_start));
+        assert!(doc.content.contains("- [ ] First task 世界"));
+
+        // Toggle `[X]` -> `[ ]` on line 3 using exact `[X]` offset
+        let x_offset = doc.content.find("[X]").unwrap();
+        assert!(doc.toggle_task_at_byte(x_offset));
+        assert!(doc.content.contains("  * [ ] Second task"));
+
+        // Toggle ordered task list item
+        let ordered_offset = doc.content.find("1. [ ]").unwrap();
+        assert!(doc.toggle_task_at_byte(ordered_offset));
+        assert!(doc.content.contains("1. [x] Ordered"));
+
+        // Non-list `[ ]` in plain prose should not toggle
+        let plain_offset = doc.content.find("Plain [ ]").unwrap();
+        assert!(!doc.toggle_task_at_byte(plain_offset));
+    }
 }
