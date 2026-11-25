@@ -2,6 +2,8 @@
 name = "mymd"
 version = "0.1.0"
 edition = "2024"
+authors = ["Kai fong Chang"]
+license = "MIT"
 description = "Pure-Rust Markdown viewer and editor with side-by-side preview, drag-and-drop, IntelliSense hints, zoom, and theme system"
 
 [dependencies]

@@ -23,6 +23,12 @@ pub const TOAST_LIFETIME_SECS: f32 = 3.5;
 pub const TOAST_FADE_SECS: f32 = 0.6;
 const TOOLBAR_BTN_H: f32 = 32.0;
 
+pub const APP_AUTHOR: &str = "Kai fong Chang";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_LICENSE_NAME: &str = "MIT";
+pub const LICENSE_TEXT: &str = include_str!("../LICENSE");
+pub const THIRD_PARTY_NOTICES_TEXT: &str = include_str!("../THIRD_PARTY_NOTICES.txt");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarIcon {
     File,
@@ -58,6 +64,7 @@ pub enum ToolbarIcon {
     HeaderRow,
     Delimiter,
     Globe,
+    Info,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +92,7 @@ pub enum ToolbarItem {
     ThemePicker,
     ThemeModeToggle,
     LanguagePicker,
+    AboutButton,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +243,7 @@ const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
+            ToolbarItem::AboutButton,
         ],
         tight_spacing: false,
         separator_after: false,
@@ -291,6 +300,7 @@ const JSON_GROUPS: &[ToolbarGroup] = &[
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
+            ToolbarItem::AboutButton,
         ],
         tight_spacing: false,
         separator_after: false,
@@ -347,6 +357,7 @@ const XML_GROUPS: &[ToolbarGroup] = &[
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
+            ToolbarItem::AboutButton,
         ],
         tight_spacing: false,
         separator_after: false,
@@ -393,6 +404,7 @@ const CSV_GROUPS: &[ToolbarGroup] = &[
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
+            ToolbarItem::AboutButton,
         ],
         tight_spacing: false,
         separator_after: false,
@@ -415,6 +427,7 @@ const PLAIN_TEXT_GROUPS: &[ToolbarGroup] = &[
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
+            ToolbarItem::AboutButton,
         ],
         tight_spacing: false,
         separator_after: false,
@@ -477,6 +490,7 @@ pub enum ToolbarAction {
     ImportLocale,
     ExportLocale,
     ReloadLocales,
+    ShowAbout,
     JumpToHeading { slug: String, byte_offset: usize },
     ZoomIn,
     ZoomOut,
@@ -520,6 +534,22 @@ pub enum ModalAction {
     Save,
     Discard,
     Cancel,
+}
+
+/// Active tab inside the About modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AboutTab {
+    #[default]
+    License,
+    ThirdPartyNotices,
+}
+
+/// Choice returned by the About modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AboutModalAction {
+    CopyLicense,
+    CopyTpn,
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -781,6 +811,22 @@ pub fn render_top_toolbar(
                     ToolbarItem::LanguagePicker => {
                         render_language_picker(ui, locales, active_palette, i18n, &mut actions);
                     }
+                    ToolbarItem::AboutButton => {
+                        if square_icon_button(
+                            ui,
+                            vec2(TOOLBAR_BTN_H, TOOLBAR_BTN_H),
+                            ToolbarIcon::Info,
+                            16.0,
+                            i18n.t("about.tooltip"),
+                            false,
+                            true,
+                            active_palette,
+                        )
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::ShowAbout);
+                        }
+                    }
                 }
             }
 
@@ -981,6 +1027,12 @@ fn render_file_menu(
         }
         #[cfg(not(windows))]
         let _ = file_assoc_registered;
+
+        ui.separator();
+        if ui.button(i18n.t("about.menu_item")).clicked() {
+            actions.push(ToolbarAction::ShowAbout);
+            ui.close();
+        }
     });
     ui.spacing_mut().button_padding = prev_pad;
 }
@@ -2304,6 +2356,12 @@ fn paint_toolbar_icon(
                 thin_stroke,
             );
         }
+        ToolbarIcon::Info => {
+            let r = (s * 0.39).max(3.0);
+            painter.circle_stroke(p(0.50, 0.50), r, thin_stroke);
+            painter.circle_filled(p(0.50, 0.31), (s * 0.065).max(1.1), color);
+            painter.line_segment([p(0.50, 0.45), p(0.50, 0.70)], bold_stroke);
+        }
     }
 }
 
@@ -2679,6 +2737,223 @@ pub fn render_dirty_modal(
     choice
 }
 
+/// Render the centered About modal displaying author, MIT license, and Third-Party Notices.
+pub fn render_about_modal(
+    ctx: &egui::Context,
+    active_tab: &mut AboutTab,
+    tpn_filter: &mut String,
+    palette: &ThemePalette,
+    i18n: &I18n,
+) -> Option<AboutModalAction> {
+    let mut choice: Option<AboutModalAction> = None;
+
+    let frame = Frame::new()
+        .fill(palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(18));
+
+    let modal_resp = Modal::new(Id::unique("mymd_about_modal"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_min_width(520.0);
+            ui.set_max_width(640.0);
+
+            // Header: title + version badge
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n.t("about.title"))
+                        .size(18.0)
+                        .strong()
+                        .color(palette.ui.text_primary.to_color32()),
+                );
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(palette.ui.bg_panel.to_color32())
+                    .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(i18n.tf("about.version", &[("version", APP_VERSION)]))
+                                .size(11.5)
+                                .color(palette.ui.accent.to_color32())
+                                .strong(),
+                        );
+                    });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.label(
+                    RichText::new(i18n.tf("about.author", &[("author", APP_AUTHOR)]))
+                        .size(13.0)
+                        .color(palette.ui.text_primary.to_color32()),
+                );
+                ui.label(
+                    RichText::new("·")
+                        .size(13.0)
+                        .color(palette.ui.text_muted.to_color32()),
+                );
+                ui.label(
+                    RichText::new(i18n.tf("about.license_label", &[("license", APP_LICENSE_NAME)]))
+                        .size(13.0)
+                        .color(palette.ui.text_muted.to_color32()),
+                );
+            });
+
+            ui.add_space(12.0);
+
+            // Tab switcher: License | Third-Party Notices
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (tab, key) in [
+                    (AboutTab::License, "about.tab_license"),
+                    (AboutTab::ThirdPartyNotices, "about.tab_tpn"),
+                ] {
+                    let is_active = *active_tab == tab;
+                    let (fill, fg, stroke_col) = if is_active {
+                        (
+                            palette.ui.accent.to_color32(),
+                            palette.ui.accent_text.to_color32(),
+                            palette.ui.accent.to_color32(),
+                        )
+                    } else {
+                        (
+                            palette.ui.bg_panel.to_color32(),
+                            palette.ui.text_primary.to_color32(),
+                            palette.ui.border.to_color32(),
+                        )
+                    };
+                    let btn = Button::new(RichText::new(i18n.t(key)).size(12.5).color(fg).strong())
+                        .min_size(vec2(0.0, 28.0))
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, stroke_col))
+                        .corner_radius(CornerRadius::same(5));
+                    if ui.add(btn).clicked() {
+                        *active_tab = tab;
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Optional filter bar for Third-Party Notices
+            if *active_tab == AboutTab::ThirdPartyNotices {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(tpn_filter)
+                            .hint_text(i18n.t("about.filter_tpn_hint"))
+                            .desired_width(ui.available_width() - 32.0),
+                    );
+                    if !tpn_filter.is_empty() && ui.button("×").clicked() {
+                        tpn_filter.clear();
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            // Scrollable text viewer card
+            let text_frame = Frame::new()
+                .fill(palette.ui.bg_panel.to_color32())
+                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(12));
+
+            text_frame.show(ui, |ui| {
+                let scroll_h = if *active_tab == AboutTab::ThirdPartyNotices {
+                    290.0
+                } else {
+                    320.0
+                };
+                ScrollArea::vertical()
+                    .id_salt(("mymd_about_scroll", *active_tab as u8))
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        match *active_tab {
+                            AboutTab::License => {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(LICENSE_TEXT)
+                                            .font(FontId::monospace(12.0))
+                                            .color(palette.ui.text_primary.to_color32()),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+                            AboutTab::ThirdPartyNotices => {
+                                let query = tpn_filter.trim().to_lowercase();
+                                let display: std::borrow::Cow<'_, str> = if query.is_empty() {
+                                    std::borrow::Cow::Borrowed(THIRD_PARTY_NOTICES_TEXT)
+                                } else {
+                                    let filtered = THIRD_PARTY_NOTICES_TEXT
+                                        .lines()
+                                        .filter(|line| line.to_lowercase().contains(&query))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    std::borrow::Cow::Owned(filtered)
+                                };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(display.as_ref())
+                                            .font(FontId::monospace(11.5))
+                                            .color(palette.ui.text_primary.to_color32()),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+                        }
+                    });
+            });
+
+            ui.add_space(14.0);
+
+            // Footer buttons
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                let close_btn = Button::new(
+                    RichText::new(i18n.t("about.close"))
+                        .strong()
+                        .color(palette.ui.accent_text.to_color32()),
+                )
+                .min_size(vec2(80.0, 28.0))
+                .fill(palette.ui.accent.to_color32())
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4));
+                if ui.add(close_btn).clicked() {
+                    choice = Some(AboutModalAction::Close);
+                }
+
+                let (copy_key, copy_action) = match *active_tab {
+                    AboutTab::License => ("about.copy_license", AboutModalAction::CopyLicense),
+                    AboutTab::ThirdPartyNotices => ("about.copy_tpn", AboutModalAction::CopyTpn),
+                };
+                let copy_btn = Button::new(
+                    RichText::new(i18n.t(copy_key)).color(palette.ui.text_primary.to_color32()),
+                )
+                .min_size(vec2(96.0, 28.0))
+                .fill(palette.ui.bg_panel.to_color32())
+                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                .corner_radius(CornerRadius::same(4));
+                if ui.add(copy_btn).clicked() {
+                    choice = Some(copy_action);
+                }
+            });
+        });
+
+    if choice.is_none() && modal_resp.should_close() {
+        choice = Some(AboutModalAction::Close);
+    }
+
+    choice
+}
+
 /// Render bottom-right auto-fading toast notification cards and prune expired entries.
 pub fn render_toasts(
     ctx: &egui::Context,
@@ -2776,6 +3051,7 @@ mod tests {
         ToolbarIcon::HeaderRow,
         ToolbarIcon::Delimiter,
         ToolbarIcon::Globe,
+        ToolbarIcon::Info,
     ];
 
     #[test]
@@ -2898,6 +3174,36 @@ mod tests {
                 profile_contains(prof, |item| matches!(item, ToolbarItem::LanguagePicker)),
                 "LanguagePicker should be present for {ft:?}"
             );
+            assert!(
+                profile_contains(prof, |item| matches!(item, ToolbarItem::AboutButton)),
+                "AboutButton should be present for {ft:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_renders_about_modal_for_license_and_tpn_tabs() {
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("one-dark").clone();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+
+        assert!(LICENSE_TEXT.contains("MIT License"));
+        assert!(LICENSE_TEXT.contains(APP_AUTHOR));
+        assert!(THIRD_PARTY_NOTICES_TEXT.contains("eframe"));
+        assert!(THIRD_PARTY_NOTICES_TEXT.contains("epaint_default_fonts"));
+
+        for (mut tab, mut filter) in [
+            (AboutTab::License, String::new()),
+            (AboutTab::ThirdPartyNotices, String::new()),
+            (AboutTab::ThirdPartyNotices, "egui".to_owned()),
+        ] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let res = render_about_modal(ui.ctx(), &mut tab, &mut filter, &palette, &i18n);
+                assert_eq!(res, None);
+            });
+            assert!(!output.shapes.is_empty());
+            output.textures_delta.clear();
         }
     }
 

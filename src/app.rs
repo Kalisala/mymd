@@ -22,8 +22,10 @@ use crate::shell_integration;
 use crate::structured::StructuredPreviewCache;
 use crate::theme::{self, ThemeRegistry};
 use crate::toolbar::{
-    ModalAction, PendingAction, ToastLevel, ToastNotification, ToolbarAction, render_dirty_modal,
-    render_outline_panel, render_status_bar, render_toasts, render_top_toolbar,
+    AboutModalAction, AboutTab, LICENSE_TEXT, ModalAction, PendingAction,
+    THIRD_PARTY_NOTICES_TEXT, ToastLevel, ToastNotification, ToolbarAction, render_about_modal,
+    render_dirty_modal, render_outline_panel, render_status_bar, render_toasts,
+    render_top_toolbar,
 };
 
 const MAX_RECENT_FILES: usize = 10;
@@ -90,6 +92,9 @@ pub struct MyMdApp {
     suppress_sync_for_jump: bool,
     scroll_sync_source: Option<ScrollSyncSource>,
     pending_dirty_action: Option<PendingAction>,
+    show_about_modal: bool,
+    about_tab: AboutTab,
+    about_tpn_filter: String,
     toasts: Vec<ToastNotification>,
     next_toast_id: u64,
     active_palette: ThemePalette,
@@ -193,6 +198,9 @@ impl MyMdApp {
             suppress_sync_for_jump: false,
             scroll_sync_source: None,
             pending_dirty_action: None,
+            show_about_modal: false,
+            about_tab: AboutTab::License,
+            about_tpn_filter: String::new(),
             toasts,
             next_toast_id,
             active_palette,
@@ -441,7 +449,7 @@ impl MyMdApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.pending_dirty_action.is_some() {
+        if self.pending_dirty_action.is_some() || self.show_about_modal {
             return;
         }
 
@@ -1014,6 +1022,9 @@ impl MyMdApp {
                 ToolbarAction::ImportLocale => self.import_locale_dialog(ctx),
                 ToolbarAction::ExportLocale => self.export_locale_dialog(),
                 ToolbarAction::ReloadLocales => self.reload_locales(ctx),
+                ToolbarAction::ShowAbout => {
+                    self.show_about_modal = true;
+                }
                 ToolbarAction::JumpToHeading { slug, byte_offset } => {
                     self.jump_to_heading(&slug, byte_offset);
                 }
@@ -1861,6 +1872,33 @@ impl eframe::App for MyMdApp {
                     ModalAction::Cancel => {
                         self.pending_dirty_action = None;
                         self.allow_close = false;
+                    }
+                }
+            }
+        }
+
+        // About modal (License & Third-Party Notices)
+        if self.show_about_modal && self.pending_dirty_action.is_none() {
+            if let Some(action) = render_about_modal(
+                &ctx,
+                &mut self.about_tab,
+                &mut self.about_tpn_filter,
+                &self.active_palette,
+                &self.i18n,
+            ) {
+                match action {
+                    AboutModalAction::CopyLicense => {
+                        ctx.copy_text(LICENSE_TEXT.to_owned());
+                        let msg = self.i18n.t("about.copied_license").to_owned();
+                        self.push_toast(msg, ToastLevel::Success);
+                    }
+                    AboutModalAction::CopyTpn => {
+                        ctx.copy_text(THIRD_PARTY_NOTICES_TEXT.to_owned());
+                        let msg = self.i18n.t("about.copied_tpn").to_owned();
+                        self.push_toast(msg, ToastLevel::Success);
+                    }
+                    AboutModalAction::Close => {
+                        self.show_about_modal = false;
                     }
                 }
             }
