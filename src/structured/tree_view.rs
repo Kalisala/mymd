@@ -1,0 +1,755 @@
+use std::collections::HashSet;
+
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+
+use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
+use crate::structured::model::{TreeNode, ValueKind};
+use crate::structured::{blend_color, scaled_font, value_kind_color};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlatTreeRow {
+    pub id: usize,
+    pub depth: usize,
+    pub has_children: bool,
+    pub is_expanded: bool,
+    pub is_match: bool,
+    pub display_label: String,
+    pub value_preview: Option<String>,
+    pub kind: ValueKind,
+    pub path: String,
+    pub copy_value: String,
+    pub byte_offset: usize,
+    pub badge: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct TreeViewState {
+    cached_doc_version: Option<u64>,
+    expanded_ids: HashSet<usize>,
+    all_container_ids: Vec<usize>,
+    search_query: String,
+    cached_search_query: String,
+    layout_dirty: bool,
+    flat_rows: Vec<FlatTreeRow>,
+    match_count: usize,
+}
+
+impl TreeViewState {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        root: Option<&TreeNode>,
+        doc_version: u64,
+        palette: &ThemePalette,
+        zoom: ZoomState,
+    ) -> Vec<StructuredPreviewAction> {
+        let mut actions = Vec::new();
+        self.sync_document(root, doc_version);
+
+        self.render_toolbar(ui, palette, zoom);
+
+        ui.add_space(zoom.scaled(4.0).round());
+
+        self.rebuild_flat_rows_if_needed(root);
+
+        if root.is_none() || self.flat_rows.is_empty() {
+            let msg = if root.is_none() {
+                "No tree structure available."
+            } else {
+                "No matching nodes."
+            };
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(msg)
+                        .size(scaled_font(zoom, 13.0))
+                        .color(palette.ui.text_muted.to_color32()),
+                );
+            });
+            return actions;
+        }
+
+        let row_h = zoom.scaled(24.0).round().max(18.0);
+        let total_rows = self.flat_rows.len();
+        let mut toggle_expand: Option<usize> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("mymd_structured_tree_scroll")
+            .wheel_scroll_multiplier(Vec2::new(1.0, 1.6))
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, total_rows, |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for row_idx in range {
+                    let row = &self.flat_rows[row_idx];
+                    render_tree_row(
+                        ui,
+                        row_idx,
+                        row,
+                        row_h,
+                        palette,
+                        zoom,
+                        &mut toggle_expand,
+                        &mut actions,
+                    );
+                }
+            });
+
+        if let Some(node_id) = toggle_expand {
+            if !self.expanded_ids.remove(&node_id) {
+                self.expanded_ids.insert(node_id);
+            }
+            self.layout_dirty = true;
+        }
+
+        actions
+    }
+
+    fn sync_document(&mut self, root: Option<&TreeNode>, doc_version: u64) {
+        if self.cached_doc_version != Some(doc_version) {
+            self.cached_doc_version = Some(doc_version);
+            self.expanded_ids.clear();
+            self.all_container_ids.clear();
+            if let Some(root_node) = root {
+                collect_container_ids(root_node, &mut self.all_container_ids);
+                if !root_node.children.is_empty() {
+                    self.expanded_ids.insert(root_node.id);
+                }
+                for child in &root_node.children {
+                    if !child.children.is_empty() {
+                        self.expanded_ids.insert(child.id);
+                    }
+                }
+            }
+            self.layout_dirty = true;
+        }
+    }
+
+    fn rebuild_flat_rows_if_needed(&mut self, root: Option<&TreeNode>) {
+        if !self.layout_dirty && self.search_query == self.cached_search_query {
+            return;
+        }
+        self.cached_search_query = self.search_query.clone();
+        self.layout_dirty = false;
+        self.flat_rows.clear();
+        self.match_count = 0;
+
+        let Some(root_node) = root else {
+            return;
+        };
+
+        let query = self.search_query.trim().to_lowercase();
+        if query.is_empty() {
+            flatten_expanded(root_node, 0, &self.expanded_ids, &mut self.flat_rows);
+        } else {
+            flatten_filtered(
+                root_node,
+                0,
+                &query,
+                &mut self.flat_rows,
+                &mut self.match_count,
+            );
+        }
+    }
+
+    fn render_toolbar(&mut self, ui: &mut egui::Ui, palette: &ThemePalette, zoom: ZoomState) {
+        let bar_bg = palette.ui.bg_toolbar.to_color32();
+        let border = palette.ui.border.to_color32();
+        let pad_x = zoom.scaled(8.0).round() as i8;
+        let pad_y = zoom.scaled(5.0).round() as i8;
+
+        let frame = egui::Frame::NONE
+            .fill(bar_bg)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(zoom.scaled(5.0).round() as u8))
+            .inner_margin(Margin::symmetric(pad_x, pad_y));
+
+        frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = zoom.scaled(6.0).round();
+                let font_sz = scaled_font(zoom, 12.0);
+                let search_w = (ui.available_width() * 0.42).clamp(110.0, zoom.scaled(220.0));
+
+                let search_edit = egui::TextEdit::singleline(&mut self.search_query)
+                    .hint_text("Filter nodes…")
+                    .font(FontId::new(font_sz, FontFamily::Proportional))
+                    .desired_width(search_w);
+                ui.add(search_edit);
+
+                if !self.search_query.is_empty() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("×")
+                                    .size(font_sz)
+                                    .color(palette.ui.text_primary.to_color32()),
+                            )
+                            .fill(palette.ui.bg_elevated.to_color32())
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(CornerRadius::same(4)),
+                        )
+                        .on_hover_text("Clear filter")
+                        .clicked()
+                    {
+                        self.search_query.clear();
+                    }
+
+                    // Show accurate count immediately even before scroll rendering.
+                    let match_pill_bg =
+                        blend_color(palette.ui.bg_elevated.to_color32(), palette.ui.accent.to_color32(), 0.18);
+                    egui::Frame::NONE
+                        .fill(match_pill_bg)
+                        .stroke(Stroke::new(1.0, palette.ui.accent.to_color32()))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{} matches", self.match_count))
+                                    .size(scaled_font(zoom, 11.0))
+                                    .color(palette.ui.text_primary.to_color32()),
+                            );
+                        });
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let btn_font = scaled_font(zoom, 11.5);
+                    let collapse_btn = egui::Button::new(
+                        RichText::new("Collapse All")
+                            .size(btn_font)
+                            .color(palette.ui.text_primary.to_color32()),
+                    )
+                    .fill(palette.ui.bg_elevated.to_color32())
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(4));
+                    if ui.add(collapse_btn).clicked() {
+                        self.expanded_ids.clear();
+                        self.layout_dirty = true;
+                    }
+
+                    let expand_btn = egui::Button::new(
+                        RichText::new("Expand All")
+                            .size(btn_font)
+                            .color(palette.ui.text_primary.to_color32()),
+                    )
+                    .fill(palette.ui.bg_elevated.to_color32())
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(4));
+                    if ui.add(expand_btn).clicked() {
+                        self.expanded_ids
+                            .extend(self.all_container_ids.iter().copied());
+                        self.layout_dirty = true;
+                    }
+                });
+            });
+        });
+    }
+}
+
+fn collect_container_ids(node: &TreeNode, out: &mut Vec<usize>) {
+    if !node.children.is_empty() {
+        out.push(node.id);
+        for child in &node.children {
+            collect_container_ids(child, out);
+        }
+    }
+}
+
+fn flatten_expanded(
+    node: &TreeNode,
+    depth: usize,
+    expanded_ids: &HashSet<usize>,
+    out: &mut Vec<FlatTreeRow>,
+) {
+    let has_children = !node.children.is_empty();
+    let is_expanded = has_children && expanded_ids.contains(&node.id);
+    out.push(FlatTreeRow {
+        id: node.id,
+        depth,
+        has_children,
+        is_expanded,
+        is_match: false,
+        display_label: node.display_label.clone(),
+        value_preview: node.value_preview.clone(),
+        kind: node.kind,
+        path: node.path.clone(),
+        copy_value: node.copy_value.clone(),
+        byte_offset: node.byte_offset,
+        badge: node.badge.clone(),
+    });
+    if is_expanded {
+        for child in &node.children {
+            flatten_expanded(child, depth + 1, expanded_ids, out);
+        }
+    }
+}
+
+fn node_matches_query(node: &TreeNode, query: &str) -> bool {
+    node.display_label.to_lowercase().contains(query)
+        || node
+            .value_preview
+            .as_deref()
+            .is_some_and(|v| v.to_lowercase().contains(query))
+        || node.path.to_lowercase().contains(query)
+}
+
+fn flatten_filtered(
+    node: &TreeNode,
+    depth: usize,
+    query: &str,
+    out: &mut Vec<FlatTreeRow>,
+    match_count: &mut usize,
+) -> bool {
+    let self_matches = node_matches_query(node, query);
+    let has_children = !node.children.is_empty();
+    let insert_idx = out.len();
+    out.push(FlatTreeRow {
+        id: node.id,
+        depth,
+        has_children,
+        is_expanded: false,
+        is_match: self_matches,
+        display_label: node.display_label.clone(),
+        value_preview: node.value_preview.clone(),
+        kind: node.kind,
+        path: node.path.clone(),
+        copy_value: node.copy_value.clone(),
+        byte_offset: node.byte_offset,
+        badge: node.badge.clone(),
+    });
+
+    let mut any_child_matched = false;
+    for child in &node.children {
+        if flatten_filtered(child, depth + 1, query, out, match_count) {
+            any_child_matched = true;
+        }
+    }
+
+    if !self_matches && !any_child_matched {
+        out.truncate(insert_idx);
+        return false;
+    }
+
+    if self_matches {
+        *match_count += 1;
+    }
+    if any_child_matched {
+        out[insert_idx].is_expanded = true;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tree_row(
+    ui: &mut egui::Ui,
+    row_idx: usize,
+    row: &FlatTreeRow,
+    row_h: f32,
+    palette: &ThemePalette,
+    zoom: ZoomState,
+    toggle_expand: &mut Option<usize>,
+    actions: &mut Vec<StructuredPreviewAction>,
+) {
+    let avail_w = ui.available_width().max(1.0);
+    let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click());
+    if !ui.is_rect_visible(row_rect) {
+        return;
+    }
+
+    let hovered = ui.rect_contains_pointer(row_rect);
+    let row_bg = if hovered {
+        Some(palette.ui.hover_bg.to_color32())
+    } else if row.is_match {
+        Some(blend_color(
+            palette.preview.bg.to_color32(),
+            palette.ui.accent.to_color32(),
+            0.14,
+        ))
+    } else if row_idx % 2 == 1 {
+        Some(palette.preview.table_stripe_bg.to_color32())
+    } else {
+        None
+    };
+
+    if let Some(bg) = row_bg {
+        ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
+    }
+
+    let left_pad = zoom.scaled(8.0).round();
+    let indent_step = zoom.scaled(16.0).round().max(12.0);
+    let guide_color = palette.ui.border.to_color32();
+
+    for d in 0..row.depth {
+        let gx = row_rect.left() + left_pad + (d as f32 + 0.5) * indent_step;
+        ui.painter()
+            .vline(gx, row_rect.top()..=row_rect.bottom(), Stroke::new(1.0, guide_color));
+    }
+
+    let mut x = row_rect.left() + left_pad + row.depth as f32 * indent_step;
+    let mut tri_clicked = false;
+    let tri_rect = Rect::from_min_size(
+        Pos2::new(x, row_rect.top()),
+        Vec2::new(indent_step, row_h),
+    );
+    if row.has_children {
+        let tri_resp = ui.interact(
+            tri_rect,
+            ui.scope_id().with(("mymd_tree_tri", row.id)),
+            Sense::click(),
+        );
+        let tri_color = if tri_resp.hovered() {
+            palette.ui.text_primary.to_color32()
+        } else {
+            palette.ui.text_muted.to_color32()
+        };
+        paint_disclosure_triangle(
+            ui.painter(),
+            tri_rect.center(),
+            zoom.scaled(4.0).clamp(3.0, 7.0),
+            row.is_expanded,
+            tri_color,
+        );
+        if tri_resp.clicked() {
+            *toggle_expand = Some(row.id);
+            tri_clicked = true;
+        }
+    }
+    x += indent_step + zoom.scaled(2.0).round();
+
+    // Kind dot
+    let dot_r = zoom.scaled(3.2).clamp(2.4, 5.0);
+    let dot_color = value_kind_color(row.kind, palette);
+    ui.painter().circle_filled(
+        Pos2::new(x + dot_r, row_rect.center().y),
+        dot_r,
+        dot_color,
+    );
+    x += dot_r * 2.0 + zoom.scaled(6.0).round();
+
+    // Reserve space for hover copy mini-buttons on the right.
+    let mut text_right_limit = row_rect.right() - zoom.scaled(8.0).round();
+    let mut copy_btn_clicked = false;
+    if hovered {
+        let btn_h = (row_h - zoom.scaled(6.0)).max(14.0);
+        let btn_font = scaled_font(zoom, 10.5);
+        let val_w = zoom.scaled(32.0).round();
+        let path_w = zoom.scaled(38.0).round();
+        let gap = zoom.scaled(4.0).round();
+        let pad_r = zoom.scaled(6.0).round();
+
+        let val_rect = Rect::from_min_size(
+            Pos2::new(row_rect.right() - pad_r - val_w, row_rect.center().y - btn_h * 0.5),
+            Vec2::new(val_w, btn_h),
+        );
+        let path_rect = Rect::from_min_size(
+            Pos2::new(val_rect.left() - gap - path_w, row_rect.center().y - btn_h * 0.5),
+            Vec2::new(path_w, btn_h),
+        );
+
+        if paint_mini_button(ui, path_rect, "Path", btn_font, palette, ("tree_path", row.id)) {
+            actions.push(StructuredPreviewAction::CopyText {
+                label: "path".to_owned(),
+                text: row.path.clone(),
+            });
+            copy_btn_clicked = true;
+        }
+        if paint_mini_button(ui, val_rect, "Val", btn_font, palette, ("tree_val", row.id)) {
+            actions.push(StructuredPreviewAction::CopyText {
+                label: "value".to_owned(),
+                text: row.copy_value.clone(),
+            });
+            copy_btn_clicked = true;
+        }
+
+        text_right_limit = path_rect.left() - zoom.scaled(6.0).round();
+    }
+
+    if text_right_limit > x + 8.0 {
+        let font_sz = scaled_font(zoom, 12.5);
+        let mut job = LayoutJob::default();
+        let label_color = match row.kind {
+            ValueKind::Object
+            | ValueKind::Array
+            | ValueKind::XmlElement
+            | ValueKind::CsvRoot
+            | ValueKind::CsvRow => palette.editor.heading.to_color32(),
+            ValueKind::XmlComment | ValueKind::XmlProcessingInstruction => {
+                palette.editor.blockquote.to_color32()
+            }
+            _ => palette.ui.text_primary.to_color32(),
+        };
+        job.append(
+            &row.display_label,
+            0.0,
+            TextFormat {
+                font_id: FontId::new(font_sz, FontFamily::Monospace),
+                color: label_color,
+                ..Default::default()
+            },
+        );
+        if let Some(val_preview) = row.value_preview.as_deref() {
+            job.append(
+                ": ",
+                0.0,
+                TextFormat {
+                    font_id: FontId::new(font_sz, FontFamily::Monospace),
+                    color: palette.ui.text_muted.to_color32(),
+                    ..Default::default()
+                },
+            );
+            job.append(
+                val_preview,
+                0.0,
+                TextFormat {
+                    font_id: FontId::new(font_sz, FontFamily::Monospace),
+                    color: dot_color,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let badge_w = if let Some(badge) = row.badge.as_deref() {
+            let badge_galley = ui.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    badge.to_owned(),
+                    FontId::new(scaled_font(zoom, 10.5), FontFamily::Monospace),
+                    palette.ui.text_muted.to_color32(),
+                )
+            });
+            badge_galley.size().x + zoom.scaled(12.0).round()
+        } else {
+            0.0
+        };
+
+        let avail_text_w = (text_right_limit - x - badge_w).max(8.0);
+        job.wrap.max_width = avail_text_w;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        let text_w = galley.size().x;
+        let text_pos = Pos2::new(x, row_rect.center().y - galley.size().y * 0.5);
+        let text_clip = Rect::from_min_max(
+            Pos2::new(x, row_rect.top()),
+            Pos2::new(text_right_limit, row_rect.bottom()),
+        );
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(text_clip))
+            .galley(text_pos, galley, palette.ui.text_primary.to_color32());
+
+        if let Some(badge) = row.badge.as_deref() {
+            let bx = x + text_w.min(avail_text_w) + zoom.scaled(6.0).round();
+            if bx + zoom.scaled(16.0) < text_right_limit {
+                let badge_font = FontId::new(scaled_font(zoom, 10.5), FontFamily::Monospace);
+                let bgalley = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(
+                        badge.to_owned(),
+                        badge_font,
+                        palette.ui.text_muted.to_color32(),
+                    )
+                });
+                let pad_x = zoom.scaled(5.0).round();
+                let pill_w = (bgalley.size().x + pad_x * 2.0).min(text_right_limit - bx);
+                let pill_h = (bgalley.size().y + zoom.scaled(3.0)).min(row_h - 4.0);
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(bx, row_rect.center().y - pill_h * 0.5),
+                    Vec2::new(pill_w, pill_h),
+                );
+                let pill_bg = blend_color(
+                    palette.ui.bg_elevated.to_color32(),
+                    dot_color,
+                    0.10,
+                );
+                ui.painter().rect(
+                    pill_rect,
+                    CornerRadius::same(4),
+                    pill_bg,
+                    Stroke::new(1.0, palette.ui.border.to_color32()),
+                    egui::StrokeKind::Inside,
+                );
+                let text_p = Pos2::new(
+                    pill_rect.left() + pad_x,
+                    pill_rect.center().y - bgalley.size().y * 0.5,
+                );
+                ui.painter()
+                    .with_clip_rect(ui.clip_rect().intersect(pill_rect))
+                    .galley(text_p, bgalley, palette.ui.text_muted.to_color32());
+            }
+        }
+    }
+
+    if row_resp.clicked() && !tri_clicked && !copy_btn_clicked {
+        actions.push(StructuredPreviewAction::JumpToByte(row.byte_offset));
+    }
+}
+
+fn paint_disclosure_triangle(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    expanded: bool,
+    color: Color32,
+) {
+    let pts = if expanded {
+        vec![
+            Pos2::new(center.x - radius, center.y - radius * 0.55),
+            Pos2::new(center.x + radius, center.y - radius * 0.55),
+            Pos2::new(center.x, center.y + radius * 0.75),
+        ]
+    } else {
+        vec![
+            Pos2::new(center.x - radius * 0.55, center.y - radius),
+            Pos2::new(center.x + radius * 0.75, center.y),
+            Pos2::new(center.x - radius * 0.55, center.y + radius),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn paint_mini_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    font_size: f32,
+    palette: &ThemePalette,
+    id_salt: (&str, usize),
+) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(id_salt), Sense::click());
+    let bg = if resp.hovered() {
+        palette.ui.accent.to_color32()
+    } else {
+        palette.ui.bg_elevated.to_color32()
+    };
+    let fg = if resp.hovered() {
+        palette.ui.accent_text.to_color32()
+    } else {
+        palette.ui.text_primary.to_color32()
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        bg,
+        Stroke::new(1.0, palette.ui.border.to_color32()),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::new(font_size, FontFamily::Proportional),
+        fg,
+    );
+    resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeRegistry;
+
+    fn sample_tree() -> TreeNode {
+        TreeNode {
+            id: 1,
+            key: None,
+            display_label: "root".to_owned(),
+            value_preview: None,
+            kind: ValueKind::Object,
+            path: "$".to_owned(),
+            copy_value: "{}".to_owned(),
+            byte_offset: 0,
+            badge: Some("{2}".to_owned()),
+            children: vec![
+                TreeNode {
+                    id: 2,
+                    key: Some("server".to_owned()),
+                    display_label: "server".to_owned(),
+                    value_preview: None,
+                    kind: ValueKind::Object,
+                    path: "$.server".to_owned(),
+                    copy_value: "{\"port\":8080}".to_owned(),
+                    byte_offset: 10,
+                    badge: Some("{1}".to_owned()),
+                    children: vec![TreeNode {
+                        id: 3,
+                        key: Some("port".to_owned()),
+                        display_label: "port".to_owned(),
+                        value_preview: Some("8080".to_owned()),
+                        kind: ValueKind::Number,
+                        path: "$.server.port".to_owned(),
+                        copy_value: "8080".to_owned(),
+                        byte_offset: 20,
+                        badge: None,
+                        children: Vec::new(),
+                    }],
+                },
+                TreeNode {
+                    id: 4,
+                    key: Some("tags".to_owned()),
+                    display_label: "tags".to_owned(),
+                    value_preview: None,
+                    kind: ValueKind::Array,
+                    path: "$.tags".to_owned(),
+                    copy_value: "[\"rust\"]".to_owned(),
+                    byte_offset: 35,
+                    badge: Some("[1]".to_owned()),
+                    children: vec![TreeNode {
+                        id: 5,
+                        key: Some("[0]".to_owned()),
+                        display_label: "[0]".to_owned(),
+                        value_preview: Some("\"rust\"".to_owned()),
+                        kind: ValueKind::String,
+                        path: "$.tags[0]".to_owned(),
+                        copy_value: "rust".to_owned(),
+                        byte_offset: 45,
+                        badge: None,
+                        children: Vec::new(),
+                    }],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn auto_expands_root_and_depth_one_and_filters_with_ancestors() {
+        let root = sample_tree();
+        let mut state = TreeViewState::default();
+        state.sync_document(Some(&root), 1);
+        state.rebuild_flat_rows_if_needed(Some(&root));
+
+        // Root (1), server (2), port (3), tags (4), [0] (5) are all visible initially.
+        assert_eq!(state.flat_rows.len(), 5);
+
+        // Collapse all, then filter for "8080" -> must auto-include root + server + port!
+        state.expanded_ids.clear();
+        state.layout_dirty = true;
+        state.rebuild_flat_rows_if_needed(Some(&root));
+        assert_eq!(state.flat_rows.len(), 1);
+
+        state.search_query = "8080".to_owned();
+        state.rebuild_flat_rows_if_needed(Some(&root));
+        let labels: Vec<&str> = state
+            .flat_rows
+            .iter()
+            .map(|r| r.display_label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["root", "server", "port"]);
+        assert_eq!(state.match_count, 1);
+        assert!(state.flat_rows[0].is_expanded);
+        assert!(state.flat_rows[1].is_expanded);
+        assert!(state.flat_rows[2].is_match);
+    }
+
+    #[test]
+    fn headless_tree_view_renders_cleanly() {
+        let root = sample_tree();
+        let mut state = TreeViewState::default();
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("one-dark").clone();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let actions = state.show(ui, Some(&root), 1, &palette, ZoomState::default());
+            assert!(actions.is_empty());
+        });
+        assert!(!output.shapes.is_empty());
+        output.textures_delta.clear();
+    }
+}

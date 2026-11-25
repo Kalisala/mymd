@@ -1,15 +1,18 @@
 pub mod highlighter;
 pub mod popup;
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Arc;
 
-use egui::text::{CCursor, CCursorRange};
+use egui::text::{CCursor, CCursorRange, LayoutJob};
 use egui::{Align, CornerRadius, EventFilter, FontId, Rect, ScrollArea, SurrenderFocusOn, pos2, vec2};
 
 use crate::intellisense::{apply_completion, compute_completions};
 use crate::model::{
-    CompletionItem, CompletionRequest, CompletionResult, FormatAction, HeadingAnchor, ThemePalette,
-    ZoomState, byte_to_char, char_to_byte, cursor_line_col,
+    CompletionItem, CompletionRequest, CompletionResult, CsvDelimiter, FileType, FormatAction,
+    HeadingAnchor, ThemePalette, ZoomState, byte_to_char, char_to_byte, cursor_line_col,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -20,6 +23,66 @@ pub struct EditorOutput {
     pub scroll_offset_y: f32,
     pub content_height: f32,
     pub viewport_height: f32,
+}
+
+#[derive(Debug, Clone)]
+struct CachedEditorLayoutJob {
+    text_len: usize,
+    text_hash: u64,
+    wrap_width_px: u32,
+    zoom_percent: u32,
+    theme_id: String,
+    file_type: FileType,
+    csv_delimiter: CsvDelimiter,
+    csv_has_header: bool,
+    job: Arc<LayoutJob>,
+}
+
+impl CachedEditorLayoutJob {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        text: &str,
+        text_hash: u64,
+        wrap_width_px: u32,
+        zoom_percent: u32,
+        theme_id: &str,
+        file_type: FileType,
+        csv_delimiter: CsvDelimiter,
+        csv_has_header: bool,
+    ) -> bool {
+        self.text_len == text.len()
+            && self.text_hash == text_hash
+            && self.wrap_width_px == wrap_width_px
+            && self.zoom_percent == zoom_percent
+            && self.theme_id == theme_id
+            && self.file_type == file_type
+            && self.csv_delimiter == csv_delimiter
+            && self.csv_has_header == csv_has_header
+            && self.job.text == text
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedTextMeta {
+    text_hash: u64,
+    text_len: usize,
+    line_count: usize,
+    char_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedCursorPos {
+    text_hash: u64,
+    text_len: usize,
+    cursor_char: usize,
+    line_col: (usize, usize),
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug, Default)]
@@ -39,11 +102,55 @@ pub struct EditorState {
     pending_focus: bool,
     pending_scroll_to_cursor: bool,
     scroll_popup_to_selected: bool,
+    cached_layout_job: Option<CachedEditorLayoutJob>,
+    cached_text_meta: Option<CachedTextMeta>,
+    cached_cursor_pos: Option<CachedCursorPos>,
 }
 
 impl EditorState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn resolve_text_meta(&mut self, text: &str, text_hash: u64) -> (usize, usize) {
+        if let Some(meta) = self.cached_text_meta {
+            if meta.text_hash == text_hash && meta.text_len == text.len() {
+                return (meta.line_count, meta.char_count);
+            }
+        }
+        let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let char_count = text.chars().count();
+        self.cached_text_meta = Some(CachedTextMeta {
+            text_hash,
+            text_len: text.len(),
+            line_count,
+            char_count,
+        });
+        (line_count, char_count)
+    }
+
+    fn resolve_line_col(
+        &mut self,
+        text: &str,
+        text_hash: u64,
+        cursor_char: usize,
+    ) -> (usize, usize) {
+        if let Some(cached) = self.cached_cursor_pos {
+            if cached.text_hash == text_hash
+                && cached.text_len == text.len()
+                && cached.cursor_char == cursor_char
+            {
+                return cached.line_col;
+            }
+        }
+        let line_col = cursor_line_col(text, cursor_char);
+        self.cached_cursor_pos = Some(CachedCursorPos {
+            text_hash,
+            text_len: text.len(),
+            cursor_char,
+            line_col,
+        });
+        line_col
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -57,19 +164,57 @@ impl EditorState {
         zoom: ZoomState,
         show_line_numbers: bool,
     ) -> EditorOutput {
+        self.show_for_file_type(
+            ui,
+            text,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            base_dir,
+            headings,
+            palette,
+            zoom,
+            show_line_numbers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_for_file_type(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &mut String,
+        file_type: FileType,
+        csv_delimiter: CsvDelimiter,
+        csv_has_header: bool,
+        base_dir: Option<&Path>,
+        headings: &[HeadingAnchor],
+        palette: &ThemePalette,
+        zoom: ZoomState,
+        show_line_numbers: bool,
+    ) -> EditorOutput {
         let mut changed = false;
         let editor_id = ui.scope_id().with("mymd_editor_text_edit");
         let popup_id = ui.scope_id().with("mymd_editor_completion_popup");
+        let is_markdown = file_type == FileType::Markdown;
 
-        // 1. Intercept popup keys BEFORE TextEdit processes input.
-        let keys = popup::intercept_popup_keys(ui.ctx(), self.popup_open);
+        if !is_markdown {
+            self.popup_open = false;
+            self.cached_completions = None;
+        }
+
+        // 1. Intercept popup keys BEFORE TextEdit processes input (Markdown only).
+        let keys = if is_markdown {
+            popup::intercept_popup_keys(ui.ctx(), self.popup_open)
+        } else {
+            popup::PopupKeyEvents::default()
+        };
         if keys.dismiss {
             self.popup_open = false;
             self.popup_dismissed_at_cursor = Some(self.cursor_char);
         }
 
         self.scroll_popup_to_selected = false;
-        if self.popup_open {
+        if is_markdown && self.popup_open {
             if let Some(result) = &self.cached_completions {
                 let len = result.items.len();
                 if len > 0 {
@@ -103,9 +248,11 @@ impl EditorState {
             }
         }
 
+        let mut text_hash = hash_str(text);
+        let (mut line_count, mut max_chars) = self.resolve_text_meta(text, text_hash);
+
         // Apply any pending cursor / focus before TextEdit::show loads its state.
         if let Some((start_char, end_char)) = self.pending_cursor.take() {
-            let max_chars = text.chars().count();
             let start_c = CCursor::new(start_char.min(max_chars));
             let end_c = CCursor::new(end_char.min(max_chars));
             let mut te_state = egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
@@ -142,19 +289,25 @@ impl EditorState {
 
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(ui.scope_id().with("mymd_editor_scroll"))
+            .wheel_scroll_multiplier(vec2(1.0, 1.6))
             .auto_shrink([false, false]);
         if let Some(y) = self.pending_scroll_y.take() {
             scroll_area = scroll_area.vertical_scroll_offset(y);
         }
 
-        let base_font_size = zoom.scaled(14.5);
-        let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let base_font_size = zoom.scaled(14.5).round().max(8.0);
         let digits = ((line_count as f64).log10().floor() as usize + 1).max(3);
         let gutter_width = if show_line_numbers {
             (digits as f32) * (base_font_size * 0.62) + 18.0
         } else {
             0.0
         };
+
+        let zoom_percent = zoom.percent();
+        let active_line_for_gutter = self.resolve_line_col(text, text_hash, self.cursor_char).0;
+        let cursor_char_snapshot = self.cursor_char;
+        let popup_open = self.popup_open;
+        let cached_job_slot = &mut self.cached_layout_job;
 
         let scroll_output = scroll_area.show(ui, |ui| {
             let min_viewport_h = ui.available_height().max(120.0);
@@ -171,12 +324,45 @@ impl EditorState {
 
                 let editor_width = ui.available_width().max(40.0);
                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let job = highlighter::build_markdown_layout_job(
-                        buf.as_str(),
+                    let s = buf.as_str();
+                    let wrap_width_px = wrap_width.max(0.0).round() as u32;
+                    let buf_hash = hash_str(s);
+                    if let Some(cached) = cached_job_slot.as_ref() {
+                        if cached.matches(
+                            s,
+                            buf_hash,
+                            wrap_width_px,
+                            zoom_percent,
+                            &palette.id,
+                            file_type,
+                            csv_delimiter,
+                            csv_has_header,
+                        ) {
+                            let job = (*cached.job).clone();
+                            return ui.fonts_mut(|f| f.layout_job(job));
+                        }
+                    }
+
+                    let job = highlighter::build_layout_job(
+                        s,
+                        file_type,
+                        csv_delimiter,
+                        csv_has_header,
                         wrap_width,
                         palette,
                         zoom,
                     );
+                    *cached_job_slot = Some(CachedEditorLayoutJob {
+                        text_len: s.len(),
+                        text_hash: buf_hash,
+                        wrap_width_px,
+                        zoom_percent,
+                        theme_id: palette.id.clone(),
+                        file_type,
+                        csv_delimiter,
+                        csv_has_header,
+                        job: Arc::new(job.clone()),
+                    });
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
 
@@ -191,7 +377,7 @@ impl EditorState {
                         horizontal_arrows: true,
                         vertical_arrows: true,
                         tab: true,
-                        escape: self.popup_open,
+                        escape: popup_open && file_type == FileType::Markdown,
                     })
                     .layouter(&mut layouter)
                     .show(ui);
@@ -211,8 +397,8 @@ impl EditorState {
                     ui,
                     gutter_rect,
                     &te_output,
-                    self.cursor_char,
-                    text,
+                    active_line_for_gutter,
+                    cursor_char_snapshot,
                     palette,
                     base_font_size,
                 );
@@ -229,6 +415,9 @@ impl EditorState {
         let te_changed = te_output.response.changed();
         if te_changed {
             changed = true;
+            text_hash = hash_str(text);
+            (line_count, max_chars) = self.resolve_text_meta(text, text_hash);
+            let _ = line_count;
         }
 
         // Update scroll metrics.
@@ -239,7 +428,6 @@ impl EditorState {
         // Update cursor & selection from TextEditOutput.
         let prev_cursor = self.cursor_char;
         if let Some(range) = te_output.cursor_range {
-            let max_chars = text.chars().count();
             let primary = range.primary.index.0.min(max_chars);
             let secondary = range.secondary.index.0.min(max_chars);
             self.cursor_char = primary;
@@ -248,11 +436,8 @@ impl EditorState {
             } else {
                 None
             };
-        } else {
-            let max_chars = text.chars().count();
-            if self.cursor_char > max_chars {
-                self.cursor_char = max_chars;
-            }
+        } else if self.cursor_char > max_chars {
+            self.cursor_char = max_chars;
         }
 
         if self.pending_scroll_to_cursor {
@@ -275,11 +460,17 @@ impl EditorState {
         self.last_text_len = text.len();
 
         let has_focus = te_output.response.has_focus();
-        let should_query = keys.explicit_trigger
-            || (has_focus
-                && (te_changed || text_len_changed || (self.popup_open && self.cursor_char != prev_cursor)));
+        let should_query = is_markdown
+            && (keys.explicit_trigger
+                || (has_focus
+                    && (te_changed
+                        || text_len_changed
+                        || (self.popup_open && self.cursor_char != prev_cursor))));
 
-        if should_query {
+        if !is_markdown {
+            self.popup_open = false;
+            self.cached_completions = None;
+        } else if should_query {
             let is_dismissed_here =
                 !keys.explicit_trigger && self.popup_dismissed_at_cursor == Some(self.cursor_char);
             if is_dismissed_here {
@@ -335,7 +526,9 @@ impl EditorState {
                 ) {
                     if let Some(item) = result.items.get(clicked_idx) {
                         self.accept_completion_item(text, item);
-                        let max_chars = text.chars().count();
+                        text_hash = hash_str(text);
+                        let (_, new_max_chars) = self.resolve_text_meta(text, text_hash);
+                        max_chars = new_max_chars;
                         let new_cc = CCursor::new(self.cursor_char.min(max_chars));
                         let mut te_state =
                             egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
@@ -351,7 +544,7 @@ impl EditorState {
             }
         }
 
-        let line_col = cursor_line_col(text, self.cursor_char);
+        let line_col = self.resolve_line_col(text, text_hash, self.cursor_char);
         EditorOutput {
             changed,
             cursor_char: self.cursor_char,
@@ -666,8 +859,8 @@ fn draw_line_number_gutter(
     ui: &egui::Ui,
     gutter_rect: Rect,
     te_output: &egui::text_edit::TextEditOutput,
-    cursor_char: usize,
-    text: &str,
+    active_line: usize,
+    _cursor_char: usize,
     palette: &ThemePalette,
     base_font_size: f32,
 ) {
@@ -680,9 +873,8 @@ fn draw_line_number_gutter(
         egui::Stroke::new(1.0, palette.ui.border.to_color32()),
     );
 
-    let (active_line, _) = cursor_line_col(text, cursor_char);
     let clip = ui.clip_rect();
-    let gutter_font = FontId::monospace((base_font_size * 0.85).max(9.0));
+    let gutter_font = FontId::monospace((base_font_size * 0.85).round().max(9.0));
     let normal_color = palette.editor.gutter_text.to_color32();
     let active_color = palette.editor.text.to_color32();
 
@@ -705,8 +897,11 @@ fn draw_line_number_gutter(
     for row in rows {
         if is_line_start {
             let row_top = te_output.galley_pos.y + row.pos.y;
+            if row_top > clip.bottom() {
+                break;
+            }
             let row_bottom = row_top + row.size.y;
-            if row_bottom >= clip.top() && row_top <= clip.bottom() {
+            if row_bottom >= clip.top() {
                 if line_num == active_line {
                     let active_rect = Rect::from_min_max(
                         pos2(gutter_rect.left(), row_top),
@@ -854,5 +1049,282 @@ mod tests {
         assert_eq!(ed.pending_scroll_y, Some(0.0));
         ed.set_scroll_y(123.5);
         assert_eq!(ed.pending_scroll_y, Some(123.5));
+    }
+
+    #[test]
+    fn text_meta_and_cursor_caches_reuse_and_invalidate() {
+        let mut ed = EditorState::new();
+        let mut text = String::from("line1\nline2 🚀");
+        let h1 = hash_str(&text);
+
+        assert_eq!(ed.resolve_text_meta(&text, h1), (2, 13));
+        assert_eq!(ed.resolve_line_col(&text, h1, 8), (2, 3));
+        // Repeated query hits cached values cleanly
+        assert_eq!(ed.resolve_text_meta(&text, h1), (2, 13));
+        assert_eq!(ed.resolve_line_col(&text, h1, 8), (2, 3));
+
+        // Cursor change updates line/col without invalidating text meta
+        assert_eq!(ed.resolve_line_col(&text, h1, 13), (2, 8));
+
+        // Text change invalidates both caches cleanly
+        text.push_str("\nline3");
+        let h2 = hash_str(&text);
+        assert_eq!(ed.resolve_text_meta(&text, h2), (3, 19));
+        assert_eq!(ed.resolve_line_col(&text, h2, 16), (3, 3));
+    }
+
+    #[test]
+    fn galley_cache_invalidates_on_file_type_csv_delimiter_and_header_changes() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let text = "a,b\n1,2";
+        let job = highlighter::build_layout_job(
+            text,
+            FileType::Csv,
+            CsvDelimiter::Auto,
+            true,
+            500.0,
+            &palette,
+            ZoomState::default(),
+        );
+
+        let cached = CachedEditorLayoutJob {
+            text_len: text.len(),
+            text_hash: hash_str(text),
+            wrap_width_px: 500,
+            zoom_percent: 100,
+            theme_id: palette.id.clone(),
+            file_type: FileType::Csv,
+            csv_delimiter: CsvDelimiter::Auto,
+            csv_has_header: true,
+            job: Arc::new(job),
+        };
+
+        assert!(cached.matches(
+            text,
+            hash_str(text),
+            500,
+            100,
+            &palette.id,
+            FileType::Csv,
+            CsvDelimiter::Auto,
+            true,
+        ));
+
+        // Changing file_type, csv_delimiter, or csv_has_header invalidates cache
+        assert!(!cached.matches(
+            text,
+            hash_str(text),
+            500,
+            100,
+            &palette.id,
+            FileType::PlainText,
+            CsvDelimiter::Auto,
+            true,
+        ));
+        assert!(!cached.matches(
+            text,
+            hash_str(text),
+            500,
+            100,
+            &palette.id,
+            FileType::Csv,
+            CsvDelimiter::Semicolon,
+            true,
+        ));
+        assert!(!cached.matches(
+            text,
+            hash_str(text),
+            500,
+            100,
+            &palette.id,
+            FileType::Csv,
+            CsvDelimiter::Auto,
+            false,
+        ));
+        assert!(!cached.matches(
+            text,
+            hash_str(text),
+            500,
+            100,
+            "other-theme",
+            FileType::Csv,
+            CsvDelimiter::Auto,
+            true,
+        ));
+    }
+
+    #[test]
+    fn show_for_file_type_gates_intellisense_and_updates_galley_cache() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let mut ed = EditorState::new();
+        ed.popup_open = true;
+        ed.cached_completions = Some(CompletionResult {
+            items: Vec::new(),
+            trigger: "#".to_owned(),
+        });
+        let mut text = String::from("{\"k\": \"v\"}");
+        let ctx = egui::Context::default();
+
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Json,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+            );
+        });
+        out1.textures_delta.clear();
+
+        assert!(!ed.popup_open);
+        assert!(ed.cached_completions.is_none());
+        let first_job = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().job);
+        assert_eq!(ed.cached_layout_job.as_ref().unwrap().file_type, FileType::Json);
+
+        // Same inputs reuse the exact cached LayoutJob Arc
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Json,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+            );
+        });
+        out2.textures_delta.clear();
+        let second_job = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().job);
+        assert!(Arc::ptr_eq(&first_job, &second_job));
+
+        // Changing file_type invalidates and replaces the cached LayoutJob
+        let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::PlainText,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+            );
+        });
+        out3.textures_delta.clear();
+        let third_job = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().job);
+        assert!(!Arc::ptr_eq(&second_job, &third_job));
+        assert_eq!(ed.cached_layout_job.as_ref().unwrap().file_type, FileType::PlainText);
+    }
+
+    #[test]
+    fn theme_mode_switch_rebuilds_galley_against_new_font_atlas() {
+        let registry = crate::theme::ThemeRegistry::new_with_builtins();
+        let dark = registry.get("one-dark").clone();
+        let light = registry.get("github-light").clone();
+
+        let mut ed = EditorState::new();
+        let mut text = String::from("{\n  \"hello\": \"world\",\n  \"count\": 42\n}");
+        let ctx = egui::Context::default();
+
+        // Frame 1: Dark mode initializes Dark GlyphAtlas.
+        crate::theme::apply_egui_visuals(&ctx, &dark);
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Json,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &dark,
+                ZoomState::default(),
+                true,
+            );
+        });
+        out1.textures_delta.clear();
+
+        // Frame 2: Mid-frame switch to Light mode (just like clicking toolbar ToggleThemeMode),
+        // laying out with the Light palette while this frame still uses Dark's atlas.
+        let mut galley_frame2 = None;
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::theme::apply_egui_visuals(ui.ctx(), &light);
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Json,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &light,
+                ZoomState::default(),
+                true,
+            );
+            let job = (*ed.cached_layout_job.as_ref().unwrap().job).clone();
+            galley_frame2 = Some(ui.fonts_mut(|f| f.layout_job(job)));
+        });
+        out2.textures_delta.clear();
+        let job_frame2 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().job);
+        let galley_frame2 = galley_frame2.expect("frame 2 galley");
+
+        // Frame 3: Next frame begins with rebuilt Light GlyphAtlas (`Fonts::begin_pass` cleared epaint cache).
+        // `cached_layout_job` should reuse the exact Light LayoutJob without re-tokenizing,
+        // while `epaint` lays out a fresh `Arc<Galley>` against the new Light atlas.
+        let mut galley_frame3 = None;
+        let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Json,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &light,
+                ZoomState::default(),
+                true,
+            );
+            let job = (*ed.cached_layout_job.as_ref().unwrap().job).clone();
+            galley_frame3 = Some(ui.fonts_mut(|f| f.layout_job(job)));
+        });
+        out3.textures_delta.clear();
+        let job_frame3 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().job);
+        let galley_frame3 = galley_frame3.expect("frame 3 galley");
+
+        assert!(Arc::ptr_eq(&job_frame2, &job_frame3));
+        assert!(!Arc::ptr_eq(&galley_frame2, &galley_frame3));
+
+        // Frame 4: Stable Light pass hits epaint's GalleyCache in O(1) as well.
+        let mut galley_frame4 = None;
+        let mut out4 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Json,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &light,
+                ZoomState::default(),
+                true,
+            );
+            let job = (*ed.cached_layout_job.as_ref().unwrap().job).clone();
+            galley_frame4 = Some(ui.fonts_mut(|f| f.layout_job(job)));
+        });
+        out4.textures_delta.clear();
+        let galley_frame4 = galley_frame4.expect("frame 4 galley");
+        assert!(Arc::ptr_eq(&galley_frame3, &galley_frame4));
     }
 }

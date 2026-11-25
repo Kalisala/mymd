@@ -6,5 +6,7 @@ pub mod editor;
 pub mod intellisense;
 pub mod model;
 pub mod preview;
+pub mod shell_integration;
+pub mod structured;
 pub mod theme;
 pub mod toolbar;

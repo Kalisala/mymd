@@ -1,1 +1,2428 @@
-// Implemented in Stage 2
+use std::path::PathBuf;
+use std::time::Instant;
+
+use egui::containers::menu::MenuButton;
+use egui::text::LayoutJob;
+use egui::{
+    Align, Align2, Atom, AtomKind, AtomPaintArgs, Button, Color32, CornerRadius, FontId, Frame,
+    Id, IntoSizedResult, Label, Margin, Modal, Order, RichText, ScrollArea, Sense, SizedAtomKind,
+    Stroke, TextFormat, TextWrapMode, Ui, Vec2, pos2, vec2,
+};
+
+use crate::document::Document;
+use crate::model::{
+    AppConfig, CsvDelimiter, DataToolAction, FileType, FormatAction, HeadingAnchor, MAX_ZOOM,
+    MIN_ZOOM, StructuredViewMode, ThemeMode, ThemePalette, ViewMode, ZoomState,
+};
+use crate::theme::ThemeRegistry;
+
+pub const TOAST_LIFETIME_SECS: f32 = 3.5;
+pub const TOAST_FADE_SECS: f32 = 0.6;
+const TOOLBAR_BTN_H: f32 = 32.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarIcon {
+    File,
+    Bold,
+    Italic,
+    Strike,
+    InlineCode,
+    Heading(u8),
+    Link,
+    Image,
+    BulletList,
+    NumberedList,
+    TaskList,
+    Quote,
+    CodeBlock,
+    Table,
+    HorizontalRule,
+    ViewEditor,
+    ViewSplit,
+    ViewPreview,
+    Outline,
+    Sync,
+    LineNumbers,
+    Sun,
+    Moon,
+    ChevronDown,
+    Tree,
+    Diagram,
+    FormatPretty,
+    Minify,
+    Validate,
+    HeaderRow,
+    Delimiter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarItem {
+    FileMenu,
+    FormatButton {
+        icon: ToolbarIcon,
+        tooltip: &'static str,
+        action: FormatAction,
+    },
+    DataToolButton {
+        icon: ToolbarIcon,
+        label: &'static str,
+        tooltip: &'static str,
+        action: DataToolAction,
+    },
+    StructuredModeSegmented,
+    CsvHeaderToggle,
+    CsvDelimiterPicker,
+    ViewModeSegmented,
+    OutlineToggle,
+    ScrollSyncToggle,
+    LineNumbersToggle,
+    ThemePicker,
+    ThemeModeToggle,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolbarGroup {
+    pub items: &'static [ToolbarItem],
+    pub tight_spacing: bool,
+    pub separator_after: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolbarProfile {
+    pub file_type: FileType,
+    pub groups: &'static [ToolbarGroup],
+}
+
+const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
+    ToolbarGroup {
+        items: &[ToolbarItem::FileMenu],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Bold,
+                tooltip: "Bold (Ctrl+B)",
+                action: FormatAction::Bold,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Italic,
+                tooltip: "Italic (Ctrl+I)",
+                action: FormatAction::Italic,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Strike,
+                tooltip: "Strikethrough",
+                action: FormatAction::Strikethrough,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::InlineCode,
+                tooltip: "Inline Code",
+                action: FormatAction::InlineCode,
+            },
+        ],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Heading(1),
+                tooltip: "Heading 1",
+                action: FormatAction::Heading(1),
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Heading(2),
+                tooltip: "Heading 2",
+                action: FormatAction::Heading(2),
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Heading(3),
+                tooltip: "Heading 3",
+                action: FormatAction::Heading(3),
+            },
+        ],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Link,
+                tooltip: "Insert Link (Ctrl+K)",
+                action: FormatAction::Link,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Image,
+                tooltip: "Insert Image",
+                action: FormatAction::Image,
+            },
+        ],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::BulletList,
+                tooltip: "Bullet List",
+                action: FormatAction::BulletList,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::NumberedList,
+                tooltip: "Numbered List",
+                action: FormatAction::NumberedList,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::TaskList,
+                tooltip: "Task List",
+                action: FormatAction::TaskList,
+            },
+        ],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Quote,
+                tooltip: "Blockquote",
+                action: FormatAction::Blockquote,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::CodeBlock,
+                tooltip: "Fenced Code Block",
+                action: FormatAction::CodeBlock,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::Table,
+                tooltip: "Insert Markdown Table",
+                action: FormatAction::Table,
+            },
+            ToolbarItem::FormatButton {
+                icon: ToolbarIcon::HorizontalRule,
+                tooltip: "Insert Horizontal Rule",
+                action: FormatAction::HorizontalRule,
+            },
+        ],
+        tight_spacing: true,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::OutlineToggle,
+            ToolbarItem::ScrollSyncToggle,
+            ToolbarItem::LineNumbersToggle,
+        ],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ThemePicker, ToolbarItem::ThemeModeToggle],
+        tight_spacing: false,
+        separator_after: false,
+    },
+];
+
+const JSON_GROUPS: &[ToolbarGroup] = &[
+    ToolbarGroup {
+        items: &[ToolbarItem::FileMenu],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::DataToolButton {
+                icon: ToolbarIcon::FormatPretty,
+                label: "Format",
+                tooltip: "Format / Pretty-print JSON (Ctrl+Shift+F)",
+                action: DataToolAction::PrettyPrint,
+            },
+            ToolbarItem::DataToolButton {
+                icon: ToolbarIcon::Minify,
+                label: "Minify",
+                tooltip: "Minify JSON to compact form",
+                action: DataToolAction::Minify,
+            },
+            ToolbarItem::DataToolButton {
+                icon: ToolbarIcon::Validate,
+                label: "Validate",
+                tooltip: "Validate JSON syntax",
+                action: DataToolAction::Validate,
+            },
+        ],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::StructuredModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::LineNumbersToggle],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ThemePicker, ToolbarItem::ThemeModeToggle],
+        tight_spacing: false,
+        separator_after: false,
+    },
+];
+
+const XML_GROUPS: &[ToolbarGroup] = &[
+    ToolbarGroup {
+        items: &[ToolbarItem::FileMenu],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::DataToolButton {
+                icon: ToolbarIcon::FormatPretty,
+                label: "Format",
+                tooltip: "Format / Pretty-print XML (Ctrl+Shift+F)",
+                action: DataToolAction::PrettyPrint,
+            },
+            ToolbarItem::DataToolButton {
+                icon: ToolbarIcon::Minify,
+                label: "Minify",
+                tooltip: "Minify XML to compact form",
+                action: DataToolAction::Minify,
+            },
+            ToolbarItem::DataToolButton {
+                icon: ToolbarIcon::Validate,
+                label: "Validate",
+                tooltip: "Validate XML syntax",
+                action: DataToolAction::Validate,
+            },
+        ],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::StructuredModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::LineNumbersToggle],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ThemePicker, ToolbarItem::ThemeModeToggle],
+        tight_spacing: false,
+        separator_after: false,
+    },
+];
+
+const CSV_GROUPS: &[ToolbarGroup] = &[
+    ToolbarGroup {
+        items: &[ToolbarItem::FileMenu],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::CsvHeaderToggle,
+            ToolbarItem::CsvDelimiterPicker,
+            ToolbarItem::DataToolButton {
+                icon: ToolbarIcon::Validate,
+                label: "Validate",
+                tooltip: "Validate CSV structure and column counts",
+                action: DataToolAction::Validate,
+            },
+        ],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::StructuredModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::LineNumbersToggle],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ThemePicker, ToolbarItem::ThemeModeToggle],
+        tight_spacing: false,
+        separator_after: false,
+    },
+];
+
+const PLAIN_TEXT_GROUPS: &[ToolbarGroup] = &[
+    ToolbarGroup {
+        items: &[ToolbarItem::FileMenu],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::LineNumbersToggle],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ThemePicker, ToolbarItem::ThemeModeToggle],
+        tight_spacing: false,
+        separator_after: false,
+    },
+];
+
+pub fn toolbar_profile_for(file_type: FileType) -> ToolbarProfile {
+    match file_type {
+        FileType::Markdown => ToolbarProfile {
+            file_type,
+            groups: MARKDOWN_GROUPS,
+        },
+        FileType::Json => ToolbarProfile {
+            file_type,
+            groups: JSON_GROUPS,
+        },
+        FileType::Xml => ToolbarProfile {
+            file_type,
+            groups: XML_GROUPS,
+        },
+        FileType::Csv => ToolbarProfile {
+            file_type,
+            groups: CSV_GROUPS,
+        },
+        FileType::PlainText => ToolbarProfile {
+            file_type,
+            groups: PLAIN_TEXT_GROUPS,
+        },
+    }
+}
+
+/// User actions emitted by the top toolbar, outline panel, and status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolbarAction {
+    NewFile,
+    NewFileWithType(FileType),
+    SetFileType(FileType),
+    OpenFile,
+    OpenRecent(PathBuf),
+    ClearRecent,
+    Save,
+    SaveAs,
+    RegisterFileAssociations,
+    UnregisterFileAssociations,
+    Format(FormatAction),
+    DataTool(DataToolAction),
+    SetStructuredViewMode(StructuredViewMode),
+    ToggleCsvHeader,
+    SetCsvDelimiter(CsvDelimiter),
+    SetViewMode(ViewMode),
+    ToggleOutline,
+    ToggleScrollSync,
+    ToggleLineNumbers,
+    SelectTheme(String),
+    ImportTheme,
+    ExportTheme,
+    ToggleThemeMode,
+    JumpToHeading { slug: String, byte_offset: usize },
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+}
+
+/// Pending destructive operation guarded by the unsaved-changes modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingAction {
+    NewFile,
+    NewFileWithType(FileType),
+    OpenDialog,
+    OpenPath(PathBuf),
+    Exit,
+}
+
+impl PendingAction {
+    pub fn description(&self) -> String {
+        match self {
+            Self::NewFile => "creating a new document".to_owned(),
+            Self::NewFileWithType(ft) => format!("creating a new {} document", ft.display_name()),
+            Self::OpenDialog => "opening another file".to_owned(),
+            Self::OpenPath(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("the dropped file");
+                format!("opening '{name}'")
+            }
+            Self::Exit => "closing MyMD".to_owned(),
+        }
+    }
+}
+
+/// Choice returned by the unsaved-changes confirmation modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalAction {
+    Save,
+    Discard,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastNotification {
+    pub id: u64,
+    pub message: String,
+    pub level: ToastLevel,
+    pub created_at: Instant,
+}
+
+impl ToastNotification {
+    pub fn new(id: u64, message: impl Into<String>, level: ToastLevel) -> Self {
+        Self {
+            id,
+            message: message.into(),
+            level,
+            created_at: Instant::now(),
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> f32 {
+        self.created_at.elapsed().as_secs_f32()
+    }
+
+    pub fn opacity(&self) -> f32 {
+        let elapsed = self.elapsed_secs();
+        if elapsed >= TOAST_LIFETIME_SECS {
+            0.0
+        } else if elapsed <= TOAST_LIFETIME_SECS - TOAST_FADE_SECS {
+            1.0
+        } else {
+            ((TOAST_LIFETIME_SECS - elapsed) / TOAST_FADE_SECS).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Render the top toolbar from the declarative `ToolbarProfile` for `file_type`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_top_toolbar(
+    ui: &mut Ui,
+    file_type: FileType,
+    config: &AppConfig,
+    themes: &ThemeRegistry,
+    active_palette: &ThemePalette,
+    is_dirty: bool,
+    file_assoc_registered: bool,
+    structured_mode: StructuredViewMode,
+    csv_delimiter: CsvDelimiter,
+    detected_csv_delimiter: Option<u8>,
+    csv_has_header: bool,
+) -> Vec<ToolbarAction> {
+    let mut actions = Vec::new();
+    let ui_colors = &active_palette.ui;
+    let profile = toolbar_profile_for(file_type);
+
+    // Ensure every row inside `horizontal_wrapped` has exact TOOLBAR_BTN_H cross height.
+    ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+        ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
+        ui.spacing_mut().button_padding = vec2(8.0, 0.0);
+
+        let mut prev_had_separator = true;
+        for group in profile.groups {
+            if !prev_had_separator {
+                ui.add_space(4.0);
+            }
+            ui.spacing_mut().item_spacing.x = if group.tight_spacing { 2.0 } else { 5.0 };
+
+            for item in group.items {
+                match *item {
+                    ToolbarItem::FileMenu => {
+                        render_file_menu(
+                            ui,
+                            config,
+                            is_dirty,
+                            file_assoc_registered,
+                            active_palette,
+                            &mut actions,
+                        );
+                    }
+                    ToolbarItem::FormatButton {
+                        icon,
+                        tooltip,
+                        action,
+                    } => {
+                        if square_icon_button(
+                            ui,
+                            vec2(28.0, TOOLBAR_BTN_H),
+                            icon,
+                            16.0,
+                            tooltip,
+                            false,
+                            false,
+                            active_palette,
+                        )
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::Format(action));
+                        }
+                    }
+                    ToolbarItem::DataToolButton {
+                        icon,
+                        label,
+                        tooltip,
+                        action,
+                    } => {
+                        if render_icon_label_pill(
+                            ui,
+                            icon,
+                            14.5,
+                            label,
+                            12.5,
+                            active_palette.ui.bg_elevated.to_color32(),
+                            Stroke::new(1.0, active_palette.ui.border.to_color32()),
+                            active_palette.ui.text_primary.to_color32(),
+                            CornerRadius::same(6),
+                        )
+                        .on_hover_text(tooltip)
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::DataTool(action));
+                        }
+                    }
+                    ToolbarItem::StructuredModeSegmented => {
+                        render_structured_mode_segmented(
+                            ui,
+                            file_type,
+                            structured_mode,
+                            active_palette,
+                            &mut actions,
+                        );
+                    }
+                    ToolbarItem::CsvHeaderToggle => {
+                        if toggle_chip(
+                            ui,
+                            ToolbarIcon::HeaderRow,
+                            "Header",
+                            csv_has_header,
+                            "Treat first row as column headers",
+                            active_palette,
+                        )
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::ToggleCsvHeader);
+                        }
+                    }
+                    ToolbarItem::CsvDelimiterPicker => {
+                        render_csv_delimiter_picker(
+                            ui,
+                            csv_delimiter,
+                            detected_csv_delimiter,
+                            active_palette,
+                            &mut actions,
+                        );
+                    }
+                    ToolbarItem::ViewModeSegmented => {
+                        render_view_mode_segmented(
+                            ui,
+                            config.view_mode,
+                            active_palette,
+                            &mut actions,
+                        );
+                    }
+                    ToolbarItem::OutlineToggle => {
+                        if toggle_chip(
+                            ui,
+                            ToolbarIcon::Outline,
+                            "Outline",
+                            config.show_outline,
+                            "Toggle document outline sidebar",
+                            active_palette,
+                        )
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::ToggleOutline);
+                        }
+                    }
+                    ToolbarItem::ScrollSyncToggle => {
+                        if toggle_chip(
+                            ui,
+                            ToolbarIcon::Sync,
+                            "Sync",
+                            config.scroll_sync,
+                            "Toggle synchronized editor/preview scrolling",
+                            active_palette,
+                        )
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::ToggleScrollSync);
+                        }
+                    }
+                    ToolbarItem::LineNumbersToggle => {
+                        if toggle_chip(
+                            ui,
+                            ToolbarIcon::LineNumbers,
+                            "Lines",
+                            config.show_line_numbers,
+                            "Toggle editor line numbers",
+                            active_palette,
+                        )
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::ToggleLineNumbers);
+                        }
+                    }
+                    ToolbarItem::ThemePicker => {
+                        render_theme_picker(ui, themes, active_palette, &mut actions);
+                    }
+                    ToolbarItem::ThemeModeToggle => {
+                        let (mode_icon, mode_tooltip) = match active_palette.mode {
+                            ThemeMode::Dark => (ToolbarIcon::Sun, "Switch to Light theme"),
+                            ThemeMode::Light => (ToolbarIcon::Moon, "Switch to Dark theme"),
+                        };
+                        if square_icon_button(
+                            ui,
+                            vec2(TOOLBAR_BTN_H, TOOLBAR_BTN_H),
+                            mode_icon,
+                            16.0,
+                            mode_tooltip,
+                            false,
+                            true,
+                            active_palette,
+                        )
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::ToggleThemeMode);
+                        }
+                    }
+                }
+            }
+
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if group.separator_after {
+                toolbar_separator(ui, ui_colors.border.to_color32());
+                prev_had_separator = true;
+            } else {
+                prev_had_separator = false;
+            }
+        }
+    });
+
+    actions
+}
+
+fn render_file_menu(
+    ui: &mut Ui,
+    config: &AppConfig,
+    is_dirty: bool,
+    file_assoc_registered: bool,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let icon = icon_atom(
+        ToolbarIcon::File,
+        15.0,
+        palette.ui.text_primary.to_color32(),
+    );
+    let text = RichText::new(if is_dirty { "File *" } else { "File" })
+        .strong()
+        .size(13.5)
+        .color(if is_dirty {
+            palette.ui.warning.to_color32()
+        } else {
+            palette.ui.text_primary.to_color32()
+        });
+    let chevron = icon_atom(
+        ToolbarIcon::ChevronDown,
+        11.0,
+        palette.ui.text_muted.to_color32(),
+    );
+
+    let btn = Button::new((icon, text, chevron))
+        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .fill(palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(6));
+
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    MenuButton::from_button(btn).ui(ui, |ui| {
+        ui.spacing_mut().button_padding = prev_pad;
+        ui.set_min_width(220.0);
+
+        if ui
+            .add(Button::new("New").shortcut_text("Ctrl+N"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::NewFile);
+            ui.close();
+        }
+        ui.menu_button("New As", |ui| {
+            ui.set_min_width(180.0);
+            for (label, ft) in [
+                ("Markdown (.md)", FileType::Markdown),
+                ("JSON (.json)", FileType::Json),
+                ("XML (.xml)", FileType::Xml),
+                ("CSV (.csv)", FileType::Csv),
+                ("Plain Text (.txt)", FileType::PlainText),
+            ] {
+                if ui.button(label).clicked() {
+                    actions.push(ToolbarAction::NewFileWithType(ft));
+                    ui.close();
+                }
+            }
+        });
+        if ui
+            .add(Button::new("Open…").shortcut_text("Ctrl+O"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::OpenFile);
+            ui.close();
+        }
+        if ui
+            .add(Button::new("Save").shortcut_text("Ctrl+S"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::Save);
+            ui.close();
+        }
+        if ui
+            .add(Button::new("Save As…").shortcut_text("Ctrl+Shift+S"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::SaveAs);
+            ui.close();
+        }
+
+        ui.separator();
+
+        ui.menu_button("Recent Files", |ui| {
+            ui.set_min_width(260.0);
+            if config.recent_files.is_empty() {
+                ui.add_enabled(
+                    false,
+                    Label::new(
+                        RichText::new("No recent files")
+                            .color(palette.ui.text_muted.to_color32()),
+                    ),
+                );
+            } else {
+                for path in &config.recent_files {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| path.display().to_string());
+                    let full_path = path.display().to_string();
+
+                    let mut job = LayoutJob::default();
+                    job.append(
+                        &filename,
+                        0.0,
+                        TextFormat::simple(
+                            FontId::proportional(13.0),
+                            palette.ui.text_primary.to_color32(),
+                        ),
+                    );
+                    job.append(
+                        &format!("\n{full_path}"),
+                        0.0,
+                        TextFormat::simple(
+                            FontId::proportional(10.5),
+                            palette.ui.text_muted.to_color32(),
+                        ),
+                    );
+
+                    if ui.add(Button::new(job)).clicked() {
+                        actions.push(ToolbarAction::OpenRecent(path.clone()));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Clear Recent").clicked() {
+                    actions.push(ToolbarAction::ClearRecent);
+                    ui.close();
+                }
+            }
+        });
+
+        #[cfg(windows)]
+        {
+            ui.separator();
+
+            ui.menu_button("File Associations", |ui| {
+                ui.set_min_width(250.0);
+                let status_text = if file_assoc_registered {
+                    "Status: Registered (supported files)"
+                } else {
+                    "Status: Not registered"
+                };
+                ui.label(
+                    RichText::new(status_text)
+                        .size(11.5)
+                        .color(if file_assoc_registered {
+                            palette.ui.success.to_color32()
+                        } else {
+                            palette.ui.text_muted.to_color32()
+                        }),
+                );
+                ui.separator();
+                if ui
+                    .button("Register \"Edit with MyMD\" & Open With")
+                    .on_hover_text(
+                        "Adds \"Edit with MyMD\" to the Explorer right-click menu and \"Open with\" list for supported extensions (.md, .json, .xml, .csv, .tsv, .txt, etc.)",
+                    )
+                    .clicked()
+                {
+                    actions.push(ToolbarAction::RegisterFileAssociations);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        file_assoc_registered,
+                        Button::new("Remove File Associations"),
+                    )
+                    .on_hover_text(
+                        "Removes MyMD from the Explorer right-click menu and \"Open with\" list",
+                    )
+                    .clicked()
+                {
+                    actions.push(ToolbarAction::UnregisterFileAssociations);
+                    ui.close();
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = file_assoc_registered;
+    });
+    ui.spacing_mut().button_padding = prev_pad;
+}
+
+fn render_icon_label_pill(
+    ui: &mut Ui,
+    icon: ToolbarIcon,
+    icon_size: f32,
+    label: &str,
+    font_size: f32,
+    fill: Color32,
+    stroke: Stroke,
+    text_color: Color32,
+    rounding: CornerRadius,
+) -> egui::Response {
+    let font = FontId::proportional(font_size);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, text_color));
+    let pad_x = 10.0;
+    let gap = 6.0;
+    let total_w = (pad_x * 2.0 + icon_size + gap + galley.size().x).ceil();
+    let (rect, response) = ui.allocate_exact_size(vec2(total_w, TOOLBAR_BTN_H), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect(rect, rounding, fill, stroke, egui::StrokeKind::Inside);
+
+        let cy = rect.center().y;
+        let icon_rect =
+            egui::Rect::from_center_size(pos2(rect.left() + pad_x + icon_size * 0.5, cy), Vec2::splat(icon_size));
+        paint_toolbar_icon(ui.painter(), icon_rect, icon, text_color);
+
+        let text_x = rect.left() + pad_x + icon_size + gap;
+        let text_y = cy - galley.size().y * 0.5;
+        ui.painter()
+            .galley(pos2(text_x, text_y), galley, text_color);
+    }
+
+    response
+}
+
+fn square_icon_button(
+    ui: &mut Ui,
+    size: Vec2,
+    icon: ToolbarIcon,
+    icon_size: f32,
+    tooltip: &str,
+    active: bool,
+    outlined: bool,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let fill = if active {
+            palette.ui.selection_bg.to_color32()
+        } else if pressed {
+            palette.ui.selection_bg.to_color32()
+        } else if hovered {
+            palette.ui.hover_bg.to_color32()
+        } else if outlined {
+            palette.ui.bg_elevated.to_color32()
+        } else {
+            Color32::TRANSPARENT
+        };
+
+        let stroke = if active {
+            Stroke::new(1.0, palette.ui.accent.to_color32())
+        } else if hovered || outlined {
+            Stroke::new(1.0, palette.ui.border.to_color32())
+        } else {
+            Stroke::NONE
+        };
+
+        if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(6),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let icon_color = if active || hovered || outlined {
+            palette.ui.text_primary.to_color32()
+        } else {
+            palette.ui.text_primary.to_color32().gamma_multiply(0.92)
+        };
+        let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+        paint_toolbar_icon(ui.painter(), icon_rect, icon, icon_color);
+    }
+    response.on_hover_text(tooltip)
+}
+
+fn render_view_mode_segmented(
+    ui: &mut Ui,
+    current: ViewMode,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let modes = [
+        (
+            "Editor",
+            ToolbarIcon::ViewEditor,
+            ViewMode::EditorOnly,
+            CornerRadius {
+                nw: 6,
+                sw: 6,
+                ne: 0,
+                se: 0,
+            },
+        ),
+        (
+            "Split",
+            ToolbarIcon::ViewSplit,
+            ViewMode::Split,
+            CornerRadius::ZERO,
+        ),
+        (
+            "Preview",
+            ToolbarIcon::ViewPreview,
+            ViewMode::PreviewOnly,
+            CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 6,
+                se: 6,
+            },
+        ),
+    ];
+
+    // Render directly inside the parent horizontal_wrapped row with 0px intra-segment spacing.
+    let prev_spacing_x = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for (label, icon, mode, rounding) in modes {
+        let active = current == mode;
+        let (fill, text_color, stroke_color) = if active {
+            (
+                palette.ui.accent.to_color32(),
+                palette.ui.accent_text.to_color32(),
+                palette.ui.accent.to_color32(),
+            )
+        } else {
+            (
+                palette.ui.bg_elevated.to_color32(),
+                palette.ui.text_primary.to_color32(),
+                palette.ui.border.to_color32(),
+            )
+        };
+
+        let resp = render_icon_label_pill(
+            ui,
+            icon,
+            14.5,
+            label,
+            13.0,
+            fill,
+            Stroke::new(1.0, stroke_color),
+            text_color,
+            rounding,
+        );
+        if resp.clicked() && !active {
+            actions.push(ToolbarAction::SetViewMode(mode));
+        }
+    }
+    ui.spacing_mut().item_spacing.x = prev_spacing_x;
+}
+
+fn render_structured_mode_segmented(
+    ui: &mut Ui,
+    file_type: FileType,
+    current: StructuredViewMode,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let modes = file_type.structured_modes();
+    if modes.is_empty() {
+        return;
+    }
+
+    let prev_spacing_x = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let last_idx = modes.len() - 1;
+    for (idx, &mode) in modes.iter().enumerate() {
+        let icon = match mode {
+            StructuredViewMode::Tree => ToolbarIcon::Tree,
+            StructuredViewMode::Diagram => ToolbarIcon::Diagram,
+            StructuredViewMode::Table => ToolbarIcon::Table,
+        };
+        let rounding = if modes.len() == 1 {
+            CornerRadius::same(6)
+        } else if idx == 0 {
+            CornerRadius {
+                nw: 6,
+                sw: 6,
+                ne: 0,
+                se: 0,
+            }
+        } else if idx == last_idx {
+            CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 6,
+                se: 6,
+            }
+        } else {
+            CornerRadius::ZERO
+        };
+
+        let active = current == mode;
+        let (fill, text_color, stroke_color) = if active {
+            (
+                palette.ui.accent.to_color32(),
+                palette.ui.accent_text.to_color32(),
+                palette.ui.accent.to_color32(),
+            )
+        } else {
+            (
+                palette.ui.bg_elevated.to_color32(),
+                palette.ui.text_primary.to_color32(),
+                palette.ui.border.to_color32(),
+            )
+        };
+
+        let resp = render_icon_label_pill(
+            ui,
+            icon,
+            14.5,
+            mode.label(),
+            13.0,
+            fill,
+            Stroke::new(1.0, stroke_color),
+            text_color,
+            rounding,
+        );
+        if resp.clicked() && !active {
+            actions.push(ToolbarAction::SetStructuredViewMode(mode));
+        }
+    }
+    ui.spacing_mut().item_spacing.x = prev_spacing_x;
+}
+
+fn render_csv_delimiter_picker(
+    ui: &mut Ui,
+    current: CsvDelimiter,
+    detected: Option<u8>,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let icon = icon_atom(
+        ToolbarIcon::Delimiter,
+        14.5,
+        palette.ui.text_primary.to_color32(),
+    );
+    let label_text = RichText::new(format!("Delim: {}", current.short_label(detected)))
+        .size(12.5)
+        .color(palette.ui.text_primary.to_color32());
+    let chevron = icon_atom(
+        ToolbarIcon::ChevronDown,
+        11.0,
+        palette.ui.text_muted.to_color32(),
+    );
+    let btn = Button::new((icon, label_text, chevron))
+        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .fill(palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(6));
+
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    MenuButton::from_button(btn).ui(ui, |ui| {
+        ui.spacing_mut().button_padding = prev_pad;
+        ui.set_min_width(170.0);
+
+        for delim in [
+            CsvDelimiter::Auto,
+            CsvDelimiter::Comma,
+            CsvDelimiter::Semicolon,
+            CsvDelimiter::Tab,
+            CsvDelimiter::Pipe,
+        ] {
+            if ui
+                .selectable_label(current == delim, delim.label())
+                .clicked()
+            {
+                if current != delim {
+                    actions.push(ToolbarAction::SetCsvDelimiter(delim));
+                }
+                ui.close();
+            }
+        }
+    });
+    ui.spacing_mut().button_padding = prev_pad;
+}
+
+fn toggle_chip(
+    ui: &mut Ui,
+    icon: ToolbarIcon,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let (fill, stroke_color, text_color) = if active {
+        (
+            palette.ui.selection_bg.to_color32(),
+            palette.ui.accent.to_color32(),
+            palette.ui.text_primary.to_color32(),
+        )
+    } else {
+        (
+            palette.ui.bg_elevated.to_color32(),
+            palette.ui.border.to_color32(),
+            palette.ui.text_muted.to_color32(),
+        )
+    };
+
+    render_icon_label_pill(
+        ui,
+        icon,
+        14.5,
+        label,
+        12.5,
+        fill,
+        Stroke::new(1.0, stroke_color),
+        text_color,
+        CornerRadius::same(6),
+    )
+    .on_hover_text(tooltip)
+}
+
+fn render_theme_picker(
+    ui: &mut Ui,
+    themes: &ThemeRegistry,
+    active_palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let swatch = swatch_atom(
+        active_palette.ui.bg_app.to_color32(),
+        active_palette.ui.accent.to_color32(),
+    );
+    let label_text = RichText::new(&active_palette.name)
+        .size(13.0)
+        .color(active_palette.ui.text_primary.to_color32());
+    let chevron = icon_atom(
+        ToolbarIcon::ChevronDown,
+        11.0,
+        active_palette.ui.text_muted.to_color32(),
+    );
+    let btn = Button::new((swatch, label_text, chevron))
+        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .fill(active_palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(6));
+
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    MenuButton::from_button(btn).ui(ui, |ui| {
+        ui.spacing_mut().button_padding = prev_pad;
+        ui.set_min_width(230.0);
+
+        let dark_themes: Vec<&ThemePalette> = themes
+            .all()
+            .iter()
+            .filter(|t| t.mode == ThemeMode::Dark)
+            .collect();
+        let light_themes: Vec<&ThemePalette> = themes
+            .all()
+            .iter()
+            .filter(|t| t.mode == ThemeMode::Light)
+            .collect();
+
+        if !dark_themes.is_empty() {
+            theme_section_header(ui, "Dark Themes", active_palette);
+            for theme in dark_themes {
+                if render_theme_row(ui, theme, theme.id == active_palette.id, active_palette) {
+                    actions.push(ToolbarAction::SelectTheme(theme.id.clone()));
+                    ui.close();
+                }
+            }
+        }
+
+        if !light_themes.is_empty() {
+            ui.separator();
+            theme_section_header(ui, "Light Themes", active_palette);
+            for theme in light_themes {
+                if render_theme_row(ui, theme, theme.id == active_palette.id, active_palette) {
+                    actions.push(ToolbarAction::SelectTheme(theme.id.clone()));
+                    ui.close();
+                }
+            }
+        }
+
+        ui.separator();
+        if ui.button("Import Theme JSON…").clicked() {
+            actions.push(ToolbarAction::ImportTheme);
+            ui.close();
+        }
+        if ui.button("Export Theme JSON…").clicked() {
+            actions.push(ToolbarAction::ExportTheme);
+            ui.close();
+        }
+    });
+    ui.spacing_mut().button_padding = prev_pad;
+}
+
+fn theme_section_header(ui: &mut Ui, title: &str, active_palette: &ThemePalette) {
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(title)
+            .size(11.0)
+            .strong()
+            .color(active_palette.ui.text_muted.to_color32()),
+    );
+}
+
+fn render_theme_row(
+    ui: &mut Ui,
+    theme: &ThemePalette,
+    is_active: bool,
+    active_palette: &ThemePalette,
+) -> bool {
+    let desired = vec2(ui.available_width().max(210.0), 28.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let bg = if is_active {
+            active_palette.ui.selection_bg.to_color32()
+        } else if response.hovered() {
+            active_palette.ui.hover_bg.to_color32()
+        } else {
+            Color32::TRANSPARENT
+        };
+
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+        }
+        if is_active {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, active_palette.ui.accent.to_color32()),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // Paint swatch circle (bg_app outer circle + accent inner dot)
+        let center = pos2(rect.left() + 14.0, rect.center().y);
+        ui.painter()
+            .circle_filled(center, 6.5, theme.ui.bg_app.to_color32());
+        ui.painter().circle_stroke(
+            center,
+            6.5,
+            Stroke::new(1.0, active_palette.ui.border.to_color32()),
+        );
+        ui.painter()
+            .circle_filled(center, 3.2, theme.ui.accent.to_color32());
+
+        let text_color = active_palette.ui.text_primary.to_color32();
+        ui.painter().text(
+            pos2(rect.left() + 28.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            &theme.name,
+            FontId::proportional(13.0),
+            text_color,
+        );
+
+        if is_active {
+            ui.painter().text(
+                pos2(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                "Active",
+                FontId::proportional(11.0),
+                active_palette.ui.accent.to_color32(),
+            );
+        }
+    }
+
+    response.clicked()
+}
+
+fn swatch_atom(bg: Color32, accent: Color32) -> Atom<'static> {
+    AtomKind::closure(move |_ui, _args| {
+        let size = Vec2::splat(15.0);
+        IntoSizedResult {
+            intrinsic_size: size,
+            sized: SizedAtomKind::Paint {
+                paint: std::sync::Arc::new(move |ui: &Ui, args: AtomPaintArgs| {
+                    let c = args.rect.center();
+                    let r = (args.rect.width().min(args.rect.height()) * 0.45).max(3.5);
+                    ui.painter().circle_filled(c, r, bg);
+                    ui.painter()
+                        .circle_stroke(c, r, Stroke::new(1.1, accent));
+                    ui.painter().circle_filled(c, r * 0.45, accent);
+                }),
+                size,
+            },
+        }
+    })
+    .into()
+}
+
+fn icon_atom(icon: ToolbarIcon, px: f32, color: Color32) -> Atom<'static> {
+    AtomKind::closure(move |_ui, _args| {
+        let size = Vec2::splat(px);
+        IntoSizedResult {
+            intrinsic_size: size,
+            sized: SizedAtomKind::Paint {
+                paint: std::sync::Arc::new(move |ui: &Ui, args: AtomPaintArgs| {
+                    paint_toolbar_icon(ui.painter(), args.rect, icon, color);
+                }),
+                size,
+            },
+        }
+    })
+    .into()
+}
+
+fn paint_toolbar_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: ToolbarIcon,
+    color: Color32,
+) {
+    let s = rect.width().min(rect.height()).max(8.0);
+    let sq = egui::Rect::from_center_size(rect.center(), Vec2::splat(s));
+    let p = |x: f32, y: f32| pos2(sq.left() + x * s, sq.top() + y * s);
+    let sw = (s * 0.095).max(1.3);
+    let stroke = Stroke::new(sw, color);
+    let bold_stroke = Stroke::new((s * 0.125).max(1.7), color);
+    let thin_stroke = Stroke::new((s * 0.08).max(1.1), color);
+
+    match icon {
+        ToolbarIcon::File => {
+            painter.line(
+                vec![
+                    p(0.20, 0.10),
+                    p(0.60, 0.10),
+                    p(0.82, 0.32),
+                    p(0.82, 0.90),
+                    p(0.20, 0.90),
+                    p(0.20, 0.10),
+                ],
+                stroke,
+            );
+            painter.line(vec![p(0.60, 0.10), p(0.60, 0.32), p(0.82, 0.32)], thin_stroke);
+            painter.line_segment([p(0.34, 0.52), p(0.68, 0.52)], thin_stroke);
+            painter.line_segment([p(0.34, 0.70), p(0.60, 0.70)], thin_stroke);
+        }
+        ToolbarIcon::Bold => {
+            painter.line_segment([p(0.28, 0.18), p(0.28, 0.82)], bold_stroke);
+            painter.line(
+                vec![
+                    p(0.28, 0.18),
+                    p(0.56, 0.18),
+                    p(0.66, 0.24),
+                    p(0.66, 0.41),
+                    p(0.56, 0.48),
+                    p(0.28, 0.48),
+                ],
+                bold_stroke,
+            );
+            painter.line(
+                vec![
+                    p(0.28, 0.48),
+                    p(0.60, 0.48),
+                    p(0.72, 0.55),
+                    p(0.72, 0.74),
+                    p(0.60, 0.82),
+                    p(0.28, 0.82),
+                ],
+                bold_stroke,
+            );
+        }
+        ToolbarIcon::Italic => {
+            painter.line_segment([p(0.38, 0.18), p(0.74, 0.18)], stroke);
+            painter.line_segment([p(0.58, 0.18), p(0.42, 0.82)], bold_stroke);
+            painter.line_segment([p(0.26, 0.82), p(0.62, 0.82)], stroke);
+        }
+        ToolbarIcon::Strike => {
+            painter.line(
+                vec![
+                    p(0.72, 0.24),
+                    p(0.60, 0.18),
+                    p(0.38, 0.18),
+                    p(0.28, 0.26),
+                    p(0.30, 0.40),
+                    p(0.70, 0.58),
+                    p(0.72, 0.74),
+                    p(0.60, 0.82),
+                    p(0.38, 0.82),
+                    p(0.28, 0.74),
+                ],
+                stroke,
+            );
+            painter.line_segment([p(0.12, 0.50), p(0.88, 0.50)], bold_stroke);
+        }
+        ToolbarIcon::InlineCode => {
+            painter.line(vec![p(0.40, 0.24), p(0.14, 0.50), p(0.40, 0.76)], stroke);
+            painter.line(vec![p(0.60, 0.24), p(0.86, 0.50), p(0.60, 0.76)], stroke);
+        }
+        ToolbarIcon::Heading(level) => {
+            painter.line_segment([p(0.14, 0.22), p(0.14, 0.78)], bold_stroke);
+            painter.line_segment([p(0.14, 0.50), p(0.48, 0.50)], stroke);
+            painter.line_segment([p(0.48, 0.22), p(0.48, 0.78)], bold_stroke);
+
+            match level {
+                1 => {
+                    painter.line(
+                        vec![p(0.66, 0.45), p(0.76, 0.36), p(0.76, 0.78)],
+                        stroke,
+                    );
+                    painter.line_segment([p(0.64, 0.78), p(0.88, 0.78)], stroke);
+                }
+                2 => {
+                    painter.line(
+                        vec![
+                            p(0.62, 0.44),
+                            p(0.70, 0.36),
+                            p(0.82, 0.36),
+                            p(0.87, 0.45),
+                            p(0.83, 0.55),
+                            p(0.62, 0.78),
+                            p(0.88, 0.78),
+                        ],
+                        stroke,
+                    );
+                }
+                _ => {
+                    painter.line(
+                        vec![
+                            p(0.62, 0.40),
+                            p(0.74, 0.36),
+                            p(0.86, 0.42),
+                            p(0.85, 0.51),
+                            p(0.72, 0.56),
+                            p(0.86, 0.62),
+                            p(0.85, 0.73),
+                            p(0.73, 0.78),
+                            p(0.62, 0.73),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+        }
+        ToolbarIcon::Link => {
+            painter.line(
+                vec![
+                    p(0.44, 0.34),
+                    p(0.58, 0.20),
+                    p(0.74, 0.20),
+                    p(0.82, 0.28),
+                    p(0.82, 0.44),
+                    p(0.68, 0.58),
+                ],
+                stroke,
+            );
+            painter.line(
+                vec![
+                    p(0.56, 0.66),
+                    p(0.42, 0.80),
+                    p(0.26, 0.80),
+                    p(0.18, 0.72),
+                    p(0.18, 0.56),
+                    p(0.32, 0.42),
+                ],
+                stroke,
+            );
+            painter.line_segment([p(0.38, 0.62), p(0.62, 0.38)], stroke);
+        }
+        ToolbarIcon::Image => {
+            let frame_rect = egui::Rect::from_min_max(p(0.12, 0.16), p(0.88, 0.84));
+            painter.rect_stroke(
+                frame_rect,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(p(0.34, 0.37), (s * 0.08).max(1.2), color);
+            painter.line(
+                vec![
+                    p(0.16, 0.79),
+                    p(0.44, 0.53),
+                    p(0.58, 0.65),
+                    p(0.72, 0.47),
+                    p(0.84, 0.79),
+                ],
+                thin_stroke,
+            );
+        }
+        ToolbarIcon::BulletList => {
+            let r = (s * 0.07).max(1.2);
+            for y in [0.26, 0.50, 0.74] {
+                painter.circle_filled(p(0.20, y), r, color);
+                painter.line_segment([p(0.38, y), p(0.86, y)], stroke);
+            }
+        }
+        ToolbarIcon::NumberedList => {
+            // 1
+            painter.line_segment([p(0.20, 0.18), p(0.20, 0.34)], thin_stroke);
+            painter.line_segment([p(0.15, 0.21), p(0.20, 0.18)], thin_stroke);
+            // 2
+            painter.line(
+                vec![p(0.15, 0.44), p(0.25, 0.44), p(0.15, 0.56), p(0.25, 0.56)],
+                thin_stroke,
+            );
+            // 3
+            painter.line(
+                vec![p(0.15, 0.68), p(0.25, 0.68), p(0.19, 0.75), p(0.25, 0.82), p(0.15, 0.82)],
+                thin_stroke,
+            );
+            for y in [0.26, 0.50, 0.75] {
+                painter.line_segment([p(0.38, y), p(0.86, y)], stroke);
+            }
+        }
+        ToolbarIcon::TaskList => {
+            let top_box = egui::Rect::from_min_max(p(0.10, 0.12), p(0.44, 0.46));
+            painter.rect_stroke(top_box, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line(
+                vec![p(0.17, 0.29), p(0.25, 0.37), p(0.38, 0.20)],
+                stroke,
+            );
+            painter.line_segment([p(0.54, 0.29), p(0.88, 0.29)], stroke);
+
+            let bot_box = egui::Rect::from_min_max(p(0.10, 0.54), p(0.44, 0.88));
+            painter.rect_stroke(bot_box, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment([p(0.54, 0.71), p(0.88, 0.71)], stroke);
+        }
+        ToolbarIcon::Quote => {
+            painter.line_segment([p(0.18, 0.20), p(0.18, 0.80)], bold_stroke);
+            painter.line_segment([p(0.36, 0.28), p(0.86, 0.28)], stroke);
+            painter.line_segment([p(0.36, 0.50), p(0.76, 0.50)], stroke);
+            painter.line_segment([p(0.36, 0.72), p(0.66, 0.72)], stroke);
+        }
+        ToolbarIcon::CodeBlock => {
+            let box_rect = egui::Rect::from_min_max(p(0.10, 0.16), p(0.90, 0.84));
+            painter.rect_stroke(
+                box_rect,
+                CornerRadius::same(2),
+                thin_stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line(vec![p(0.38, 0.36), p(0.23, 0.50), p(0.38, 0.64)], thin_stroke);
+            painter.line_segment([p(0.46, 0.67), p(0.54, 0.33)], thin_stroke);
+            painter.line(vec![p(0.62, 0.36), p(0.77, 0.50), p(0.62, 0.64)], thin_stroke);
+        }
+        ToolbarIcon::Table => {
+            let outer = egui::Rect::from_min_max(p(0.12, 0.18), p(0.88, 0.82));
+            let header = egui::Rect::from_min_max(p(0.12, 0.18), p(0.88, 0.39));
+            painter.rect_filled(header, CornerRadius::ZERO, color.gamma_multiply(0.22));
+            painter.rect_stroke(outer, CornerRadius::same(2), thin_stroke, egui::StrokeKind::Inside);
+            painter.line_segment([p(0.12, 0.39), p(0.88, 0.39)], thin_stroke);
+            painter.line_segment([p(0.12, 0.60), p(0.88, 0.60)], thin_stroke);
+            painter.line_segment([p(0.38, 0.18), p(0.38, 0.82)], thin_stroke);
+            painter.line_segment([p(0.64, 0.18), p(0.64, 0.82)], thin_stroke);
+        }
+        ToolbarIcon::HorizontalRule => {
+            let muted = Stroke::new(thin_stroke.width, color.gamma_multiply(0.42));
+            painter.line_segment([p(0.22, 0.25), p(0.78, 0.25)], muted);
+            painter.line_segment([p(0.10, 0.50), p(0.90, 0.50)], bold_stroke);
+            painter.line_segment([p(0.22, 0.75), p(0.78, 0.75)], muted);
+        }
+        ToolbarIcon::ViewEditor => {
+            let outer = egui::Rect::from_min_max(p(0.12, 0.16), p(0.88, 0.84));
+            painter.rect_stroke(outer, CornerRadius::same(2), thin_stroke, egui::StrokeKind::Inside);
+            painter.line_segment([p(0.26, 0.34), p(0.74, 0.34)], thin_stroke);
+            painter.line_segment([p(0.26, 0.50), p(0.66, 0.50)], thin_stroke);
+            painter.line_segment([p(0.26, 0.66), p(0.54, 0.66)], thin_stroke);
+        }
+        ToolbarIcon::ViewSplit => {
+            let outer = egui::Rect::from_min_max(p(0.12, 0.16), p(0.88, 0.84));
+            painter.rect_stroke(outer, CornerRadius::same(2), thin_stroke, egui::StrokeKind::Inside);
+            painter.line_segment([p(0.50, 0.16), p(0.50, 0.84)], thin_stroke);
+            painter.line_segment([p(0.22, 0.38), p(0.40, 0.38)], thin_stroke);
+            painter.line_segment([p(0.22, 0.56), p(0.36, 0.56)], thin_stroke);
+            painter.line_segment([p(0.60, 0.38), p(0.78, 0.38)], thin_stroke);
+            painter.line_segment([p(0.60, 0.56), p(0.74, 0.56)], thin_stroke);
+        }
+        ToolbarIcon::ViewPreview => {
+            painter.line(
+                vec![
+                    p(0.10, 0.50),
+                    p(0.28, 0.28),
+                    p(0.50, 0.22),
+                    p(0.72, 0.28),
+                    p(0.90, 0.50),
+                    p(0.72, 0.72),
+                    p(0.50, 0.78),
+                    p(0.28, 0.72),
+                    p(0.10, 0.50),
+                ],
+                thin_stroke,
+            );
+            painter.circle_stroke(p(0.50, 0.50), (s * 0.16).max(1.5), thin_stroke);
+            painter.circle_filled(p(0.50, 0.50), (s * 0.06).max(1.0), color);
+        }
+        ToolbarIcon::Outline => {
+            painter.line_segment([p(0.14, 0.26), p(0.76, 0.26)], stroke);
+            painter.circle_filled(p(0.24, 0.50), (s * 0.05).max(1.0), color);
+            painter.line_segment([p(0.36, 0.50), p(0.86, 0.50)], thin_stroke);
+            painter.circle_filled(p(0.24, 0.74), (s * 0.05).max(1.0), color);
+            painter.line_segment([p(0.36, 0.74), p(0.76, 0.74)], thin_stroke);
+        }
+        ToolbarIcon::Sync => {
+            painter.line_segment([p(0.32, 0.20), p(0.32, 0.78)], thin_stroke);
+            painter.line(vec![p(0.17, 0.63), p(0.32, 0.79), p(0.47, 0.63)], thin_stroke);
+            painter.line_segment([p(0.68, 0.80), p(0.68, 0.22)], thin_stroke);
+            painter.line(vec![p(0.53, 0.37), p(0.68, 0.21), p(0.83, 0.37)], thin_stroke);
+        }
+        ToolbarIcon::LineNumbers => {
+            for y in [0.27, 0.50, 0.73] {
+                painter.line_segment([p(0.14, y), p(0.25, y)], thin_stroke);
+                painter.line_segment([p(0.44, y), p(0.86, y)], stroke);
+            }
+            painter.line_segment(
+                [p(0.34, 0.18), p(0.34, 0.82)],
+                Stroke::new(thin_stroke.width, color.gamma_multiply(0.5)),
+            );
+        }
+        ToolbarIcon::Sun => {
+            painter.circle_stroke(p(0.50, 0.50), (s * 0.20).max(2.0), stroke);
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let p0 = p(0.50 + cos_a * 0.30, 0.50 + sin_a * 0.30);
+                let p1 = p(0.50 + cos_a * 0.42, 0.50 + sin_a * 0.42);
+                painter.line_segment([p0, p1], thin_stroke);
+            }
+        }
+        ToolbarIcon::Moon => {
+            let mut pts = Vec::with_capacity(14);
+            let outer_angles = [
+                -1.30_f32, -1.90, -2.50, -3.10, 2.55, 1.95, 1.35, 0.75, 0.25,
+            ];
+            for a in outer_angles {
+                let (sa, ca) = a.sin_cos();
+                pts.push(p(0.50 + ca * 0.36, 0.50 + sa * 0.36));
+            }
+            pts.push(p(0.62, 0.58));
+            pts.push(p(0.46, 0.48));
+            pts.push(p(0.45, 0.29));
+            pts.push(pts[0]);
+            painter.line(pts, stroke);
+        }
+        ToolbarIcon::ChevronDown => {
+            painter.line(vec![p(0.22, 0.36), p(0.50, 0.66), p(0.78, 0.36)], stroke);
+        }
+        ToolbarIcon::Tree => {
+            let root = egui::Rect::from_min_max(p(0.14, 0.14), p(0.36, 0.34));
+            painter.rect_filled(root, CornerRadius::same(1), color);
+            painter.line_segment([p(0.25, 0.34), p(0.25, 0.78)], thin_stroke);
+            painter.line_segment([p(0.25, 0.50), p(0.50, 0.50)], thin_stroke);
+            painter.line_segment([p(0.25, 0.78), p(0.50, 0.78)], thin_stroke);
+            let child1 = egui::Rect::from_min_max(p(0.50, 0.42), p(0.86, 0.58));
+            let child2 = egui::Rect::from_min_max(p(0.50, 0.70), p(0.86, 0.86));
+            painter.rect_stroke(child1, CornerRadius::same(1), thin_stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(child2, CornerRadius::same(1), thin_stroke, egui::StrokeKind::Inside);
+        }
+        ToolbarIcon::Diagram => {
+            let top = egui::Rect::from_min_max(p(0.32, 0.12), p(0.68, 0.34));
+            painter.rect_stroke(top, CornerRadius::same(2), thin_stroke, egui::StrokeKind::Inside);
+            painter.line_segment([p(0.50, 0.34), p(0.50, 0.50)], thin_stroke);
+            painter.line_segment([p(0.26, 0.50), p(0.74, 0.50)], thin_stroke);
+            painter.line_segment([p(0.26, 0.50), p(0.26, 0.64)], thin_stroke);
+            painter.line_segment([p(0.74, 0.50), p(0.74, 0.64)], thin_stroke);
+            let left = egui::Rect::from_min_max(p(0.10, 0.64), p(0.42, 0.86));
+            let right = egui::Rect::from_min_max(p(0.58, 0.64), p(0.90, 0.86));
+            painter.rect_stroke(left, CornerRadius::same(2), thin_stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(right, CornerRadius::same(2), thin_stroke, egui::StrokeKind::Inside);
+        }
+        ToolbarIcon::FormatPretty => {
+            painter.line_segment([p(0.14, 0.22), p(0.74, 0.22)], stroke);
+            painter.line_segment([p(0.30, 0.41), p(0.86, 0.41)], thin_stroke);
+            painter.line_segment([p(0.30, 0.59), p(0.76, 0.59)], thin_stroke);
+            painter.line_segment([p(0.14, 0.78), p(0.58, 0.78)], stroke);
+        }
+        ToolbarIcon::Minify => {
+            // Left inward arrow, center compact bar, right inward arrow
+            painter.line_segment([p(0.10, 0.50), p(0.36, 0.50)], thin_stroke);
+            painter.line(vec![p(0.26, 0.36), p(0.38, 0.50), p(0.26, 0.64)], thin_stroke);
+            painter.line_segment([p(0.50, 0.22), p(0.50, 0.78)], bold_stroke);
+            painter.line_segment([p(0.90, 0.50), p(0.64, 0.50)], thin_stroke);
+            painter.line(vec![p(0.74, 0.36), p(0.62, 0.50), p(0.74, 0.64)], thin_stroke);
+        }
+        ToolbarIcon::Validate => {
+            painter.circle_stroke(p(0.50, 0.50), (s * 0.38).max(3.0), thin_stroke);
+            painter.line(
+                vec![p(0.30, 0.52), p(0.44, 0.66), p(0.71, 0.35)],
+                stroke,
+            );
+        }
+        ToolbarIcon::HeaderRow => {
+            let outer = egui::Rect::from_min_max(p(0.12, 0.18), p(0.88, 0.82));
+            let header = egui::Rect::from_min_max(p(0.12, 0.18), p(0.88, 0.41));
+            painter.rect_filled(header, CornerRadius::same(1), color.gamma_multiply(0.85));
+            painter.rect_stroke(outer, CornerRadius::same(2), thin_stroke, egui::StrokeKind::Inside);
+            painter.line_segment([p(0.12, 0.41), p(0.88, 0.41)], thin_stroke);
+            painter.line_segment([p(0.12, 0.62), p(0.88, 0.62)], thin_stroke);
+            painter.line_segment([p(0.42, 0.41), p(0.42, 0.82)], thin_stroke);
+            painter.line_segment([p(0.68, 0.41), p(0.68, 0.82)], thin_stroke);
+        }
+        ToolbarIcon::Delimiter => {
+            painter.line_segment([p(0.24, 0.18), p(0.24, 0.82)], stroke);
+            painter.line_segment([p(0.76, 0.18), p(0.76, 0.82)], stroke);
+            painter.circle_filled(p(0.50, 0.46), (s * 0.09).max(1.3), color);
+            painter.line_segment([p(0.52, 0.52), p(0.44, 0.68)], thin_stroke);
+        }
+    }
+}
+
+fn toolbar_separator(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(6.0, TOOLBAR_BTN_H), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.top() + 5.0..=rect.bottom() - 5.0,
+        Stroke::new(1.0, color),
+    );
+}
+
+/// Render the collapsible left Outline (Table of Contents) panel.
+pub fn render_outline_panel(
+    ui: &mut Ui,
+    headings: &[HeadingAnchor],
+    palette: &ThemePalette,
+) -> Option<ToolbarAction> {
+    let mut action = None;
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("OUTLINE")
+                .size(11.5)
+                .strong()
+                .color(palette.ui.text_muted.to_color32()),
+        );
+    });
+    ui.separator();
+
+    if headings.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("No headings yet")
+                .italics()
+                .size(12.5)
+                .color(palette.ui.text_muted.to_color32()),
+        );
+        return None;
+    }
+
+    ScrollArea::vertical()
+        .id_salt("mymd_outline_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+
+            for heading in headings {
+                let indent = (heading.level.saturating_sub(1) as f32) * 12.0;
+                let title_text = if heading.title.trim().is_empty() {
+                    "(untitled)"
+                } else {
+                    heading.title.as_str()
+                };
+
+                ui.horizontal(|ui| {
+                    ui.add_space(indent);
+                    let font_size = match heading.level {
+                        1 => 13.5,
+                        2 => 12.8,
+                        _ => 12.0,
+                    };
+                    let color = if heading.level == 1 {
+                        palette.ui.text_primary.to_color32()
+                    } else {
+                        palette.ui.text_muted.to_color32()
+                    };
+                    let mut rt = RichText::new(title_text).size(font_size).color(color);
+                    if heading.level == 1 {
+                        rt = rt.strong();
+                    }
+
+                    let btn = Button::new(rt)
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .wrap_mode(TextWrapMode::Truncate);
+
+                    let resp = ui.add_sized(vec2(ui.available_width(), 24.0), btn);
+                    if resp
+                        .on_hover_text(format!("Line {}: {title_text}", heading.line))
+                        .clicked()
+                    {
+                        action = Some(ToolbarAction::JumpToHeading {
+                            slug: heading.slug.clone(),
+                            byte_offset: heading.byte_offset,
+                        });
+                    }
+                });
+            }
+        });
+
+    action
+}
+
+/// Render the bottom status bar (file path, dirty indicator, cursor position, stats, theme, zoom pill).
+pub fn render_status_bar(
+    ui: &mut Ui,
+    doc: &Document,
+    line_col: (usize, usize),
+    active_palette: &ThemePalette,
+    zoom: ZoomState,
+    structured_status: Option<(&str, bool)>,
+) -> Vec<ToolbarAction> {
+    let mut actions = Vec::new();
+    let ui_colors = &active_palette.ui;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+
+        // Left side: file path + dirty indicator + Ln/Col + word/char counts + optional structured status
+        let path_display = doc
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| doc.display_title());
+
+        ui.label(
+            RichText::new(path_display)
+                .size(12.5)
+                .color(ui_colors.text_primary.to_color32()),
+        );
+
+        if doc.is_dirty() {
+            ui.label(
+                RichText::new("● modified")
+                    .size(12.0)
+                    .strong()
+                    .color(ui_colors.warning.to_color32()),
+            );
+        }
+
+        status_sep(ui, ui_colors.border.to_color32());
+
+        ui.label(
+            RichText::new(format!("Ln {}, Col {}", line_col.0, line_col.1))
+                .size(12.5)
+                .color(ui_colors.text_muted.to_color32()),
+        );
+
+        status_sep(ui, ui_colors.border.to_color32());
+
+        ui.label(
+            RichText::new(format!(
+                "{} words · {} chars",
+                doc.stats.words, doc.stats.chars
+            ))
+            .size(12.5)
+            .color(ui_colors.text_muted.to_color32()),
+        );
+
+        if let Some((summary, has_error)) = structured_status {
+            status_sep(ui, ui_colors.border.to_color32());
+            let color = if has_error {
+                ui_colors.danger.to_color32()
+            } else {
+                ui_colors.success.to_color32()
+            };
+            ui.label(RichText::new(summary).size(12.5).color(color));
+        }
+
+        // Right side: zoom pill + active theme name + clickable FileType switcher
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            // Zoom Pill: [ − | 100% | + ] rendered right-to-left: +, %, −
+            Frame::new()
+                .fill(ui_colors.bg_elevated.to_color32())
+                .stroke(Stroke::new(1.0, ui_colors.border.to_color32()))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(5, 2))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+
+                    let can_zoom_in = zoom.factor < MAX_ZOOM - 1e-4;
+                    let can_zoom_out = zoom.factor > MIN_ZOOM + 1e-4;
+
+                    let plus_btn = Button::new(RichText::new("+").size(12.5).strong())
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE);
+                    if ui
+                        .add_enabled(can_zoom_in, plus_btn)
+                        .on_hover_text("Zoom in (Ctrl+=)")
+                        .clicked()
+                    {
+                        actions.push(ToolbarAction::ZoomIn);
+                    }
+
+                    let pct_btn = Button::new(
+                        RichText::new(format!("{}%", zoom.percent()))
+                            .size(12.0)
+                            .color(ui_colors.text_primary.to_color32()),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE);
+                    if ui
+                        .add(pct_btn)
+                        .on_hover_text("Click to reset zoom (Ctrl+0)")
+                        .clicked()
+                    {
+                        actions.push(ToolbarAction::ZoomReset);
+                    }
+
+                    let minus_btn = Button::new(RichText::new("−").size(12.5).strong())
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE);
+                    if ui
+                        .add_enabled(can_zoom_out, minus_btn)
+                        .on_hover_text("Zoom out (Ctrl+-)")
+                        .clicked()
+                    {
+                        actions.push(ToolbarAction::ZoomOut);
+                    }
+                });
+
+            status_sep(ui, ui_colors.border.to_color32());
+
+            ui.label(
+                RichText::new(&active_palette.name)
+                    .size(12.5)
+                    .color(ui_colors.text_muted.to_color32()),
+            );
+
+            status_sep(ui, ui_colors.border.to_color32());
+
+            let current_ft = doc.file_type();
+            let ft_btn = Button::new(
+                RichText::new(format!("{} ▾", current_ft.display_name()))
+                    .size(12.5)
+                    .color(ui_colors.text_muted.to_color32()),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE);
+            let prev_pad = ui.spacing().button_padding;
+            ui.spacing_mut().button_padding = vec2(4.0, 1.0);
+            MenuButton::from_button(ft_btn).ui(ui, |ui| {
+                ui.spacing_mut().button_padding = prev_pad;
+                ui.set_min_width(140.0);
+                for ft in [
+                    FileType::Markdown,
+                    FileType::Json,
+                    FileType::Xml,
+                    FileType::Csv,
+                    FileType::PlainText,
+                ] {
+                    if ui
+                        .selectable_label(current_ft == ft, ft.display_name())
+                        .clicked()
+                    {
+                        if current_ft != ft {
+                            actions.push(ToolbarAction::SetFileType(ft));
+                        }
+                        ui.close();
+                    }
+                }
+            });
+            ui.spacing_mut().button_padding = prev_pad;
+        });
+    });
+
+    actions
+}
+
+fn status_sep(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(2.0, 14.0), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.top() + 1.0..=rect.bottom() - 1.0,
+        Stroke::new(1.0, color),
+    );
+}
+
+/// Render the centered unsaved-changes confirmation modal.
+pub fn render_dirty_modal(
+    ctx: &egui::Context,
+    pending: &PendingAction,
+    doc_title: &str,
+    palette: &ThemePalette,
+) -> Option<ModalAction> {
+    let mut choice: Option<ModalAction> = None;
+
+    let frame = Frame::new()
+        .fill(palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(18));
+
+    let modal_resp = Modal::new(Id::unique("mymd_unsaved_changes_modal"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_min_width(340.0);
+            ui.set_max_width(420.0);
+
+            ui.label(
+                RichText::new("Unsaved Changes")
+                    .size(17.0)
+                    .strong()
+                    .color(palette.ui.text_primary.to_color32()),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!(
+                    "\"{doc_title}\" has unsaved changes. Would you like to save before {}?",
+                    pending.description()
+                ))
+                .size(13.5)
+                .color(palette.ui.text_muted.to_color32()),
+            );
+            ui.add_space(16.0);
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                let save_btn = Button::new(
+                    RichText::new("Save")
+                        .strong()
+                        .color(palette.ui.accent_text.to_color32()),
+                )
+                .fill(palette.ui.accent.to_color32())
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4));
+                if ui.add_sized(vec2(76.0, 28.0), save_btn).clicked() {
+                    choice = Some(ModalAction::Save);
+                }
+
+                let discard_btn = Button::new(
+                    RichText::new("Discard").color(palette.ui.danger.to_color32()),
+                )
+                .fill(palette.ui.bg_panel.to_color32())
+                .stroke(Stroke::new(1.0, palette.ui.danger.to_color32()))
+                .corner_radius(CornerRadius::same(4));
+                if ui.add_sized(vec2(76.0, 28.0), discard_btn).clicked() {
+                    choice = Some(ModalAction::Discard);
+                }
+
+                let cancel_btn = Button::new(
+                    RichText::new("Cancel").color(palette.ui.text_primary.to_color32()),
+                )
+                .fill(palette.ui.bg_panel.to_color32())
+                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                .corner_radius(CornerRadius::same(4));
+                if ui.add_sized(vec2(76.0, 28.0), cancel_btn).clicked() {
+                    choice = Some(ModalAction::Cancel);
+                }
+            });
+        });
+
+    if choice.is_none() && modal_resp.should_close() {
+        choice = Some(ModalAction::Cancel);
+    }
+
+    choice
+}
+
+/// Render bottom-right auto-fading toast notification cards and prune expired entries.
+pub fn render_toasts(
+    ctx: &egui::Context,
+    toasts: &mut Vec<ToastNotification>,
+    palette: &ThemePalette,
+) {
+    toasts.retain(|t| t.elapsed_secs() < TOAST_LIFETIME_SECS);
+    if toasts.is_empty() {
+        return;
+    }
+
+    ctx.request_repaint();
+
+    egui::Area::new(Id::unique("mymd_toast_overlay"))
+        .order(Order::Tooltip)
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -38.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for toast in toasts.iter() {
+                let alpha = toast.opacity();
+                let accent = match toast.level {
+                    ToastLevel::Info => palette.ui.accent.to_color32(),
+                    ToastLevel::Success => palette.ui.success.to_color32(),
+                    ToastLevel::Warning => palette.ui.warning.to_color32(),
+                    ToastLevel::Error => palette.ui.danger.to_color32(),
+                };
+                let bg = palette
+                    .ui
+                    .bg_elevated
+                    .to_color32()
+                    .gamma_multiply(alpha);
+                let border = palette.ui.border.to_color32().gamma_multiply(alpha);
+                let text = palette.ui.text_primary.to_color32().gamma_multiply(alpha);
+                let accent_alpha = accent.gamma_multiply(alpha);
+
+                Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(340.0);
+                        ui.horizontal(|ui| {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 4.0, accent_alpha);
+                            ui.add(
+                                Label::new(RichText::new(&toast.message).size(12.5).color(text))
+                                    .wrap(),
+                            );
+                        });
+                    });
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_TOOLBAR_ICONS: &[ToolbarIcon] = &[
+        ToolbarIcon::File,
+        ToolbarIcon::Bold,
+        ToolbarIcon::Italic,
+        ToolbarIcon::Strike,
+        ToolbarIcon::InlineCode,
+        ToolbarIcon::Heading(1),
+        ToolbarIcon::Heading(2),
+        ToolbarIcon::Heading(3),
+        ToolbarIcon::Link,
+        ToolbarIcon::Image,
+        ToolbarIcon::BulletList,
+        ToolbarIcon::NumberedList,
+        ToolbarIcon::TaskList,
+        ToolbarIcon::Quote,
+        ToolbarIcon::CodeBlock,
+        ToolbarIcon::Table,
+        ToolbarIcon::HorizontalRule,
+        ToolbarIcon::ViewEditor,
+        ToolbarIcon::ViewSplit,
+        ToolbarIcon::ViewPreview,
+        ToolbarIcon::Outline,
+        ToolbarIcon::Sync,
+        ToolbarIcon::LineNumbers,
+        ToolbarIcon::Sun,
+        ToolbarIcon::Moon,
+        ToolbarIcon::ChevronDown,
+        ToolbarIcon::Tree,
+        ToolbarIcon::Diagram,
+        ToolbarIcon::FormatPretty,
+        ToolbarIcon::Minify,
+        ToolbarIcon::Validate,
+        ToolbarIcon::HeaderRow,
+        ToolbarIcon::Delimiter,
+    ];
+
+    #[test]
+    fn all_toolbar_icons_paint_cleanly_in_ui() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(16.0));
+            for &icon in ALL_TOOLBAR_ICONS {
+                paint_toolbar_icon(ui.painter(), rect, icon, Color32::WHITE);
+            }
+        });
+        assert!(!output.shapes.is_empty());
+        output.textures_delta.clear();
+    }
+
+    fn profile_contains(profile: ToolbarProfile, pred: impl Fn(&ToolbarItem) -> bool) -> bool {
+        profile.groups.iter().any(|g| g.items.iter().any(&pred))
+    }
+
+    #[test]
+    fn toolbar_profiles_adapt_per_file_type() {
+        let md = toolbar_profile_for(FileType::Markdown);
+        assert_eq!(md.file_type, FileType::Markdown);
+        assert!(profile_contains(md, |item| matches!(item, ToolbarItem::FormatButton { .. })));
+        assert!(profile_contains(md, |item| matches!(item, ToolbarItem::ViewModeSegmented)));
+        assert!(profile_contains(md, |item| matches!(item, ToolbarItem::OutlineToggle)));
+        assert!(profile_contains(md, |item| matches!(item, ToolbarItem::ScrollSyncToggle)));
+
+        for ft in [FileType::Json, FileType::Xml] {
+            let prof = toolbar_profile_for(ft);
+            assert_eq!(prof.file_type, ft);
+            assert!(profile_contains(prof, |item| matches!(
+                item,
+                ToolbarItem::DataToolButton {
+                    action: DataToolAction::PrettyPrint,
+                    ..
+                }
+            )));
+            assert!(profile_contains(prof, |item| matches!(
+                item,
+                ToolbarItem::DataToolButton {
+                    action: DataToolAction::Minify,
+                    ..
+                }
+            )));
+            assert!(profile_contains(prof, |item| matches!(
+                item,
+                ToolbarItem::DataToolButton {
+                    action: DataToolAction::Validate,
+                    ..
+                }
+            )));
+            assert!(profile_contains(prof, |item| matches!(item, ToolbarItem::StructuredModeSegmented)));
+            assert!(profile_contains(prof, |item| matches!(item, ToolbarItem::ViewModeSegmented)));
+            assert!(profile_contains(prof, |item| matches!(item, ToolbarItem::LineNumbersToggle)));
+            assert!(!profile_contains(prof, |item| matches!(
+                item,
+                ToolbarItem::FormatButton { .. }
+                    | ToolbarItem::OutlineToggle
+                    | ToolbarItem::ScrollSyncToggle
+                    | ToolbarItem::CsvHeaderToggle
+                    | ToolbarItem::CsvDelimiterPicker
+            )));
+        }
+
+        let csv = toolbar_profile_for(FileType::Csv);
+        assert_eq!(csv.file_type, FileType::Csv);
+        assert!(profile_contains(csv, |item| matches!(item, ToolbarItem::CsvHeaderToggle)));
+        assert!(profile_contains(csv, |item| matches!(item, ToolbarItem::CsvDelimiterPicker)));
+        assert!(profile_contains(csv, |item| matches!(
+            item,
+            ToolbarItem::DataToolButton {
+                action: DataToolAction::Validate,
+                ..
+            }
+        )));
+        assert!(profile_contains(csv, |item| matches!(item, ToolbarItem::StructuredModeSegmented)));
+        assert!(profile_contains(csv, |item| matches!(item, ToolbarItem::ViewModeSegmented)));
+        assert!(profile_contains(csv, |item| matches!(item, ToolbarItem::LineNumbersToggle)));
+        assert!(!profile_contains(csv, |item| matches!(
+            item,
+            ToolbarItem::DataToolButton {
+                action: DataToolAction::PrettyPrint | DataToolAction::Minify,
+                ..
+            } | ToolbarItem::OutlineToggle
+                | ToolbarItem::ScrollSyncToggle
+        )));
+
+        let txt = toolbar_profile_for(FileType::PlainText);
+        assert_eq!(txt.file_type, FileType::PlainText);
+        assert!(!profile_contains(txt, |item| matches!(
+            item,
+            ToolbarItem::FormatButton { .. }
+                | ToolbarItem::DataToolButton { .. }
+                | ToolbarItem::StructuredModeSegmented
+                | ToolbarItem::CsvHeaderToggle
+                | ToolbarItem::CsvDelimiterPicker
+                | ToolbarItem::ViewModeSegmented
+                | ToolbarItem::OutlineToggle
+                | ToolbarItem::ScrollSyncToggle
+        )));
+        assert!(profile_contains(txt, |item| matches!(item, ToolbarItem::FileMenu)));
+        assert!(profile_contains(txt, |item| matches!(item, ToolbarItem::LineNumbersToggle)));
+        assert!(profile_contains(txt, |item| matches!(item, ToolbarItem::ThemePicker)));
+    }
+
+    #[test]
+    fn headless_renders_toolbar_and_status_bar_across_all_file_types() {
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("one-dark").clone();
+        let config = AppConfig::default();
+        let ctx = egui::Context::default();
+
+        for ft in [
+            FileType::Markdown,
+            FileType::Json,
+            FileType::Xml,
+            FileType::Csv,
+            FileType::PlainText,
+        ] {
+            let doc = Document::new_empty_with_type(ft);
+            let structured_status = (ft != FileType::Markdown && ft != FileType::PlainText)
+                .then_some(("Valid summary", false));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                render_top_toolbar(
+                    ui,
+                    ft,
+                    &config,
+                    &registry,
+                    &palette,
+                    false,
+                    false,
+                    ft.default_structured_mode(),
+                    CsvDelimiter::Auto,
+                    Some(b','),
+                    true,
+                );
+                render_status_bar(ui, &doc, (1, 1), &palette, config.zoom, structured_status);
+            });
+            assert!(!output.shapes.is_empty());
+            output.textures_delta.clear();
+        }
+    }
+}

@@ -1,13 +1,24 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use crate::model::{slugify_heading, DocumentStats, HeadingAnchor};
+use crate::model::{slugify_heading, DocumentStats, FileType, HeadingAnchor};
+
+fn hash_content(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
 
 #[derive(Debug, Clone)]
 pub struct Document {
     pub path: Option<PathBuf>,
+    pub file_type_override: Option<FileType>,
     pub content: String,
-    pub saved_content: String,
+    saved_len: usize,
+    saved_hash: u64,
+    content_hash: u64,
     pub revision: u64,
     pub headings: Vec<HeadingAnchor>,
     pub stats: DocumentStats,
@@ -15,10 +26,29 @@ pub struct Document {
 
 impl Document {
     pub fn new_empty() -> Self {
+        let empty_hash = hash_content("");
         Self {
             path: None,
+            file_type_override: None,
             content: String::new(),
-            saved_content: String::new(),
+            saved_len: 0,
+            saved_hash: empty_hash,
+            content_hash: empty_hash,
+            revision: 1,
+            headings: Vec::new(),
+            stats: DocumentStats::default(),
+        }
+    }
+
+    pub fn new_empty_with_type(file_type: FileType) -> Self {
+        let empty_hash = hash_content("");
+        Self {
+            path: None,
+            file_type_override: Some(file_type),
+            content: String::new(),
+            saved_len: 0,
+            saved_hash: empty_hash,
+            content_hash: empty_hash,
             revision: 1,
             headings: Vec::new(),
             stats: DocumentStats::default(),
@@ -29,10 +59,15 @@ impl Document {
         let content = WELCOME_MARKDOWN.to_owned();
         let headings = extract_headings(&content);
         let stats = compute_stats(&content);
+        let h = hash_content(&content);
+        let len = content.len();
         Self {
             path: None,
-            saved_content: content.clone(),
+            file_type_override: None,
             content,
+            saved_len: len,
+            saved_hash: h,
+            content_hash: h,
             revision: 1,
             headings,
             stats,
@@ -45,12 +80,21 @@ impl Document {
         let raw = String::from_utf8(bytes)
             .map_err(|err| format!("File '{}' is not valid UTF-8: {err}", path.display()))?;
         let content = raw.replace("\r\n", "\n");
-        let headings = extract_headings(&content);
+        let headings = if FileType::from_path(Some(&path)) == FileType::Markdown {
+            extract_headings(&content)
+        } else {
+            Vec::new()
+        };
         let stats = compute_stats(&content);
+        let h = hash_content(&content);
+        let len = content.len();
         Ok(Self {
             path: Some(path),
-            saved_content: content.clone(),
+            file_type_override: None,
             content,
+            saved_len: len,
+            saved_hash: h,
+            content_hash: h,
             revision: 1,
             headings,
             stats,
@@ -69,7 +113,10 @@ impl Document {
         std::fs::write(&path, self.content.as_bytes())
             .map_err(|err| format!("Failed to write '{}': {err}", path.display()))?;
         self.path = Some(path);
-        self.saved_content = self.content.clone();
+        self.file_type_override = None;
+        self.saved_len = self.content.len();
+        self.content_hash = hash_content(&self.content);
+        self.saved_hash = self.content_hash;
         Ok(())
     }
 
@@ -78,14 +125,29 @@ impl Document {
         self.mark_modified();
     }
 
+    pub fn set_file_type_override(&mut self, file_type: FileType) {
+        self.file_type_override = Some(file_type);
+        self.headings = if file_type == FileType::Markdown {
+            extract_headings(&self.content)
+        } else {
+            Vec::new()
+        };
+        self.revision = self.revision.saturating_add(1);
+    }
+
     pub fn mark_modified(&mut self) {
-        self.headings = extract_headings(&self.content);
+        self.headings = if self.file_type() == FileType::Markdown {
+            extract_headings(&self.content)
+        } else {
+            Vec::new()
+        };
         self.stats = compute_stats(&self.content);
+        self.content_hash = hash_content(&self.content);
         self.revision = self.revision.saturating_add(1);
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.content != self.saved_content
+        self.content.len() != self.saved_len || self.content_hash != self.saved_hash
     }
 
     pub fn display_title(&self) -> String {
@@ -93,11 +155,16 @@ impl Document {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled.md".to_owned())
+            .unwrap_or_else(|| self.file_type().default_filename().to_owned())
     }
 
     pub fn base_dir(&self) -> Option<&Path> {
         self.path.as_deref().and_then(Path::parent)
+    }
+
+    pub fn file_type(&self) -> FileType {
+        self.file_type_override
+            .unwrap_or_else(|| FileType::from_path(self.path.as_deref()))
     }
 
     /// Toggle a Markdown task list checkbox (`[ ]` <-> `[x]`/`[X]`) on the line containing `byte_offset`.
@@ -582,5 +649,76 @@ Some text
         // Non-list `[ ]` in plain prose should not toggle
         let plain_offset = doc.content.find("Plain [ ]").unwrap();
         assert!(!doc.toggle_task_at_byte(plain_offset));
+    }
+
+    #[test]
+    fn new_empty_with_type_and_save_as_clearing_override() {
+        let dir = tempdir().unwrap();
+
+        for (ft, expected_title) in [
+            (FileType::Markdown, "Untitled.md"),
+            (FileType::Json, "Untitled.json"),
+            (FileType::Xml, "Untitled.xml"),
+            (FileType::Csv, "Untitled.csv"),
+            (FileType::PlainText, "Untitled.txt"),
+        ] {
+            let doc = Document::new_empty_with_type(ft);
+            assert_eq!(doc.file_type_override, Some(ft));
+            assert_eq!(doc.file_type(), ft);
+            assert_eq!(doc.display_title(), expected_title);
+            assert!(!doc.is_dirty());
+        }
+
+        let mut doc = Document::new_empty_with_type(FileType::Json);
+        doc.set_content("<root/>".to_owned());
+        let xml_path = dir.path().join("converted.xml");
+        doc.save_as(xml_path).unwrap();
+        assert_eq!(doc.file_type_override, None);
+        assert_eq!(doc.file_type(), FileType::Xml);
+        assert_eq!(doc.display_title(), "converted.xml");
+    }
+
+    #[test]
+    fn set_file_type_override_updates_headings_and_revision() {
+        let mut doc = Document::new_empty();
+        doc.set_content("# Heading One\n\n## Heading Two\n".to_owned());
+        assert_eq!(doc.file_type(), FileType::Markdown);
+        assert_eq!(doc.headings.len(), 2);
+        let rev_after_md = doc.revision;
+
+        doc.set_file_type_override(FileType::PlainText);
+        assert_eq!(doc.file_type(), FileType::PlainText);
+        assert!(doc.headings.is_empty());
+        assert_eq!(doc.revision, rev_after_md + 1);
+
+        // Editing while non-Markdown keeps headings empty.
+        doc.set_content("# Still Not Markdown\n".to_owned());
+        assert!(doc.headings.is_empty());
+        let rev_before_restore = doc.revision;
+
+        // Switching back to Markdown re-extracts headings and bumps revision.
+        doc.set_file_type_override(FileType::Markdown);
+        assert_eq!(doc.file_type(), FileType::Markdown);
+        assert_eq!(doc.headings.len(), 1);
+        assert_eq!(doc.headings[0].title, "Still Not Markdown");
+        assert_eq!(doc.revision, rev_before_restore + 1);
+    }
+
+    #[test]
+    fn open_non_markdown_skips_heading_extraction() {
+        let dir = tempdir().unwrap();
+
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&txt_path, b"# Looks Like Heading\n## Another\n").unwrap();
+        let txt_doc = Document::open(txt_path).unwrap();
+        assert_eq!(txt_doc.file_type(), FileType::PlainText);
+        assert_eq!(txt_doc.file_type_override, None);
+        assert!(txt_doc.headings.is_empty());
+
+        let csv_path = dir.path().join("data.csv");
+        std::fs::write(&csv_path, b"col1,col2\n# not a heading,val\n").unwrap();
+        let csv_doc = Document::open(csv_path).unwrap();
+        assert_eq!(csv_doc.file_type(), FileType::Csv);
+        assert!(csv_doc.headings.is_empty());
     }
 }

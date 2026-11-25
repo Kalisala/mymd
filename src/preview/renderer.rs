@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use egui::text::{LayoutJob, TextFormat};
@@ -7,6 +9,40 @@ use egui::{Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin,
 use crate::model::{path_to_file_uri, PreviewAction, ThemeMode, ThemePalette, ZoomState};
 use crate::preview::ast::{Alignment, Block, CalloutKind, Inline, ListItem};
 use crate::preview::syntax::SyntaxHighlighter;
+
+#[inline]
+fn scaled_font(zoom: ZoomState, base: f32) -> f32 {
+    zoom.scaled(base).round().max(8.0)
+}
+
+fn hash_value<T: Hash>(val: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    val.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn align_tag(align: Align) -> u8 {
+    match align {
+        Align::Min => 0,
+        Align::Center => 1,
+        Align::Max => 2,
+    }
+}
+
+fn has_interactive_inlines(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Link { .. } | Inline::Image { .. } => true,
+        Inline::Strong(children) | Inline::Emphasis(children) | Inline::Strikethrough(children) => {
+            has_interactive_inlines(children)
+        }
+        Inline::Text(_)
+        | Inline::Code(_)
+        | Inline::SoftBreak
+        | Inline::HardBreak
+        | Inline::FootnoteRef(_)
+        | Inline::HtmlInline(_) => false,
+    })
+}
 
 /// Resolve a Markdown image URL against an optional document base directory.
 pub fn resolve_image_uri(url: &str, base_dir: Option<&Path>) -> String {
@@ -40,18 +76,62 @@ pub(crate) struct RenderContext<'a> {
     pub heading_byte_offsets: &'a HashMap<String, usize>,
     pub origin_top: f32,
     pub actions: &'a mut Vec<PreviewAction>,
+    pub block_heights: &'a mut Vec<Option<f32>>,
+    pub block_jobs: &'a mut HashMap<u64, LayoutJob>,
+    pub table_base_metrics: &'a mut HashMap<usize, (Vec<f32>, Vec<f32>)>,
 }
 
 pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut RenderContext<'_>) {
-    for (idx, block) in blocks.iter().enumerate() {
-        if idx > 0 {
-            ui.add_space(ctx.zoom.scaled(8.0));
+    let avail_w = ui.available_width().max(1.0);
+    ui.set_min_width(avail_w);
+    let clip = ui.clip_rect();
+    let cull_top = clip.top() - 250.0;
+    let cull_bottom = clip.bottom() + 250.0;
+    let inter_block_space = ctx.zoom.scaled(8.0).round();
+
+    for (block_idx, block) in blocks.iter().enumerate() {
+        if block_idx > 0 {
+            ui.add_space(inter_block_space);
         }
-        render_block(ui, block, ctx, 0);
+
+        let block_top = ui.cursor().top();
+        if let Block::Heading { level, slug, .. } = block {
+            let extra_pad = if block_top > ctx.origin_top + 1.0 {
+                ctx.zoom.scaled(match level {
+                    1 => 14.0,
+                    2 => 11.0,
+                    _ => 7.0,
+                })
+            } else {
+                0.0
+            };
+            ctx.heading_offsets
+                .entry(slug.clone())
+                .or_insert((block_top + extra_pad - ctx.origin_top).max(0.0));
+        }
+
+        if let Some(Some(cached_h)) = ctx.block_heights.get(block_idx).copied() {
+            if block_top + cached_h < cull_top || block_top > cull_bottom {
+                ui.add_space(cached_h);
+                continue;
+            }
+        }
+
+        render_block(ui, block, block_idx, ctx, 0);
+        let measured_h = (ui.cursor().top() - block_top).max(0.0);
+        if let Some(slot) = ctx.block_heights.get_mut(block_idx) {
+            *slot = Some(measured_h);
+        }
     }
 }
 
-fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderContext<'_>, depth: usize) {
+fn render_block(
+    ui: &mut egui::Ui,
+    block: &Block,
+    block_idx: usize,
+    ctx: &mut RenderContext<'_>,
+    depth: usize,
+) {
     match block {
         Block::Heading {
             level,
@@ -68,23 +148,23 @@ fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderContext<'_>, d
             }
 
             let offset = (ui.cursor().top() - ctx.origin_top).max(0.0);
-            ctx.heading_offsets.entry(slug.clone()).or_insert(offset);
+            ctx.heading_offsets.insert(slug.clone(), offset);
 
             let base_size = match level {
                 1 => 28.0,
-                2 => 23.0,
-                3 => 19.0,
-                4 => 16.5,
-                5 => 14.5,
-                _ => 13.5,
+                2 => 22.0,
+                3 => 18.0,
+                4 => 16.0,
+                _ => 15.0,
             };
             let style = InlineStyle {
-                font_size: ctx.zoom.scaled(base_size),
+                font_size: scaled_font(ctx.zoom, base_size),
                 color: ctx.palette.preview.heading.to_color32(),
                 bold: true,
                 ..InlineStyle::default()
             };
-            render_inlines(ui, inlines, style, ctx);
+            let cache_key = (depth == 0).then(|| hash_value(&(0x4845_u64, block_idx)));
+            render_inlines(ui, inlines, style, cache_key, ctx);
 
             if *level <= 2 {
                 ui.add_space(ctx.zoom.scaled(3.0));
@@ -102,15 +182,17 @@ fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderContext<'_>, d
                 return;
             }
             let style = base_body_style(ctx);
-            render_inlines(ui, inlines, style, ctx);
+            let cache_key = (depth == 0).then(|| hash_value(&(0x5041_u64, block_idx)));
+            render_inlines(ui, inlines, style, cache_key, ctx);
         }
         Block::List { start, items } => {
-            render_list(ui, *start, items, ctx, depth);
+            render_list(ui, *start, items, block_idx, ctx, depth);
         }
         Block::BlockQuote(inner) => {
             render_blockquote(
                 ui,
                 inner,
+                block_idx,
                 ctx.palette.preview.blockquote_border.to_color32(),
                 ctx.palette.preview.blockquote_bg.to_color32(),
                 None,
@@ -125,17 +207,17 @@ fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderContext<'_>, d
                 accent,
                 if ctx.palette.mode == ThemeMode::Dark { 0.12 } else { 0.09 },
             );
-            render_blockquote(ui, blocks, accent, bg, Some(*kind), ctx, depth);
+            render_blockquote(ui, blocks, block_idx, accent, bg, Some(*kind), ctx, depth);
         }
         Block::CodeBlock { lang, code } => {
-            render_code_block(ui, lang.as_deref(), code, ctx);
+            render_code_block(ui, block_idx, lang.as_deref(), code, ctx);
         }
         Block::Table {
             alignments,
             headers,
             rows,
         } => {
-            render_table(ui, alignments, headers, rows, ctx);
+            render_table(ui, block_idx, alignments, headers, rows, ctx);
         }
         Block::HorizontalRule => {
             ui.add_space(ctx.zoom.scaled(6.0));
@@ -151,7 +233,7 @@ fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderContext<'_>, d
             ui.horizontal_top(|ui| {
                 ui.label(
                     egui::RichText::new(format!("[{label}]:"))
-                        .size(ctx.zoom.scaled(13.0))
+                        .size(scaled_font(ctx.zoom, 12.0))
                         .color(muted)
                         .strong(),
                 );
@@ -160,7 +242,8 @@ fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderContext<'_>, d
                         if i > 0 {
                             ui.add_space(ctx.zoom.scaled(4.0));
                         }
-                        render_block(ui, inner, ctx, depth + 1);
+                        let sub_id = hash_value(&(block_idx, depth, i)) as usize;
+                        render_block(ui, inner, sub_id, ctx, depth + 1);
                     }
                 });
             });
@@ -179,7 +262,7 @@ fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderContext<'_>, d
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(trimmed)
-                                .font(FontId::monospace(ctx.zoom.scaled(13.0)))
+                                .font(FontId::monospace(scaled_font(ctx.zoom, 14.0)))
                                 .color(ctx.palette.ui.text_muted.to_color32()),
                         );
                     });
@@ -190,7 +273,7 @@ fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderContext<'_>, d
 
 fn base_body_style(ctx: &RenderContext<'_>) -> InlineStyle {
     InlineStyle {
-        font_size: ctx.zoom.scaled(15.0),
+        font_size: scaled_font(ctx.zoom, 15.0),
         color: ctx.palette.preview.text.to_color32(),
         ..InlineStyle::default()
     }
@@ -200,11 +283,12 @@ fn render_list(
     ui: &mut egui::Ui,
     start: Option<u64>,
     items: &[ListItem],
+    block_idx: usize,
     ctx: &mut RenderContext<'_>,
     depth: usize,
 ) {
     let indent = ctx.zoom.scaled(18.0);
-    let body_size = ctx.zoom.scaled(15.0);
+    let body_size = scaled_font(ctx.zoom, 15.0);
     let marker_color = ctx.palette.ui.text_muted.to_color32();
 
     ui.vertical(|ui| {
@@ -243,7 +327,8 @@ fn render_list(
                         if b_idx > 0 {
                             ui.add_space(ctx.zoom.scaled(4.0));
                         }
-                        render_block(ui, block, ctx, depth + 1);
+                        let sub_id = hash_value(&(block_idx, depth, idx, b_idx)) as usize;
+                        render_block(ui, block, sub_id, ctx, depth + 1);
                     }
                 });
             });
@@ -251,9 +336,11 @@ fn render_list(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_blockquote(
     ui: &mut egui::Ui,
     blocks: &[Block],
+    block_idx: usize,
     accent_color: Color32,
     bg_color: Color32,
     callout: Option<CalloutKind>,
@@ -279,7 +366,7 @@ fn render_blockquote(
             if let Some(kind) = callout {
                 ui.label(
                     egui::RichText::new(kind.label())
-                        .size(ctx.zoom.scaled(13.5))
+                        .size(scaled_font(ctx.zoom, 14.0))
                         .color(accent_color)
                         .strong(),
                 );
@@ -291,7 +378,8 @@ fn render_blockquote(
                 if i > 0 {
                     ui.add_space(ctx.zoom.scaled(6.0));
                 }
-                render_block(ui, block, ctx, depth + 1);
+                let sub_id = hash_value(&(block_idx, depth, i)) as usize;
+                render_block(ui, block, sub_id, ctx, depth + 1);
             }
         });
 
@@ -306,6 +394,7 @@ fn render_blockquote(
 
 fn render_code_block(
     ui: &mut egui::Ui,
+    block_idx: usize,
     lang: Option<&str>,
     code: &str,
     ctx: &mut RenderContext<'_>,
@@ -314,7 +403,7 @@ fn render_code_block(
     let border = ctx.palette.preview.code_block_border.to_color32();
     let radius = ctx.zoom.scaled(6.0).round() as u8;
     let pad = ctx.zoom.scaled(10.0).round() as i8;
-    let code_font = FontId::monospace(ctx.zoom.scaled(13.5));
+    let code_font = FontId::monospace(scaled_font(ctx.zoom, 14.0));
 
     egui::Frame::NONE
         .fill(bg)
@@ -328,7 +417,7 @@ fn render_code_block(
                 let label = lang.unwrap_or("text");
                 ui.label(
                     egui::RichText::new(label)
-                        .size(ctx.zoom.scaled(12.0))
+                        .size(scaled_font(ctx.zoom, 12.0))
                         .color(ctx.palette.ui.text_muted.to_color32())
                         .monospace(),
                 );
@@ -336,7 +425,7 @@ fn render_code_block(
                     let copy_btn = ui.add(
                         egui::Button::new(
                             egui::RichText::new("Copy")
-                                .size(ctx.zoom.scaled(11.5))
+                                .size(scaled_font(ctx.zoom, 12.0))
                                 .color(ctx.palette.ui.text_primary.to_color32()),
                         )
                         .fill(ctx.palette.ui.bg_elevated.to_color32())
@@ -352,59 +441,68 @@ fn render_code_block(
             draw_horizontal_rule(ui, border, 1.0);
             ui.add_space(ctx.zoom.scaled(6.0));
 
-            let highlighted =
-                ctx.syntax
-                    .highlight_lines(code, lang, &ctx.palette.syntect_theme);
+            let code_key = hash_value(&(0xC0DE_u64, block_idx, code));
+            let galley = if let Some(cached_job) = ctx.block_jobs.get(&code_key) {
+                ui.fonts_mut(|f| f.layout_job(cached_job.clone()))
+            } else {
+                let highlighted =
+                    ctx.syntax
+                        .highlight_lines_with_palette(code, lang, ctx.palette);
 
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = f32::INFINITY;
-            for (line_idx, spans) in highlighted.iter().enumerate() {
-                if line_idx > 0 {
-                    job.append(
-                        "\n",
-                        0.0,
-                        TextFormat {
-                            font_id: code_font.clone(),
-                            color: ctx.palette.preview.text.to_color32(),
-                            ..Default::default()
-                        },
-                    );
-                }
-                if spans.is_empty() {
-                    job.append(
-                        " ",
-                        0.0,
-                        TextFormat {
-                            font_id: code_font.clone(),
-                            color: ctx.palette.preview.text.to_color32(),
-                            ..Default::default()
-                        },
-                    );
-                } else {
-                    for (color, text) in spans {
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
+                for (line_idx, spans) in highlighted.iter().enumerate() {
+                    if line_idx > 0 {
                         job.append(
-                            text,
+                            "\n",
                             0.0,
                             TextFormat {
                                 font_id: code_font.clone(),
-                                color: *color,
+                                color: ctx.palette.preview.text.to_color32(),
                                 ..Default::default()
                             },
                         );
                     }
+                    if spans.is_empty() {
+                        job.append(
+                            " ",
+                            0.0,
+                            TextFormat {
+                                font_id: code_font.clone(),
+                                color: ctx.palette.preview.text.to_color32(),
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        for (color, text) in spans {
+                            job.append(
+                                text,
+                                0.0,
+                                TextFormat {
+                                    font_id: code_font.clone(),
+                                    color: *color,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
                 }
-            }
+
+                ctx.block_jobs.insert(code_key, job.clone());
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
 
             egui::ScrollArea::horizontal()
-                .id_salt(ui.next_auto_id())
+                .id_salt(("mymd_code_scroll", block_idx))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(job).selectable(true));
+                    ui.add(egui::Label::new(egui::WidgetText::Galley(galley)).selectable(true));
                 });
         });
 }
 
 fn render_table(
     ui: &mut egui::Ui,
+    block_idx: usize,
     alignments: &[Alignment],
     headers: &[Vec<Inline>],
     rows: &[Vec<Vec<Inline>>],
@@ -415,8 +513,9 @@ fn render_table(
     let stripe_bg = ctx.palette.preview.table_stripe_bg.to_color32();
     let base_bg = ctx.palette.preview.bg.to_color32();
 
-    let cell_pad_x = ctx.zoom.scaled(10.0);
-    let cell_pad_y = ctx.zoom.scaled(6.0);
+    let cell_pad_x = ctx.zoom.scaled(12.0);
+    let cell_pad_y = ctx.zoom.scaled(7.0);
+    let min_row_height = ctx.zoom.scaled(28.0);
     let col_count = headers
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -425,93 +524,391 @@ fn render_table(
         return;
     }
 
-    egui::ScrollArea::horizontal()
-        .id_salt(ui.next_auto_id())
-        .show(ui, |ui| {
-            let table_resp = egui::Frame::NONE
-                .stroke(Stroke::new(1.0, border_color))
-                .corner_radius(CornerRadius::same(ctx.zoom.scaled(4.0) as u8))
-                .show(ui, |ui| {
-                    egui::Grid::new(ui.next_auto_id())
-                        .num_columns(col_count)
-                        .spacing(Vec2::ZERO)
-                        .show(ui, |ui| {
-                            if !headers.is_empty() {
-                                for col in 0..col_count {
-                                    let cell_inlines = headers.get(col).map(Vec::as_slice).unwrap_or(&[]);
-                                    let align = alignments.get(col).copied().unwrap_or(Alignment::None);
-                                    render_table_cell(
-                                        ui,
-                                        cell_inlines,
-                                        align,
-                                        header_bg,
-                                        border_color,
-                                        cell_pad_x,
-                                        cell_pad_y,
-                                        true,
-                                        ctx,
-                                    );
-                                }
-                                ui.end_row();
-                            }
+    let avail_w = (ui.available_width() - 2.0).max(120.0);
+    let corner_r = ctx.zoom.scaled(4.0).round() as u8;
+    let col_widths = compute_table_column_widths(
+        ui,
+        block_idx,
+        col_count,
+        headers,
+        rows,
+        avail_w,
+        cell_pad_x,
+        ctx,
+    );
+    let table_w: f32 = col_widths.iter().sum();
 
-                            for (row_idx, row) in rows.iter().enumerate() {
-                                let row_bg = if row_idx % 2 == 1 { stripe_bg } else { base_bg };
-                                for col in 0..col_count {
-                                    let cell_inlines = row.get(col).map(Vec::as_slice).unwrap_or(&[]);
-                                    let align = alignments.get(col).copied().unwrap_or(Alignment::None);
-                                    render_table_cell(
-                                        ui,
-                                        cell_inlines,
-                                        align,
-                                        row_bg,
-                                        border_color,
-                                        cell_pad_x,
-                                        cell_pad_y,
-                                        false,
-                                        ctx,
-                                    );
-                                }
-                                ui.end_row();
-                            }
-                        });
-                });
-            let _ = table_resp;
+    let mut col_x = Vec::with_capacity(col_count);
+    let mut acc_x = 0.0_f32;
+    for &w in &col_widths {
+        col_x.push(acc_x);
+        acc_x += w;
+    }
+
+    let total_rows = usize::from(!headers.is_empty()) + rows.len();
+
+    egui::ScrollArea::horizontal()
+        .id_salt(("mymd_table_scroll", block_idx))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let table_left = ui.cursor().left();
+            let table_top = ui.cursor().top();
+            let mut row_bottoms: Vec<f32> = Vec::with_capacity(total_rows);
+            let mut visual_row_idx = 0usize;
+
+            if !headers.is_empty() {
+                let bottom = render_table_row(
+                    ui,
+                    visual_row_idx,
+                    table_left,
+                    &col_x,
+                    &col_widths,
+                    alignments,
+                    headers,
+                    header_bg,
+                    cell_pad_x,
+                    cell_pad_y,
+                    min_row_height,
+                    corner_r,
+                    true,
+                    visual_row_idx + 1 == total_rows,
+                    true,
+                    ctx,
+                );
+                row_bottoms.push(bottom);
+                visual_row_idx += 1;
+            }
+
+            for (row_idx, row) in rows.iter().enumerate() {
+                let row_bg = if row_idx % 2 == 1 { stripe_bg } else { base_bg };
+                let bottom = render_table_row(
+                    ui,
+                    visual_row_idx,
+                    table_left,
+                    &col_x,
+                    &col_widths,
+                    alignments,
+                    row,
+                    row_bg,
+                    cell_pad_x,
+                    cell_pad_y,
+                    min_row_height,
+                    corner_r,
+                    visual_row_idx == 0,
+                    visual_row_idx + 1 == total_rows,
+                    false,
+                    ctx,
+                );
+                row_bottoms.push(bottom);
+                visual_row_idx += 1;
+            }
+
+            let table_bottom = row_bottoms.last().copied().unwrap_or(table_top);
+            let table_rect = egui::Rect::from_min_max(
+                egui::pos2(table_left, table_top),
+                egui::pos2(table_left + table_w, table_bottom),
+            );
+            let grid_stroke = Stroke::new(1.0, border_color);
+            let header_stroke = Stroke::new(1.5, border_color);
+
+            // Internal horizontal row dividers
+            for (div_idx, &y) in row_bottoms
+                .iter()
+                .take(row_bottoms.len().saturating_sub(1))
+                .enumerate()
+            {
+                let stroke = if !headers.is_empty() && div_idx == 0 {
+                    header_stroke
+                } else {
+                    grid_stroke
+                };
+                ui.painter()
+                    .hline(table_rect.left()..=table_rect.right(), y, stroke);
+            }
+
+            // Internal vertical column dividers
+            for &offset_x in col_x.iter().skip(1) {
+                let x = table_left + offset_x;
+                ui.painter()
+                    .vline(x, table_rect.top()..=table_rect.bottom(), grid_stroke);
+            }
+
+            // Outer table border
+            ui.painter().rect_stroke(
+                table_rect,
+                CornerRadius::same(corner_r),
+                grid_stroke,
+                egui::StrokeKind::Inside,
+            );
         });
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_table_cell(
-    ui: &mut egui::Ui,
-    inlines: &[Inline],
-    alignment: Alignment,
-    bg: Color32,
-    border: Color32,
-    pad_x: f32,
-    pad_y: f32,
-    is_header: bool,
+fn compute_table_column_widths(
+    ui: &egui::Ui,
+    table_id: usize,
+    col_count: usize,
+    headers: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    avail_w: f32,
+    cell_pad_x: f32,
     ctx: &mut RenderContext<'_>,
-) {
-    let egui_align = match alignment {
-        Alignment::None | Alignment::Left => Align::LEFT,
-        Alignment::Center => Align::Center,
-        Alignment::Right => Align::RIGHT,
+) -> Vec<f32> {
+    let slack = ctx.zoom.scaled(8.0);
+    let min_fallback = ctx.zoom.scaled(56.0);
+    let max_min_cap = ctx.zoom.scaled(160.0);
+
+    if !ctx.table_base_metrics.contains_key(&table_id) {
+        let mut base_lines = vec![0.0_f32; col_count];
+        let mut base_words = vec![0.0_f32; col_count];
+
+        let base_header_style = InlineStyle {
+            font_size: 15.0,
+            color: ctx.palette.preview.heading.to_color32(),
+            bold: true,
+            ..InlineStyle::default()
+        };
+        let base_cell_style = InlineStyle {
+            font_size: 15.0,
+            color: ctx.palette.preview.text.to_color32(),
+            ..InlineStyle::default()
+        };
+
+        for col in 0..col_count {
+            let mut max_line_w = 0.0_f32;
+            let mut max_word_w = 0.0_f32;
+
+            if let Some(cell) = headers.get(col) {
+                let (line_w, word_w) = measure_inlines_widths(ui, cell, base_header_style, ctx);
+                max_line_w = max_line_w.max(line_w);
+                max_word_w = max_word_w.max(word_w);
+            }
+
+            for row in rows {
+                if let Some(cell) = row.get(col) {
+                    let (line_w, word_w) = measure_inlines_widths(ui, cell, base_cell_style, ctx);
+                    max_line_w = max_line_w.max(line_w);
+                    max_word_w = max_word_w.max(word_w);
+                }
+            }
+
+            base_lines[col] = max_line_w;
+            base_words[col] = max_word_w;
+        }
+
+        ctx.table_base_metrics
+            .insert(table_id, (base_lines, base_words));
+    }
+
+    let (base_lines, base_words) = ctx
+        .table_base_metrics
+        .get(&table_id)
+        .expect("table base metrics populated above");
+
+    let mut natural = vec![min_fallback; col_count];
+    let mut min_col = vec![min_fallback; col_count];
+
+    for col in 0..col_count {
+        let max_line_w = base_lines[col] * ctx.zoom.factor;
+        let max_word_w = base_words[col] * ctx.zoom.factor;
+        let nat_w = (max_line_w + 2.0 * cell_pad_x + slack).max(min_fallback);
+        let floor_w = (max_word_w + 2.0 * cell_pad_x + slack)
+            .max(ctx.zoom.scaled(72.0))
+            .min(max_min_cap)
+            .min(nat_w);
+        natural[col] = nat_w;
+        min_col[col] = floor_w;
+    }
+
+    distribute_column_widths(&natural, &min_col, avail_w)
+}
+
+fn distribute_column_widths(natural: &[f32], min_col: &[f32], avail_w: f32) -> Vec<f32> {
+    if natural.is_empty() {
+        return Vec::new();
+    }
+
+    let total_nat: f32 = natural.iter().sum();
+    if total_nat <= avail_w {
+        let extra = avail_w - total_nat;
+        let denom = total_nat.max(1.0);
+        natural
+            .iter()
+            .map(|&w| w + extra * (w / denom))
+            .collect()
+    } else {
+        let excess = total_nat - avail_w;
+        let shrinkable: Vec<f32> = natural
+            .iter()
+            .zip(min_col.iter())
+            .map(|(&n, &m)| (n - m).max(0.0))
+            .collect();
+        let total_shrinkable: f32 = shrinkable.iter().sum();
+        if total_shrinkable > 0.0 {
+            let ratio = (excess / total_shrinkable).min(1.0);
+            natural
+                .iter()
+                .zip(shrinkable.iter())
+                .map(|(&n, &s)| n - s * ratio)
+                .collect()
+        } else {
+            natural.to_vec()
+        }
+    }
+}
+
+fn measure_inlines_widths(
+    ui: &egui::Ui,
+    inlines: &[Inline],
+    base_style: InlineStyle,
+    ctx: &RenderContext<'_>,
+) -> (f32, f32) {
+    if inlines.is_empty() {
+        return (0.0, 0.0);
+    }
+
+    let mut runs = Vec::new();
+    flatten_inlines(inlines, base_style, None, "", &mut runs);
+
+    let mut line_job = LayoutJob::default();
+    line_job.wrap.max_width = f32::INFINITY;
+    let mut max_word_w = 0.0_f32;
+
+    for run in &runs {
+        if run.hard_break {
+            line_job.append("\n", 0.0, text_format_for_style(run.style, false, ctx));
+            continue;
+        }
+        if run.text.is_empty() {
+            continue;
+        }
+        let fmt = text_format_for_style(run.style, run.link_url.is_some(), ctx);
+        line_job.append(&run.text, 0.0, fmt.clone());
+
+        for word in run.text.split_whitespace() {
+            let mut word_job = LayoutJob::default();
+            word_job.wrap.max_width = f32::INFINITY;
+            word_job.append(word, 0.0, fmt.clone());
+            let w = ui.fonts_mut(|f| f.layout_job(word_job)).size().x;
+            max_word_w = max_word_w.max(w);
+        }
+    }
+
+    let line_w = if line_job.text.is_empty() {
+        0.0
+    } else {
+        ui.fonts_mut(|f| f.layout_job(line_job)).size().x
     };
 
-    egui::Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(0.5, border))
-        .inner_margin(Margin::symmetric(pad_x.round() as i8, pad_y.round() as i8))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::top_down(egui_align), |ui| {
-                let mut style = base_body_style(ctx);
-                if is_header {
-                    style.bold = true;
-                    style.color = ctx.palette.preview.heading.to_color32();
-                }
-                render_inlines(ui, inlines, style, ctx);
-            });
-        });
+    (line_w, max_word_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_table_row(
+    ui: &mut egui::Ui,
+    row_idx: usize,
+    table_left: f32,
+    col_x: &[f32],
+    col_widths: &[f32],
+    alignments: &[Alignment],
+    cells: &[Vec<Inline>],
+    row_bg: Color32,
+    pad_x: f32,
+    pad_y: f32,
+    min_row_height: f32,
+    corner_r: u8,
+    is_first_row: bool,
+    is_last_row: bool,
+    is_header: bool,
+    ctx: &mut RenderContext<'_>,
+) -> f32 {
+    let row_top = ui.cursor().top();
+    let table_w: f32 = col_widths.iter().sum();
+
+    // Reserve background shape slots before rendering cell text so fills sit underneath.
+    let bg_shapes: Vec<_> = (0..col_widths.len())
+        .map(|_| ui.painter().add(egui::Shape::Noop))
+        .collect();
+
+    let mut max_content_bottom = row_top + (min_row_height - 2.0 * pad_y).max(0.0);
+
+    for col in 0..col_widths.len() {
+        let cell_left = table_left + col_x[col];
+        let cell_w = col_widths[col];
+        let inner_w = (cell_w - 2.0 * pad_x).max(16.0);
+        let align = alignments.get(col).copied().unwrap_or(Alignment::None);
+        let egui_align = match align {
+            Alignment::None | Alignment::Left => Align::LEFT,
+            Alignment::Center => Align::Center,
+            Alignment::Right => Align::RIGHT,
+        };
+
+        let inner_max_rect = egui::Rect::from_min_max(
+            egui::pos2(cell_left + pad_x, row_top + pad_y),
+            egui::pos2(cell_left + pad_x + inner_w, row_top + 10_000.0),
+        );
+
+        let mut cell_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("mymd_table_cell", row_idx, col))
+                .max_rect(inner_max_rect)
+                .layout(egui::Layout::top_down(egui_align)),
+        );
+        cell_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let col_clip = egui::Rect::from_min_max(
+            egui::pos2(cell_left, row_top),
+            egui::pos2(cell_left + cell_w, row_top + 10_000.0),
+        );
+        cell_ui.set_clip_rect(ui.clip_rect().intersect(col_clip));
+        cell_ui.set_min_width(inner_w);
+        cell_ui.set_max_width(inner_w);
+
+        let cell_inlines = cells.get(col).map(Vec::as_slice).unwrap_or(&[]);
+        let mut style = base_body_style(ctx);
+        if is_header {
+            style.bold = true;
+            style.color = ctx.palette.preview.heading.to_color32();
+        }
+        render_inlines(&mut cell_ui, cell_inlines, style, None, ctx);
+
+        max_content_bottom = max_content_bottom.max(cell_ui.min_rect().bottom());
+    }
+
+    let row_bottom = max_content_bottom + pad_y;
+    let last_col = col_widths.len().saturating_sub(1);
+    for (col, shape_idx) in bg_shapes.into_iter().enumerate() {
+        let cell_rect = egui::Rect::from_min_max(
+            egui::pos2(table_left + col_x[col], row_top),
+            egui::pos2(table_left + col_x[col] + col_widths[col], row_bottom),
+        );
+        let cell_rounding = CornerRadius {
+            nw: if is_first_row && col == 0 { corner_r } else { 0 },
+            ne: if is_first_row && col == last_col {
+                corner_r
+            } else {
+                0
+            },
+            sw: if is_last_row && col == 0 { corner_r } else { 0 },
+            se: if is_last_row && col == last_col {
+                corner_r
+            } else {
+                0
+            },
+        };
+        ui.painter().set(
+            shape_idx,
+            egui::Shape::rect_filled(cell_rect, cell_rounding, row_bg),
+        );
+    }
+
+    let row_rect = egui::Rect::from_min_max(
+        egui::pos2(table_left, row_top),
+        egui::pos2(table_left + table_w, row_bottom),
+    );
+    ui.advance_cursor_after_rect(row_rect);
+
+    row_bottom
 }
 
 fn render_image(
@@ -535,7 +932,7 @@ fn render_image(
     if !alt.is_empty() {
         ui.label(
             egui::RichText::new(alt)
-                .size(ctx.zoom.scaled(12.5))
+                .size(scaled_font(ctx.zoom, 12.0))
                 .italics()
                 .color(ctx.palette.ui.text_muted.to_color32()),
         );
@@ -579,10 +976,27 @@ fn render_inlines(
     ui: &mut egui::Ui,
     inlines: &[Inline],
     base_style: InlineStyle,
+    cache_key: Option<u64>,
     ctx: &mut RenderContext<'_>,
 ) {
     if inlines.is_empty() {
         return;
+    }
+
+    if let Some(base_key) = cache_key {
+        if !has_interactive_inlines(inlines) {
+            let halign = ui.layout().horizontal_placement();
+            let avail_w = ui.available_width().max(1.0);
+            let full_key = hash_value(&(base_key, avail_w.round() as u32, align_tag(halign)));
+            if let Some(cached_job) = ctx.block_jobs.get(&full_key) {
+                let galley = ui.fonts_mut(|f| f.layout_job(cached_job.clone()));
+                ui.add(
+                    egui::Label::new(egui::WidgetText::Galley(galley))
+                        .selectable(true),
+                );
+                return;
+            }
+        }
     }
 
     let mut runs = Vec::new();
@@ -593,7 +1007,13 @@ fn render_inlines(
         .any(|r| r.link_url.is_some() || r.image.is_some());
 
     if !has_interactive {
-        let mut job = LayoutJob::default();
+        let halign = ui.layout().horizontal_placement();
+        let avail_w = ui.available_width().max(1.0);
+        let mut job = LayoutJob {
+            halign,
+            ..Default::default()
+        };
+        job.wrap.max_width = avail_w;
         for run in &runs {
             if run.hard_break {
                 job.append("\n", 0.0, text_format_for_style(run.style, false, ctx));
@@ -602,7 +1022,19 @@ fn render_inlines(
             }
         }
         if !job.text.is_empty() {
-            ui.add(egui::Label::new(job).selectable(true));
+            if let Some(base_key) = cache_key {
+                let full_key = hash_value(&(base_key, avail_w.round() as u32, align_tag(halign)));
+                ctx.block_jobs.insert(full_key, job.clone());
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                ui.add(egui::Label::new(egui::WidgetText::Galley(galley)).selectable(true));
+            } else {
+                ui.add(
+                    egui::Label::new(job)
+                        .halign(halign)
+                        .wrap()
+                        .selectable(true),
+                );
+            }
         }
         return;
     }
@@ -829,9 +1261,9 @@ fn text_format_for_style(
     }
 
     let font_id = if style.code {
-        FontId::new(style.font_size * 0.92, FontFamily::Monospace)
+        FontId::new((style.font_size * 0.92).round().max(8.0), FontFamily::Monospace)
     } else {
-        FontId::new(style.font_size, FontFamily::Proportional)
+        FontId::new(style.font_size.round().max(8.0), FontFamily::Proportional)
     };
 
     let background = if style.code {
@@ -901,4 +1333,50 @@ fn draw_horizontal_rule(ui: &mut egui::Ui, color: Color32, thickness: f32) {
         rect.center().y,
         Stroke::new(thickness, color),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::distribute_column_widths;
+
+    #[test]
+    fn table_columns_expand_proportionally_when_natural_fits_avail_width() {
+        let natural = [100.0, 200.0, 100.0];
+        let min_col = [72.0, 72.0, 72.0];
+        let widths = distribute_column_widths(&natural, &min_col, 600.0);
+
+        let sum: f32 = widths.iter().sum();
+        assert!((sum - 600.0).abs() < 1e-3);
+        assert!((widths[0] - 150.0).abs() < 1e-3);
+        assert!((widths[1] - 300.0).abs() < 1e-3);
+        assert!((widths[2] - 150.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn table_columns_shrink_proportionally_without_breaching_word_floors() {
+        let natural = [190.0, 240.0, 290.0];
+        let min_col = [122.0, 127.0, 107.0];
+        let avail_w = 512.0;
+        let widths = distribute_column_widths(&natural, &min_col, avail_w);
+
+        let sum: f32 = widths.iter().sum();
+        assert!((sum - avail_w).abs() < 1e-3);
+        for (&w, &min) in widths.iter().zip(min_col.iter()) {
+            assert!(w >= min - 1e-4, "column width {w} fell below floor {min}");
+        }
+    }
+
+    #[test]
+    fn table_columns_keep_word_floors_when_viewport_narrower_than_minimums() {
+        let natural = [180.0, 220.0, 260.0];
+        let min_col = [120.0, 130.0, 140.0];
+        let widths = distribute_column_widths(&natural, &min_col, 250.0);
+
+        for (&w, &min) in widths.iter().zip(min_col.iter()) {
+            assert!(
+                (w - min).abs() < 1e-3,
+                "expected column to clamp at word floor {min}, got {w}"
+            );
+        }
+    }
 }

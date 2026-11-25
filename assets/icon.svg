@@ -1,4 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#db2777"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">M</text>
+<svg width="256" height="256" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#11131c"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="#343b52" stroke-width="2.5"/>
+  <!-- Left JSON brace { -->
+  <path d="M33 34 C24 34 25 46 25 53 C25 59 22 63 17 64 C22 65 25 69 25 75 C25 82 24 94 33 94"
+        stroke="#7aa2f7" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Center crisp M -->
+  <path d="M44 86 V42 L64 68 L84 42 V86"
+        stroke="#edf2f7" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right XML angle > (height matched to {, same width) -->
+  <path d="M97 34 L111 64 L97 94"
+        stroke="#9ece6a" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

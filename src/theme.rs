@@ -928,7 +928,6 @@ fn solarized_light() -> ThemePalette {
 mod tests {
     use std::collections::HashSet;
 
-    use syntect::highlighting::ThemeSet;
     use tempfile::TempDir;
 
     use super::*;
@@ -994,16 +993,14 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_syntect_theme_exists_in_defaults() {
+    fn every_builtin_theme_has_non_empty_code_theme_id() {
         let registry = ThemeRegistry::new_with_builtins();
-        let defaults = ThemeSet::load_defaults();
 
         for palette in registry.all() {
             assert!(
-                defaults.themes.contains_key(&palette.syntect_theme),
-                "theme '{}' references missing syntect theme '{}'",
-                palette.id,
-                palette.syntect_theme
+                !palette.syntect_theme.trim().is_empty(),
+                "theme '{}' should keep a non-empty code theme identifier for JSON compatibility",
+                palette.id
             );
         }
     }

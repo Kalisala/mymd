@@ -1,13 +1,1395 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-pub struct MyMdApp;
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Key, KeyboardShortcut, Margin,
+    Modifiers, MouseWheelUnit, Order, Rect, ScrollArea, Sense, Stroke, UiBuilder, pos2, vec2,
+};
+
+use crate::config;
+use crate::dnd;
+use crate::document::Document;
+use crate::editor::EditorState;
+use crate::model::{
+    AppConfig, CsvDelimiter, DataToolAction, DropAction, FileType, FormatAction, PreviewAction,
+    StructuredPreviewAction, StructuredViewMode, ThemePalette, ViewMode, ZoomState,
+};
+use crate::preview::PreviewCache;
+use crate::shell_integration;
+use crate::structured::StructuredPreviewCache;
+use crate::theme::{self, ThemeRegistry};
+use crate::toolbar::{
+    ModalAction, PendingAction, ToastLevel, ToastNotification, ToolbarAction, render_dirty_modal,
+    render_outline_panel, render_status_bar, render_toasts, render_top_toolbar,
+};
+
+const MAX_RECENT_FILES: usize = 10;
+const SPLITTER_WIDTH: f32 = 6.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollSyncSource {
+    Editor,
+    Preview,
+}
+
+struct PreviewPaneOutput {
+    preview_actions: Vec<PreviewAction>,
+    structured_actions: Vec<StructuredPreviewAction>,
+    scroll_y: f32,
+    content_h: f32,
+    viewport_h: f32,
+    applied_pending: bool,
+}
+
+pub struct MyMdApp {
+    config: AppConfig,
+    last_saved_config: AppConfig,
+    themes: ThemeRegistry,
+    doc: Document,
+    editor: EditorState,
+    preview: PreviewCache,
+    structured_preview: StructuredPreviewCache,
+    json_view_mode: StructuredViewMode,
+    xml_view_mode: StructuredViewMode,
+    csv_view_mode: StructuredViewMode,
+    csv_delimiter: CsvDelimiter,
+    csv_has_header: bool,
+    line_col: (usize, usize),
+    last_editor_scroll_y: f32,
+    last_preview_scroll_y: f32,
+    last_preview_content_h: f32,
+    last_preview_viewport_h: f32,
+    pending_preview_scroll_y: Option<f32>,
+    applied_editor_sync: bool,
+    suppress_sync_for_jump: bool,
+    scroll_sync_source: Option<ScrollSyncSource>,
+    pending_dirty_action: Option<PendingAction>,
+    toasts: Vec<ToastNotification>,
+    next_toast_id: u64,
+    active_palette: ThemePalette,
+    last_applied_theme_id: String,
+    last_window_title: String,
+    config_dirty_since: Option<Instant>,
+    zoom_wheel_accum: f32,
+    allow_close: bool,
+    content_pane_rect: Option<Rect>,
+    image_loaders_installed: bool,
+    file_assoc_registered: bool,
+}
 
 impl MyMdApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>, _initial_file: Option<PathBuf>) -> Self {
-        Self
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+        cc.egui_ctx
+            .options_mut(|opts| opts.zoom_with_keyboard = false);
+
+        let mut config = config::load_config();
+        let mut themes = ThemeRegistry::new_with_builtins();
+        let mut toasts = Vec::new();
+        let mut next_toast_id = 1u64;
+
+        if let Some(themes_dir) = config::themes_dir() {
+            for warning in themes.load_custom_themes_from(&themes_dir) {
+                toasts.push(ToastNotification::new(
+                    next_toast_id,
+                    warning,
+                    ToastLevel::Warning,
+                ));
+                next_toast_id += 1;
+            }
+        }
+
+        let resolved_id = themes.get(&config.theme_id).id.clone();
+        config.theme_id = resolved_id.clone();
+        let active_palette = themes.get(&resolved_id).clone();
+        theme::apply_egui_visuals(&cc.egui_ctx, &active_palette);
+
+        let doc = if let Some(path) = initial_file {
+            match Document::open(path.clone()) {
+                Ok(opened) => {
+                    config::push_recent_file(&mut config, path, MAX_RECENT_FILES);
+                    opened
+                }
+                Err(err) => {
+                    toasts.push(ToastNotification::new(
+                        next_toast_id,
+                        err,
+                        ToastLevel::Error,
+                    ));
+                    next_toast_id += 1;
+                    Document::new_welcome()
+                }
+            }
+        } else {
+            Document::new_welcome()
+        };
+
+        let last_saved_config = config.clone();
+
+        Self {
+            config,
+            last_saved_config,
+            themes,
+            doc,
+            editor: EditorState::new(),
+            preview: PreviewCache::new(),
+            structured_preview: StructuredPreviewCache::new(),
+            json_view_mode: StructuredViewMode::Tree,
+            xml_view_mode: StructuredViewMode::Tree,
+            csv_view_mode: StructuredViewMode::Table,
+            csv_delimiter: CsvDelimiter::Auto,
+            csv_has_header: true,
+            line_col: (1, 1),
+            last_editor_scroll_y: 0.0,
+            last_preview_scroll_y: 0.0,
+            last_preview_content_h: 0.0,
+            last_preview_viewport_h: 0.0,
+            pending_preview_scroll_y: None,
+            applied_editor_sync: false,
+            suppress_sync_for_jump: false,
+            scroll_sync_source: None,
+            pending_dirty_action: None,
+            toasts,
+            next_toast_id,
+            active_palette,
+            last_applied_theme_id: resolved_id,
+            last_window_title: String::new(),
+            config_dirty_since: None,
+            zoom_wheel_accum: 0.0,
+            allow_close: false,
+            content_pane_rect: None,
+            image_loaders_installed: false,
+            file_assoc_registered: shell_integration::is_registered(),
+        }
+    }
+
+    fn active_structured_mode(&self, file_type: FileType) -> StructuredViewMode {
+        match file_type {
+            FileType::Json => self.json_view_mode,
+            FileType::Xml => self.xml_view_mode,
+            FileType::Csv => self.csv_view_mode,
+            _ => file_type.default_structured_mode(),
+        }
+    }
+
+    fn set_active_structured_mode(&mut self, file_type: FileType, mode: StructuredViewMode) {
+        match file_type {
+            FileType::Json => self.json_view_mode = mode,
+            FileType::Xml => self.xml_view_mode = mode,
+            FileType::Csv => self.csv_view_mode = mode,
+            _ => {}
+        }
+    }
+
+    fn reset_document_view_state(&mut self) {
+        self.editor = EditorState::new();
+        self.preview = PreviewCache::new();
+        self.structured_preview = StructuredPreviewCache::new();
+        self.csv_delimiter = CsvDelimiter::Auto;
+        self.line_col = (1, 1);
+        self.last_editor_scroll_y = 0.0;
+        self.last_preview_scroll_y = 0.0;
+        self.last_preview_content_h = 0.0;
+        self.last_preview_viewport_h = 0.0;
+        self.pending_preview_scroll_y = Some(0.0);
+        self.applied_editor_sync = false;
+        self.suppress_sync_for_jump = false;
+        self.scroll_sync_source = None;
+    }
+
+    fn push_toast(&mut self, message: impl Into<String>, level: ToastLevel) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.toasts.push(ToastNotification::new(id, message, level));
+    }
+
+    fn sync_theme_visuals(&mut self, ctx: &egui::Context) {
+        let resolved_id = self.themes.get(&self.config.theme_id).id.clone();
+        if resolved_id != self.config.theme_id {
+            self.config.theme_id = resolved_id.clone();
+        }
+        if self.last_applied_theme_id != resolved_id {
+            self.active_palette = self.themes.get(&resolved_id).clone();
+            theme::apply_egui_visuals(ctx, &self.active_palette);
+            self.last_applied_theme_id = resolved_id;
+            ctx.request_repaint();
+        }
+    }
+
+    fn persist_config_if_changed(&mut self, force: bool) {
+        if self.config != self.last_saved_config {
+            let dirty_since = *self.config_dirty_since.get_or_insert_with(Instant::now);
+            if force || dirty_since.elapsed() >= Duration::from_millis(500) {
+                if config::save_config(&self.config).is_ok() {
+                    self.last_saved_config = self.config.clone();
+                    self.config_dirty_since = None;
+                }
+            }
+        } else {
+            self.config_dirty_since = None;
+        }
+    }
+
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let dirty_mark = if self.doc.is_dirty() { "*" } else { "" };
+        let title = format!("{}{} — MyMD", self.doc.display_title(), dirty_mark);
+        if self.last_window_title != title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pending_dirty_action.is_some() {
+            return;
+        }
+
+        // Keep global egui scale at 1.0 since MyMD handles content zoom via ZoomState.
+        if (ctx.zoom_factor() - 1.0).abs() > 1e-4 {
+            ctx.set_zoom_factor(1.0);
+        }
+
+        // Ctrl+Shift+S must precede Ctrl+S.
+        let save_as = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::S,
+            ))
+        });
+        if save_as {
+            self.save_as_with_dialog();
+            return;
+        }
+
+        let save = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)));
+        if save {
+            self.save_current_or_prompt();
+            return;
+        }
+
+        let new_file = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N)));
+        if new_file {
+            self.request_new_file();
+            return;
+        }
+
+        let open_file = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)));
+        if open_file {
+            self.request_open_dialog();
+            return;
+        }
+
+        let is_markdown = self.doc.file_type() == FileType::Markdown;
+
+        let bold = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B)));
+        if bold && is_markdown {
+            self.apply_format(FormatAction::Bold);
+        }
+
+        let italic = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::I)));
+        if italic && is_markdown {
+            self.apply_format(FormatAction::Italic);
+        }
+
+        let link = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::K)));
+        if link && is_markdown {
+            self.apply_format(FormatAction::Link);
+        }
+
+        let format_structured = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::F,
+            ))
+        });
+        if format_structured && matches!(self.doc.file_type(), FileType::Json | FileType::Xml) {
+            self.handle_data_tool_action(DataToolAction::PrettyPrint);
+        }
+
+        // Content zoom keyboard shortcuts (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0)
+        let zoom_reset = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0))
+        });
+        if zoom_reset {
+            self.config.zoom.reset();
+        }
+
+        let zoom_in = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus))
+                || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals))
+                || i.consume_shortcut(&KeyboardShortcut::new(
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Key::Plus,
+                ))
+                || i.consume_shortcut(&KeyboardShortcut::new(
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Key::Equals,
+                ))
+        });
+        if zoom_in {
+            self.config.zoom.zoom_in();
+        }
+
+        let zoom_out = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus))
+        });
+        if zoom_out {
+            self.config.zoom.zoom_out();
+        }
+
+        // Ctrl + Mouse Wheel over editor or preview pane (discrete 10% steps)
+        let ctrl_held = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        if !ctrl_held {
+            self.zoom_wheel_accum = 0.0;
+        }
+
+        let pointer_in_content = self.content_pane_rect.is_some_and(|rect| {
+            ctx.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| rect.contains(pos))
+            })
+        });
+
+        if ctrl_held && pointer_in_content {
+            let mut line_steps = 0i32;
+            let mut point_delta = 0.0_f32;
+            let mut consumed_wheel = false;
+
+            ctx.input(|i| {
+                for event in &i.raw.events {
+                    match event {
+                        Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                            ..
+                        } if modifiers.command || modifiers.ctrl => {
+                            consumed_wheel = true;
+                            match unit {
+                                MouseWheelUnit::Line | MouseWheelUnit::Page => {
+                                    if delta.y > 0.0 {
+                                        line_steps += 1;
+                                    } else if delta.y < 0.0 {
+                                        line_steps -= 1;
+                                    }
+                                }
+                                MouseWheelUnit::Point => {
+                                    point_delta += delta.y;
+                                }
+                            }
+                        }
+                        Event::Zoom(factor) if (*factor - 1.0).abs() > 1e-4 => {
+                            consumed_wheel = true;
+                            point_delta += (*factor - 1.0) * 300.0;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            if consumed_wheel {
+                ctx.input_mut(|i| {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
+            }
+
+            if line_steps > 0 {
+                for _ in 0..line_steps {
+                    self.config.zoom.zoom_in();
+                }
+            } else if line_steps < 0 {
+                for _ in 0..(-line_steps) {
+                    self.config.zoom.zoom_out();
+                }
+            }
+
+            if point_delta.abs() > 1e-4 {
+                self.zoom_wheel_accum += point_delta;
+                while self.zoom_wheel_accum >= 36.0 {
+                    self.config.zoom.zoom_in();
+                    self.zoom_wheel_accum -= 36.0;
+                }
+                while self.zoom_wheel_accum <= -36.0 {
+                    self.config.zoom.zoom_out();
+                    self.zoom_wheel_accum += 36.0;
+                }
+            }
+        }
+    }
+
+    fn apply_format(&mut self, action: FormatAction) {
+        if self.editor.apply_format_action(&mut self.doc.content, action) {
+            self.doc.mark_modified();
+        }
+    }
+
+    fn handle_data_tool_action(&mut self, action: DataToolAction) {
+        match action {
+            DataToolAction::PrettyPrint | DataToolAction::Minify => {
+                let pretty = matches!(action, DataToolAction::PrettyPrint);
+                let result = match self.doc.file_type() {
+                    FileType::Json => crate::structured::json::format_json(&self.doc.content, pretty),
+                    FileType::Xml => crate::structured::xml::format_xml(&self.doc.content, pretty),
+                    _ => return,
+                };
+                match result {
+                    Ok(formatted) => {
+                        let verb = if pretty { "Formatted" } else { "Minified" };
+                        let ft_name = self.doc.file_type().display_name();
+                        if formatted != self.doc.content {
+                            self.doc.set_content(formatted);
+                        }
+                        self.push_toast(format!("{verb} {ft_name}"), ToastLevel::Success);
+                    }
+                    Err(diag) => {
+                        self.push_toast(
+                            format!("Ln {}, Col {}: {}", diag.line, diag.col, diag.message),
+                            ToastLevel::Error,
+                        );
+                        self.editor.jump_to_byte(&self.doc.content, diag.byte_offset);
+                    }
+                }
+            }
+            DataToolAction::Validate => {
+                let result = match self.doc.file_type() {
+                    FileType::Json => crate::structured::json::validate_json(&self.doc.content),
+                    FileType::Xml => crate::structured::xml::validate_xml(&self.doc.content),
+                    FileType::Csv => crate::structured::csv::validate_csv(
+                        &self.doc.content,
+                        self.csv_delimiter,
+                        self.csv_has_header,
+                    ),
+                    _ => return,
+                };
+                match result {
+                    Ok(msg) => {
+                        self.push_toast(msg, ToastLevel::Success);
+                    }
+                    Err(diag) => {
+                        self.push_toast(
+                            format!("Ln {}, Col {}: {}", diag.line, diag.col, diag.message),
+                            ToastLevel::Error,
+                        );
+                        self.editor.jump_to_byte(&self.doc.content, diag.byte_offset);
+                    }
+                }
+            }
+        }
+    }
+
+    fn request_new_file(&mut self) {
+        if self.doc.is_dirty() {
+            self.pending_dirty_action = Some(PendingAction::NewFile);
+        } else {
+            self.execute_pending_action(PendingAction::NewFile);
+        }
+    }
+
+    fn request_new_file_with_type(&mut self, file_type: FileType) {
+        if self.doc.is_dirty() {
+            self.pending_dirty_action = Some(PendingAction::NewFileWithType(file_type));
+        } else {
+            self.execute_pending_action(PendingAction::NewFileWithType(file_type));
+        }
+    }
+
+    fn request_open_dialog(&mut self) {
+        if self.doc.is_dirty() {
+            self.pending_dirty_action = Some(PendingAction::OpenDialog);
+        } else {
+            self.execute_pending_action(PendingAction::OpenDialog);
+        }
+    }
+
+    fn request_open_file(&mut self, path: PathBuf) {
+        if self.doc.is_dirty() {
+            self.pending_dirty_action = Some(PendingAction::OpenPath(path));
+        } else {
+            self.execute_pending_action(PendingAction::OpenPath(path));
+        }
+    }
+
+    fn save_current_or_prompt(&mut self) -> bool {
+        if self.doc.path.is_some() {
+            match self.doc.save() {
+                Ok(()) => {
+                    let title = self.doc.display_title();
+                    if let Some(path) = self.doc.path.clone() {
+                        config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
+                    }
+                    self.push_toast(format!("Saved {title}"), ToastLevel::Success);
+                    true
+                }
+                Err(err) => {
+                    self.push_toast(err, ToastLevel::Error);
+                    false
+                }
+            }
+        } else {
+            self.save_as_with_dialog()
+        }
+    }
+
+    fn save_as_with_dialog(&mut self) -> bool {
+        let all_filters: &[(FileType, &str, &[&str])] = &[
+            (FileType::Markdown, "Markdown", &["md", "markdown", "mdown", "mkd", "mdx"]),
+            (FileType::Json, "JSON", &["json", "geojson"]),
+            (FileType::Xml, "XML", &["xml", "xhtml", "xsd", "xsl", "xslt"]),
+            (FileType::Csv, "CSV / TSV", &["csv", "tsv"]),
+            (FileType::PlainText, "Plain Text", &["txt"]),
+        ];
+        let active_ft = self.doc.file_type();
+        let mut dialog = rfd::FileDialog::new();
+        for &(ft, label, exts) in all_filters {
+            if ft == active_ft {
+                dialog = dialog.add_filter(label, exts);
+            }
+        }
+        for &(ft, label, exts) in all_filters {
+            if ft != active_ft {
+                dialog = dialog.add_filter(label, exts);
+            }
+        }
+        dialog = dialog
+            .add_filter("All Files", &["*"])
+            .set_file_name(self.doc.display_title());
+        if let Some(dir) = self.doc.base_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let Some(path) = dialog.save_file() else {
+            return false;
+        };
+
+        match self.doc.save_as(path.clone()) {
+            Ok(()) => {
+                let title = self.doc.display_title();
+                config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
+                self.push_toast(format!("Saved as {title}"), ToastLevel::Success);
+                true
+            }
+            Err(err) => {
+                self.push_toast(err, ToastLevel::Error);
+                false
+            }
+        }
+    }
+
+    fn execute_pending_action(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::NewFile => {
+                self.doc = Document::new_empty();
+                self.reset_document_view_state();
+                self.push_toast("Created new document", ToastLevel::Info);
+            }
+            PendingAction::NewFileWithType(ft) => {
+                self.doc = Document::new_empty_with_type(ft);
+                self.reset_document_view_state();
+                self.push_toast(
+                    format!("Created new {} document", ft.display_name()),
+                    ToastLevel::Info,
+                );
+            }
+            PendingAction::OpenDialog => {
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter(
+                        "Supported Files",
+                        &[
+                            "md", "markdown", "mdown", "mkd", "mdx", "json", "geojson", "xml",
+                            "xhtml", "xsd", "xsl", "xslt", "csv", "tsv", "txt",
+                        ],
+                    )
+                    .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mdx"])
+                    .add_filter("JSON", &["json", "geojson"])
+                    .add_filter("XML", &["xml", "xhtml", "xsd", "xsl", "xslt"])
+                    .add_filter("CSV / TSV", &["csv", "tsv"])
+                    .add_filter("All Files", &["*"]);
+                if let Some(dir) = self.doc.base_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    self.open_path_now(path);
+                }
+            }
+            PendingAction::OpenPath(path) => {
+                self.open_path_now(path);
+            }
+            PendingAction::Exit => {
+                self.allow_close = true;
+            }
+        }
+    }
+
+    fn open_path_now(&mut self, path: PathBuf) {
+        match Document::open(path.clone()) {
+            Ok(doc) => {
+                let title = doc.display_title();
+                self.doc = doc;
+                self.reset_document_view_state();
+                config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
+                self.push_toast(format!("Opened {title}"), ToastLevel::Success);
+            }
+            Err(err) => {
+                self.push_toast(err, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn handle_toolbar_actions(&mut self, ctx: &egui::Context, actions: Vec<ToolbarAction>) {
+        for action in actions {
+            match action {
+                ToolbarAction::NewFile => self.request_new_file(),
+                ToolbarAction::NewFileWithType(ft) => self.request_new_file_with_type(ft),
+                ToolbarAction::SetFileType(ft) => {
+                    self.doc.set_file_type_override(ft);
+                    if ft == FileType::Markdown {
+                        self.structured_preview = StructuredPreviewCache::new();
+                    } else {
+                        self.preview = PreviewCache::new();
+                    }
+                    self.push_toast(
+                        format!("Switched mode to {}", ft.display_name()),
+                        ToastLevel::Info,
+                    );
+                }
+                ToolbarAction::OpenFile => self.request_open_dialog(),
+                ToolbarAction::OpenRecent(path) => self.request_open_file(path),
+                ToolbarAction::ClearRecent => {
+                    self.config.recent_files.clear();
+                    self.push_toast("Cleared recent files", ToastLevel::Info);
+                }
+                ToolbarAction::Save => {
+                    self.save_current_or_prompt();
+                }
+                ToolbarAction::SaveAs => {
+                    self.save_as_with_dialog();
+                }
+                ToolbarAction::RegisterFileAssociations => {
+                    match shell_integration::register_file_associations() {
+                        Ok(count) => {
+                            self.file_assoc_registered = true;
+                            self.push_toast(
+                                format!(
+                                    "Registered \"Edit with MyMD\" & Open With for {count} file types"
+                                ),
+                                ToastLevel::Success,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast(err, ToastLevel::Error);
+                        }
+                    }
+                }
+                ToolbarAction::UnregisterFileAssociations => {
+                    match shell_integration::unregister_file_associations() {
+                        Ok(_) => {
+                            self.file_assoc_registered = false;
+                            self.push_toast(
+                                "Removed MyMD file associations from Explorer",
+                                ToastLevel::Info,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast(err, ToastLevel::Error);
+                        }
+                    }
+                }
+                ToolbarAction::Format(fmt) => self.apply_format(fmt),
+                ToolbarAction::DataTool(act) => self.handle_data_tool_action(act),
+                ToolbarAction::SetStructuredViewMode(mode) => {
+                    self.set_active_structured_mode(self.doc.file_type(), mode);
+                }
+                ToolbarAction::ToggleCsvHeader => {
+                    self.csv_has_header = !self.csv_has_header;
+                }
+                ToolbarAction::SetCsvDelimiter(delim) => {
+                    self.csv_delimiter = delim;
+                }
+                ToolbarAction::SetViewMode(mode) => {
+                    self.config.view_mode = mode;
+                }
+                ToolbarAction::ToggleOutline => {
+                    self.config.show_outline = !self.config.show_outline;
+                }
+                ToolbarAction::ToggleScrollSync => {
+                    self.config.scroll_sync = !self.config.scroll_sync;
+                }
+                ToolbarAction::ToggleLineNumbers => {
+                    self.config.show_line_numbers = !self.config.show_line_numbers;
+                }
+                ToolbarAction::SelectTheme(id) => {
+                    self.config.theme_id = id;
+                    self.sync_theme_visuals(ctx);
+                }
+                ToolbarAction::ImportTheme => self.import_theme_dialog(ctx),
+                ToolbarAction::ExportTheme => self.export_theme_dialog(),
+                ToolbarAction::ToggleThemeMode => {
+                    let target = self
+                        .themes
+                        .toggle_mode_target(&self.config.theme_id)
+                        .to_owned();
+                    self.config.theme_id = target;
+                    self.sync_theme_visuals(ctx);
+                }
+                ToolbarAction::JumpToHeading { slug, byte_offset } => {
+                    self.jump_to_heading(&slug, byte_offset);
+                }
+                ToolbarAction::ZoomIn => self.config.zoom.zoom_in(),
+                ToolbarAction::ZoomOut => self.config.zoom.zoom_out(),
+                ToolbarAction::ZoomReset => self.config.zoom.reset(),
+            }
+        }
+    }
+
+    fn jump_to_heading(&mut self, slug: &str, byte_offset: usize) {
+        self.editor.jump_to_byte(&self.doc.content, byte_offset);
+        if let Some(y) = self.preview.heading_offset(slug) {
+            self.pending_preview_scroll_y = Some(y);
+        }
+        self.suppress_sync_for_jump = true;
+    }
+
+    fn import_theme_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Theme JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                self.push_toast(format!("Failed to read theme: {err}"), ToastLevel::Error);
+                return;
+            }
+        };
+
+        match self.themes.import_theme_json(&raw) {
+            Ok(id) => {
+                if let Some(dir) = config::themes_dir() {
+                    if let Err(err) = self.themes.save_custom_theme_to_dir(&id, &dir) {
+                        self.push_toast(err, ToastLevel::Warning);
+                    }
+                }
+                let theme_name = self.themes.get(&id).name.clone();
+                self.config.theme_id = id;
+                self.last_applied_theme_id.clear();
+                self.sync_theme_visuals(ctx);
+                self.persist_config_if_changed(true);
+                self.push_toast(format!("Imported theme \"{theme_name}\""), ToastLevel::Success);
+            }
+            Err(err) => {
+                self.push_toast(err, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn export_theme_dialog(&mut self) {
+        let palette = self.active_palette.clone();
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Theme JSON", &["json"])
+            .set_file_name(format!("{}.json", palette.id));
+        if let Some(dir) = config::themes_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            dialog = dialog.set_directory(&dir);
+        }
+
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+
+        match self.themes.export_theme_json(&palette.id) {
+            Ok(json) => match std::fs::write(&path, json) {
+                Ok(()) => {
+                    self.push_toast(
+                        format!("Exported theme \"{}\"", palette.name),
+                        ToastLevel::Success,
+                    );
+                }
+                Err(err) => {
+                    self.push_toast(format!("Failed to export theme: {err}"), ToastLevel::Error);
+                }
+            },
+            Err(err) => self.push_toast(err, ToastLevel::Error),
+        }
+    }
+
+    fn handle_preview_actions(&mut self, ctx: &egui::Context, actions: Vec<PreviewAction>) {
+        for action in actions {
+            match action {
+                PreviewAction::ToggleTask { byte_offset } => {
+                    self.doc.toggle_task_at_byte(byte_offset);
+                }
+                PreviewAction::JumpToHeading { slug, byte_offset } => {
+                    self.jump_to_heading(&slug, byte_offset);
+                }
+                PreviewAction::OpenUrl(url) => {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+                PreviewAction::CopyCode(code) => {
+                    ctx.copy_text(code);
+                    self.push_toast("Copied code block to clipboard", ToastLevel::Success);
+                }
+            }
+        }
+    }
+
+    fn handle_structured_preview_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<StructuredPreviewAction>,
+    ) {
+        for action in actions {
+            match action {
+                StructuredPreviewAction::JumpToByte(off) => {
+                    self.editor.jump_to_byte(&self.doc.content, off);
+                }
+                StructuredPreviewAction::CopyText { label, text } => {
+                    ctx.copy_text(text);
+                    self.push_toast(format!("Copied {label} to clipboard"), ToastLevel::Success);
+                }
+            }
+        }
+    }
+
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let accent = self.active_palette.ui.accent.to_color32();
+        let (is_hovering, dropped_paths): (bool, Vec<PathBuf>) = ctx.input(|i| {
+            let hovering = !i.raw.hovered_files.is_empty();
+            let paths = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect();
+            (hovering, paths)
+        });
+
+        if is_hovering {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("mymd_dnd_overlay"))
+                .order(Order::Foreground)
+                .fixed_pos(screen.min)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        screen,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(15, 20, 30, 175),
+                    );
+                    painter.rect_stroke(
+                        screen.shrink(14.0),
+                        CornerRadius::same(12),
+                        Stroke::new(2.0, accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        screen.center(),
+                        Align2::CENTER_CENTER,
+                        "Drop Markdown, JSON, XML, CSV, or text file to open (or image into Markdown)",
+                        FontId::proportional(20.0),
+                        Color32::WHITE,
+                    );
+                });
+        }
+
+        for path in dropped_paths {
+            match dnd::classify_dropped_path(&path, self.doc.base_dir()) {
+                DropAction::OpenMarkdown(md_path) => {
+                    self.request_open_file(md_path);
+                }
+                DropAction::InsertImage { path: img_path, markdown } => {
+                    if self.doc.file_type() == FileType::Markdown {
+                        if self
+                            .editor
+                            .insert_text_at_cursor(&mut self.doc.content, &markdown)
+                        {
+                            self.doc.mark_modified();
+                            let name = img_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image");
+                            self.push_toast(format!("Inserted image {name}"), ToastLevel::Success);
+                        }
+                    } else {
+                        self.push_toast(
+                            "Image links can only be inserted into Markdown documents",
+                            ToastLevel::Warning,
+                        );
+                    }
+                }
+                DropAction::Unsupported { reason, .. } => {
+                    self.push_toast(reason, ToastLevel::Error);
+                }
+            }
+        }
+    }
+
+    fn handle_close_guard(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.doc.is_dirty() && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.pending_dirty_action.is_none() {
+                    self.pending_dirty_action = Some(PendingAction::Exit);
+                }
+            } else {
+                self.persist_config_if_changed(true);
+            }
+        }
+    }
+
+    fn render_preview_pane(&mut self, ui: &mut egui::Ui, zoom: ZoomState) -> PreviewPaneOutput {
+        let avail = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(
+            avail,
+            CornerRadius::ZERO,
+            self.active_palette.preview.bg.to_color32(),
+        );
+
+        let file_type = self.doc.file_type();
+        if file_type != FileType::Markdown {
+            let structured_actions = if file_type.supports_preview() {
+                let mode = self.active_structured_mode(file_type);
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        self.structured_preview.render(
+                            ui,
+                            &self.doc.content,
+                            self.doc.revision,
+                            file_type,
+                            mode,
+                            self.csv_delimiter,
+                            self.csv_has_header,
+                            &self.active_palette,
+                            zoom,
+                        )
+                    })
+                    .inner
+            } else {
+                Vec::new()
+            };
+            return PreviewPaneOutput {
+                preview_actions: Vec::new(),
+                structured_actions,
+                scroll_y: 0.0,
+                content_h: 0.0,
+                viewport_h: 0.0,
+                applied_pending: false,
+            };
+        }
+
+        if !self.image_loaders_installed {
+            egui_extras::install_image_loaders(ui.ctx());
+            self.image_loaders_installed = true;
+        }
+
+        let mut scroll_area = ScrollArea::vertical()
+            .id_salt("mymd_preview_scroll")
+            .wheel_scroll_multiplier(vec2(1.0, 1.6))
+            .auto_shrink([false, false]);
+
+        let applied_pending = if let Some(y) = self.pending_preview_scroll_y.take() {
+            scroll_area = scroll_area.vertical_scroll_offset(y.max(0.0));
+            true
+        } else {
+            false
+        };
+
+        let scroll_output = scroll_area.show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin::symmetric(24, 18))
+                .show(ui, |ui| {
+                    self.preview.render(
+                        ui,
+                        &self.doc.content,
+                        self.doc.revision,
+                        self.doc.base_dir(),
+                        &self.active_palette,
+                        zoom,
+                    )
+                })
+                .inner
+        });
+
+        let scroll_y = scroll_output.state.clamped_offset().y;
+        let content_h = scroll_output.content_size.y;
+        let viewport_h = scroll_output.inner_rect.height();
+
+        PreviewPaneOutput {
+            preview_actions: scroll_output.inner,
+            structured_actions: Vec::new(),
+            scroll_y,
+            content_h,
+            viewport_h,
+            applied_pending,
+        }
     }
 }
 
 impl eframe::App for MyMdApp {
-    fn ui(&mut self, _ui: &mut egui::Ui, _frame: &mut eframe::Frame) {}
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        self.sync_theme_visuals(&ctx);
+        self.handle_close_guard(&ctx);
+        self.handle_global_shortcuts(&ctx);
+
+        let file_type = self.doc.file_type();
+        let structured_mode = self.active_structured_mode(file_type);
+        let mut toolbar_actions = Vec::new();
+
+        // 1. Top Toolbar
+        egui::Panel::top("mymd_top_toolbar")
+            .frame(
+                Frame::new()
+                    .fill(self.active_palette.ui.bg_toolbar.to_color32())
+                    .inner_margin(Margin::symmetric(12, 7)),
+            )
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                toolbar_actions.extend(render_top_toolbar(
+                    ui,
+                    file_type,
+                    &self.config,
+                    &self.themes,
+                    &self.active_palette,
+                    self.doc.is_dirty(),
+                    self.file_assoc_registered,
+                    structured_mode,
+                    self.csv_delimiter,
+                    self.structured_preview.detected_csv_delimiter(),
+                    self.csv_has_header,
+                ));
+            });
+
+        // 2. Bottom Status Bar
+        let structured_status = if file_type.supports_preview() && file_type != FileType::Markdown
+        {
+            self.structured_preview
+                .status_summary()
+                .map(|s| (s, self.structured_preview.has_error()))
+        } else {
+            None
+        };
+        egui::Panel::bottom("mymd_status_bar")
+            .frame(
+                Frame::new()
+                    .fill(self.active_palette.ui.bg_toolbar.to_color32())
+                    .inner_margin(Margin::symmetric(12, 6)),
+            )
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                toolbar_actions.extend(render_status_bar(
+                    ui,
+                    &self.doc,
+                    self.line_col,
+                    &self.active_palette,
+                    self.config.zoom,
+                    structured_status,
+                ));
+            });
+
+        // 3. Left Collapsible Outline Panel (Markdown only)
+        if file_type.supports_outline() && self.config.show_outline {
+            egui::Panel::left("mymd_outline_panel")
+                .resizable(true)
+                .default_size(220.0)
+                .min_size(140.0)
+                .max_size(400.0)
+                .frame(
+                    Frame::new()
+                        .fill(self.active_palette.ui.bg_panel.to_color32())
+                        .inner_margin(Margin::symmetric(10, 8)),
+                )
+                .show_separator_line(true)
+                .show(ui, |ui| {
+                    if let Some(act) =
+                        render_outline_panel(ui, &self.doc.headings, &self.active_palette)
+                    {
+                        toolbar_actions.push(act);
+                    }
+                });
+        }
+
+        // Apply toolbar/outline/status actions before rendering central panes.
+        self.handle_toolbar_actions(&ctx, toolbar_actions);
+
+        let file_type = self.doc.file_type();
+        let effective_view_mode = if file_type.supports_preview() {
+            self.config.view_mode
+        } else {
+            ViewMode::EditorOnly
+        };
+        let mut preview_actions = Vec::new();
+        let mut structured_actions = Vec::new();
+
+        // 4. Central Content Area
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            self.content_pane_rect = Some(avail);
+            ui.painter().rect_filled(
+                avail,
+                CornerRadius::ZERO,
+                self.active_palette.ui.bg_app.to_color32(),
+            );
+
+            match effective_view_mode {
+                ViewMode::EditorOnly => {
+                    let base_dir = self.doc.path.as_deref().and_then(Path::parent);
+                    let ed_out = self.editor.show_for_file_type(
+                        ui,
+                        &mut self.doc.content,
+                        file_type,
+                        self.csv_delimiter,
+                        self.csv_has_header,
+                        base_dir,
+                        &self.doc.headings,
+                        &self.active_palette,
+                        self.config.zoom,
+                        self.config.show_line_numbers,
+                    );
+                    if ed_out.changed {
+                        self.doc.mark_modified();
+                    }
+                    self.line_col = ed_out.line_col;
+                    self.last_editor_scroll_y = ed_out.scroll_offset_y;
+                    self.applied_editor_sync = false;
+                    self.suppress_sync_for_jump = false;
+                }
+                ViewMode::PreviewOnly => {
+                    let pane = self.render_preview_pane(ui, self.config.zoom);
+                    preview_actions = pane.preview_actions;
+                    structured_actions = pane.structured_actions;
+                    self.last_preview_scroll_y = pane.scroll_y;
+                    self.last_preview_content_h = pane.content_h;
+                    self.last_preview_viewport_h = pane.viewport_h;
+                    self.suppress_sync_for_jump = false;
+                }
+                ViewMode::Split => {
+                    let total_w = avail.width();
+                    let usable_w = (total_w - SPLITTER_WIDTH).max(2.0);
+                    self.config.split_ratio = self.config.split_ratio.clamp(0.2, 0.8);
+                    let left_w = usable_w * self.config.split_ratio;
+
+                    let left_rect = Rect::from_min_max(
+                        avail.min,
+                        pos2((avail.left() + left_w).min(avail.right()), avail.bottom()),
+                    );
+                    let splitter_rect = Rect::from_min_max(
+                        pos2(left_rect.right(), avail.top()),
+                        pos2(
+                            (left_rect.right() + SPLITTER_WIDTH).min(avail.right()),
+                            avail.bottom(),
+                        ),
+                    );
+                    let right_rect = Rect::from_min_max(
+                        pos2(splitter_rect.right(), avail.top()),
+                        avail.max,
+                    );
+
+                    // Left: Editor pane
+                    let base_dir = self.doc.path.as_deref().and_then(Path::parent);
+                    let ed_out = ui
+                        .scope_builder(
+                            UiBuilder::new()
+                                .id_salt("mymd_split_editor")
+                                .max_rect(left_rect),
+                            |ui| {
+                                ui.set_clip_rect(left_rect);
+                                self.editor.show_for_file_type(
+                                    ui,
+                                    &mut self.doc.content,
+                                    file_type,
+                                    self.csv_delimiter,
+                                    self.csv_has_header,
+                                    base_dir,
+                                    &self.doc.headings,
+                                    &self.active_palette,
+                                    self.config.zoom,
+                                    self.config.show_line_numbers,
+                                )
+                            },
+                        )
+                        .inner;
+                    if ed_out.changed {
+                        self.doc.mark_modified();
+                    }
+                    self.line_col = ed_out.line_col;
+
+                    // Compute same-frame Editor -> Preview scroll sync BEFORE rendering preview.
+                    let scroll_sync_active =
+                        file_type.supports_scroll_sync() && self.config.scroll_sync;
+                    let applied_editor_sync = std::mem::take(&mut self.applied_editor_sync);
+                    let jumped = std::mem::take(&mut self.suppress_sync_for_jump);
+                    let max_editor =
+                        (ed_out.content_height - ed_out.viewport_height).max(0.0);
+                    let editor_moved = !applied_editor_sync
+                        && (ed_out.scroll_offset_y - self.last_editor_scroll_y).abs() > 0.5;
+                    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                    let pointer_in_preview = pointer_pos.is_some_and(|p| right_rect.contains(p));
+                    let mut editor_drove_sync = false;
+
+                    if scroll_sync_active && !jumped && editor_moved && !pointer_in_preview {
+                        let max_preview_est =
+                            (self.last_preview_content_h - self.last_preview_viewport_h).max(0.0);
+                        if max_preview_est > 0.0 || ed_out.scroll_offset_y <= 0.5 {
+                            let ratio = if max_editor > 0.0 {
+                                (ed_out.scroll_offset_y / max_editor).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            self.pending_preview_scroll_y = Some(ratio * max_preview_est);
+                            self.scroll_sync_source = Some(ScrollSyncSource::Editor);
+                            editor_drove_sync = true;
+                        }
+                    }
+
+                    // Center: Draggable 6px Splitter
+                    let splitter_resp = ui.interact(
+                        splitter_rect,
+                        ui.scope_id().with("mymd_split_divider"),
+                        Sense::drag(),
+                    );
+                    if splitter_resp.hovered() || splitter_resp.dragged() {
+                        ui.set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    }
+                    if splitter_resp.dragged() {
+                        if let Some(pointer) = splitter_resp.interact_pointer_pos() {
+                            let new_ratio =
+                                ((pointer.x - avail.left()) / usable_w).clamp(0.2, 0.8);
+                            self.config.split_ratio = new_ratio;
+                        }
+                    }
+
+                    let active_splitter = splitter_resp.hovered() || splitter_resp.dragged();
+                    let splitter_bg = if active_splitter {
+                        self.active_palette.ui.accent.to_color32().gamma_multiply(0.35)
+                    } else {
+                        self.active_palette.ui.bg_toolbar.to_color32()
+                    };
+                    ui.painter()
+                        .rect_filled(splitter_rect, CornerRadius::ZERO, splitter_bg);
+                    let line_color = if active_splitter {
+                        self.active_palette.ui.accent.to_color32()
+                    } else {
+                        self.active_palette.ui.border.to_color32()
+                    };
+                    ui.painter().vline(
+                        splitter_rect.center().x,
+                        splitter_rect.top()..=splitter_rect.bottom(),
+                        Stroke::new(1.0, line_color),
+                    );
+
+                    // Right: Preview pane
+                    let pane = ui
+                        .scope_builder(
+                            UiBuilder::new()
+                                .id_salt("mymd_split_preview")
+                                .max_rect(right_rect),
+                            |ui| {
+                                ui.set_clip_rect(right_rect);
+                                self.render_preview_pane(ui, self.config.zoom)
+                            },
+                        )
+                        .inner;
+                    preview_actions = pane.preview_actions;
+                    structured_actions = pane.structured_actions;
+                    let preview_y = pane.scroll_y;
+                    let preview_content_h = pane.content_h;
+                    let preview_viewport_h = pane.viewport_h;
+                    let applied_preview_sync = pane.applied_pending;
+
+                    ui.advance_cursor_after_rect(avail);
+
+                    self.last_preview_content_h = preview_content_h;
+                    self.last_preview_viewport_h = preview_viewport_h;
+                    let max_preview = (preview_content_h - preview_viewport_h).max(0.0);
+
+                    if scroll_sync_active && !jumped && !editor_drove_sync {
+                        let preview_moved = !applied_preview_sync
+                            && (preview_y - self.last_preview_scroll_y).abs() > 0.5;
+                        if preview_moved {
+                            let ratio = if max_preview > 0.0 {
+                                (preview_y / max_preview).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            self.editor.set_scroll_y(ratio * max_editor);
+                            self.applied_editor_sync = true;
+                            self.scroll_sync_source = Some(ScrollSyncSource::Preview);
+                        } else if editor_moved && max_preview > 0.0 {
+                            let ratio = if max_editor > 0.0 {
+                                (ed_out.scroll_offset_y / max_editor).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            self.pending_preview_scroll_y = Some(ratio * max_preview);
+                            self.scroll_sync_source = Some(ScrollSyncSource::Editor);
+                        }
+                    }
+
+                    self.last_editor_scroll_y = ed_out.scroll_offset_y;
+                    self.last_preview_scroll_y = preview_y;
+                }
+            }
+        });
+
+        self.handle_preview_actions(&ctx, preview_actions);
+        self.handle_structured_preview_actions(&ctx, structured_actions);
+        self.handle_drag_and_drop(&ctx);
+
+        // Unsaved-changes modal
+        if let Some(pending) = self.pending_dirty_action.clone() {
+            if let Some(choice) = render_dirty_modal(
+                &ctx,
+                &pending,
+                &self.doc.display_title(),
+                &self.active_palette,
+            ) {
+                match choice {
+                    ModalAction::Save => {
+                        if self.save_current_or_prompt() {
+                            self.pending_dirty_action = None;
+                            let was_exit = matches!(pending, PendingAction::Exit);
+                            self.execute_pending_action(pending);
+                            if was_exit {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                    }
+                    ModalAction::Discard => {
+                        self.pending_dirty_action = None;
+                        let was_exit = matches!(pending, PendingAction::Exit);
+                        self.execute_pending_action(pending);
+                        if was_exit {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    ModalAction::Cancel => {
+                        self.pending_dirty_action = None;
+                        self.allow_close = false;
+                    }
+                }
+            }
+        }
+
+        // Toast notifications
+        render_toasts(&ctx, &mut self.toasts, &self.active_palette);
+
+        self.update_window_title(&ctx);
+        self.persist_config_if_changed(false);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_config_if_changed(true);
+    }
 }

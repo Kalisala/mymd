@@ -314,6 +314,160 @@ pub enum ViewMode {
     PreviewOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StructuredViewMode {
+    #[default]
+    Tree,
+    Diagram,
+    Table,
+}
+
+impl StructuredViewMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tree => "Tree",
+            Self::Diagram => "Diagram",
+            Self::Table => "Table",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CsvDelimiter {
+    #[default]
+    Auto,
+    Comma,
+    Semicolon,
+    Tab,
+    Pipe,
+}
+
+impl CsvDelimiter {
+    pub fn as_byte(self) -> Option<u8> {
+        match self {
+            Self::Auto => None,
+            Self::Comma => Some(b','),
+            Self::Semicolon => Some(b';'),
+            Self::Tab => Some(b'\t'),
+            Self::Pipe => Some(b'|'),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Comma => "Comma (,)",
+            Self::Semicolon => "Semicolon (;)",
+            Self::Tab => "Tab (\\t)",
+            Self::Pipe => "Pipe (|)",
+        }
+    }
+
+    pub fn short_label(self, detected: Option<u8>) -> String {
+        match self {
+            Self::Auto => match detected {
+                Some(b',') => "Auto (,)".to_owned(),
+                Some(b';') => "Auto (;)".to_owned(),
+                Some(b'\t') => "Auto (Tab)".to_owned(),
+                Some(b'|') => "Auto (|)".to_owned(),
+                _ => "Auto".to_owned(),
+            },
+            Self::Comma => ",".to_owned(),
+            Self::Semicolon => ";".to_owned(),
+            Self::Tab => "Tab".to_owned(),
+            Self::Pipe => "|".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FileType {
+    #[default]
+    Markdown,
+    Json,
+    Xml,
+    Csv,
+    PlainText,
+}
+
+impl FileType {
+    pub fn from_path(path: Option<&Path>) -> Self {
+        let Some(path) = path else {
+            return Self::Markdown;
+        };
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("md" | "markdown" | "mdown" | "mkd" | "mdx") => Self::Markdown,
+            Some("json" | "geojson") => Self::Json,
+            Some(
+                "xml" | "xhtml" | "xsd" | "xsl" | "xslt" | "plist" | "csproj" | "xaml" | "rss"
+                | "atom",
+            ) => Self::Xml,
+            Some("csv" | "tsv") => Self::Csv,
+            _ => Self::PlainText,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Markdown => "Markdown",
+            Self::Json => "JSON",
+            Self::Xml => "XML",
+            Self::Csv => "CSV",
+            Self::PlainText => "Plain Text",
+        }
+    }
+
+    pub fn default_filename(self) -> &'static str {
+        match self {
+            Self::Markdown => "Untitled.md",
+            Self::Json => "Untitled.json",
+            Self::Xml => "Untitled.xml",
+            Self::Csv => "Untitled.csv",
+            Self::PlainText => "Untitled.txt",
+        }
+    }
+
+    pub fn supports_preview(self) -> bool {
+        matches!(self, Self::Markdown | Self::Json | Self::Xml | Self::Csv)
+    }
+
+    pub fn supports_outline(self) -> bool {
+        matches!(self, Self::Markdown)
+    }
+
+    pub fn supports_scroll_sync(self) -> bool {
+        matches!(self, Self::Markdown)
+    }
+
+    pub fn structured_modes(self) -> &'static [StructuredViewMode] {
+        match self {
+            Self::Json | Self::Xml => &[
+                StructuredViewMode::Tree,
+                StructuredViewMode::Diagram,
+                StructuredViewMode::Table,
+            ],
+            Self::Csv => &[
+                StructuredViewMode::Table,
+                StructuredViewMode::Tree,
+                StructuredViewMode::Diagram,
+            ],
+            Self::Markdown | Self::PlainText => &[],
+        }
+    }
+
+    pub fn default_structured_mode(self) -> StructuredViewMode {
+        match self {
+            Self::Csv => StructuredViewMode::Table,
+            _ => StructuredViewMode::Tree,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -410,6 +564,19 @@ pub enum PreviewAction {
     JumpToHeading { slug: String, byte_offset: usize },
     OpenUrl(String),
     CopyCode(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataToolAction {
+    PrettyPrint,
+    Minify,
+    Validate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StructuredPreviewAction {
+    JumpToByte(usize),
+    CopyText { label: String, text: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,5 +690,111 @@ mod tests {
 
         z.reset();
         assert_eq!(z.percent(), 100);
+    }
+
+    #[test]
+    fn file_type_from_path_classifies_extensions_and_untitled() {
+        assert_eq!(FileType::from_path(None), FileType::Markdown);
+        assert_eq!(
+            FileType::from_path(Some(Path::new("README.md"))),
+            FileType::Markdown
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("NOTES.MARKDOWN"))),
+            FileType::Markdown
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("doc.mdx"))),
+            FileType::Markdown
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("config.json"))),
+            FileType::Json
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("map.geojson"))),
+            FileType::Json
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("catalog.xml"))),
+            FileType::Xml
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("MyApp.csproj"))),
+            FileType::Xml
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("data.csv"))),
+            FileType::Csv
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("metrics.TSV"))),
+            FileType::Csv
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("notes.txt"))),
+            FileType::PlainText
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("Cargo.toml"))),
+            FileType::PlainText
+        );
+        assert_eq!(
+            FileType::from_path(Some(Path::new("LICENSE"))),
+            FileType::PlainText
+        );
+
+        assert!(FileType::Markdown.supports_preview());
+        assert!(FileType::Json.supports_preview());
+        assert!(FileType::Xml.supports_preview());
+        assert!(FileType::Csv.supports_preview());
+        assert!(!FileType::PlainText.supports_preview());
+
+        assert!(FileType::Markdown.supports_outline());
+        assert!(FileType::Markdown.supports_scroll_sync());
+        assert!(!FileType::Json.supports_outline());
+        assert!(!FileType::Xml.supports_scroll_sync());
+        assert!(!FileType::Csv.supports_outline());
+
+        assert_eq!(
+            FileType::Json.structured_modes(),
+            &[
+                StructuredViewMode::Tree,
+                StructuredViewMode::Diagram,
+                StructuredViewMode::Table
+            ]
+        );
+        assert_eq!(
+            FileType::Xml.structured_modes(),
+            &[
+                StructuredViewMode::Tree,
+                StructuredViewMode::Diagram,
+                StructuredViewMode::Table
+            ]
+        );
+        assert_eq!(
+            FileType::Csv.structured_modes(),
+            &[
+                StructuredViewMode::Table,
+                StructuredViewMode::Tree,
+                StructuredViewMode::Diagram
+            ]
+        );
+        assert!(FileType::Markdown.structured_modes().is_empty());
+        assert_eq!(FileType::Json.default_structured_mode(), StructuredViewMode::Tree);
+        assert_eq!(FileType::Xml.default_structured_mode(), StructuredViewMode::Tree);
+        assert_eq!(FileType::Csv.default_structured_mode(), StructuredViewMode::Table);
+
+        assert_eq!(StructuredViewMode::Tree.label(), "Tree");
+        assert_eq!(StructuredViewMode::Diagram.label(), "Diagram");
+        assert_eq!(StructuredViewMode::Table.label(), "Table");
+
+        assert_eq!(CsvDelimiter::Auto.as_byte(), None);
+        assert_eq!(CsvDelimiter::Comma.as_byte(), Some(b','));
+        assert_eq!(CsvDelimiter::Semicolon.as_byte(), Some(b';'));
+        assert_eq!(CsvDelimiter::Tab.as_byte(), Some(b'\t'));
+        assert_eq!(CsvDelimiter::Pipe.as_byte(), Some(b'|'));
+        assert_eq!(CsvDelimiter::Auto.short_label(Some(b',')), "Auto (,)");
+        assert_eq!(CsvDelimiter::Tab.short_label(None), "Tab");
     }
 }

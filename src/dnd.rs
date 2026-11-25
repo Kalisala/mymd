@@ -96,6 +96,19 @@ pub fn is_markdown_or_text_ext(path: &Path) -> bool {
                     | "rst"
                     | "org"
                     | "json"
+                    | "geojson"
+                    | "xml"
+                    | "xhtml"
+                    | "xsd"
+                    | "xsl"
+                    | "xslt"
+                    | "plist"
+                    | "csproj"
+                    | "xaml"
+                    | "rss"
+                    | "atom"
+                    | "csv"
+                    | "tsv"
                     | "toml"
                     | "yaml"
                     | "yml"
@@ -273,8 +286,9 @@ mod tests {
         }
 
         for ext in [
-            "md", "MD", "markdown", "mdown", "mkd", "mdx", "txt", "rst", "org", "json", "toml",
-            "yaml", "yml", "rs",
+            "md", "MD", "markdown", "mdown", "mkd", "mdx", "txt", "rst", "org", "json", "JSON",
+            "geojson", "GeoJSON", "xml", "XML", "xhtml", "xsd", "xsl", "xslt", "plist", "csproj",
+            "xaml", "rss", "atom", "csv", "CSV", "tsv", "TSV", "toml", "yaml", "yml", "rs",
         ] {
             let p = PathBuf::from(format!("notes.{ext}"));
             assert!(is_markdown_or_text_ext(&p), "expected text ext for {ext}");

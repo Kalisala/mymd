@@ -5,6 +5,8 @@ pub mod syntax;
 use std::collections::HashMap;
 use std::path::Path;
 
+use egui::text::LayoutJob;
+
 use crate::model::{PreviewAction, ThemePalette, ZoomState};
 use crate::preview::ast::{parse_markdown_with_offsets, Block};
 use crate::preview::renderer::{render_blocks, RenderContext};
@@ -21,6 +23,11 @@ pub struct PreviewCache {
     cached_revision: Option<u64>,
     heading_offsets: HashMap<String, f32>,
     syntax: SyntaxHighlighter,
+    layout_key: Option<(u64, u32, u32, String)>,
+    block_heights: Vec<Option<f32>>,
+    block_jobs: HashMap<u64, LayoutJob>,
+    table_metrics_key: Option<(u64, String)>,
+    table_base_metrics: HashMap<usize, (Vec<f32>, Vec<f32>)>,
 }
 
 impl PreviewCache {
@@ -42,6 +49,30 @@ impl PreviewCache {
             self.blocks = parsed.blocks;
             self.heading_byte_offsets = parsed.heading_byte_offsets;
             self.cached_revision = Some(revision);
+            self.layout_key = None;
+            self.table_metrics_key = None;
+        }
+
+        let avail_w_px = ui.available_width().max(1.0).round() as u32;
+        let zoom_pct = zoom.percent();
+        let needs_layout_reset = self.layout_key.as_ref().is_none_or(|(rev, w, z, tid)| {
+            *rev != revision || *w != avail_w_px || *z != zoom_pct || tid != &palette.id
+        });
+        if needs_layout_reset {
+            self.layout_key = Some((revision, avail_w_px, zoom_pct, palette.id.clone()));
+            self.block_heights = vec![None; self.blocks.len()];
+            self.block_jobs.clear();
+        } else if self.block_heights.len() != self.blocks.len() {
+            self.block_heights.resize(self.blocks.len(), None);
+        }
+
+        let needs_table_reset = self
+            .table_metrics_key
+            .as_ref()
+            .is_none_or(|(rev, tid)| *rev != revision || tid != &palette.id);
+        if needs_table_reset {
+            self.table_metrics_key = Some((revision, palette.id.clone()));
+            self.table_base_metrics.clear();
         }
 
         let origin_top = ui.cursor().top();
@@ -57,6 +88,9 @@ impl PreviewCache {
             heading_byte_offsets: &self.heading_byte_offsets,
             origin_top,
             actions: &mut actions,
+            block_heights: &mut self.block_heights,
+            block_jobs: &mut self.block_jobs,
+            table_base_metrics: &mut self.table_base_metrics,
         };
 
         render_blocks(ui, &self.blocks, &mut ctx);
