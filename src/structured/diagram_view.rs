@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 use egui::emath::TSTransform;
@@ -18,6 +18,8 @@ use crate::structured::{
 const COL_GAP: f32 = 64.0;
 const ROW_GAP: f32 = 16.0;
 const MAX_CARD_PROPS: usize = 14;
+pub(crate) const DIAGRAM_WINDOW_MAX_NODES: usize = 600;
+const FOCUS_SIBLING_RESERVE: usize = 16;
 const MIN_CANVAS_ZOOM: f32 = 0.25;
 const MAX_CANVAS_ZOOM: f32 = 3.0;
 const TEXT_RASTER_SCALE: f32 = 2.0;
@@ -36,6 +38,7 @@ pub(crate) struct CardLayout {
     pub visible_props: usize,
     pub overflow_props: usize,
     pub pad_x: f32,
+    pub window_hidden_children: usize,
 }
 
 impl CardLayout {
@@ -60,6 +63,7 @@ impl CardLayout {
 pub(crate) struct DiagramLayout {
     pub cards: HashMap<usize, CardLayout>,
     pub ordered_ids: Vec<usize>,
+    pub visible_edge_indices: Vec<usize>,
     pub bounds: Rect,
 }
 
@@ -68,6 +72,7 @@ impl Default for DiagramLayout {
         Self {
             cards: HashMap::new(),
             ordered_ids: Vec::new(),
+            visible_edge_indices: Vec::new(),
             bounds: Rect::NOTHING,
         }
     }
@@ -81,10 +86,14 @@ pub struct DiagramViewState {
     selected_node: Option<usize>,
     selected_prop_idx: Option<usize>,
     context_prop_idx: Option<usize>,
+    focus_node: Option<usize>,
+    active_window: Option<HashSet<usize>>,
+    cached_parent_of: HashMap<usize, usize>,
+    cached_id_to_idx: HashMap<usize, usize>,
     pending_fit: bool,
     pending_center_node: Option<usize>,
     cached_doc_version: Option<u64>,
-    cached_layout_key: Option<(u64, u64)>,
+    cached_layout_key: Option<(u64, u64, Option<usize>)>,
     layout: DiagramLayout,
 }
 
@@ -97,6 +106,10 @@ impl Default for DiagramViewState {
             selected_node: None,
             selected_prop_idx: None,
             context_prop_idx: None,
+            focus_node: None,
+            active_window: None,
+            cached_parent_of: HashMap::new(),
+            cached_id_to_idx: HashMap::new(),
             pending_fit: true,
             pending_center_node: None,
             cached_doc_version: None,
@@ -107,14 +120,53 @@ impl Default for DiagramViewState {
 }
 
 impl DiagramViewState {
+    fn ensure_index_cache(&mut self, graph: &DiagramGraph) {
+        if self.cached_id_to_idx.len() == graph.nodes.len()
+            && self.cached_parent_of.len() == graph.edges.len()
+        {
+            return;
+        }
+        self.cached_id_to_idx = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| (n.id, idx))
+            .collect();
+        self.cached_parent_of = graph
+            .edges
+            .iter()
+            .map(|e| (e.to_node, e.from_node))
+            .collect();
+    }
+
+    fn focus_on_node(&mut self, graph: &DiagramGraph, node_id: usize) {
+        self.ensure_index_cache(graph);
+        self.focus_node = Some(node_id);
+        self.selected_node = Some(node_id);
+        self.selected_prop_idx = None;
+        // Uncollapse the focused node and its ancestors so its neighborhood is immediately visible.
+        self.collapsed_nodes.remove(&node_id);
+        let mut cur = node_id;
+        let mut hops = 0usize;
+        while let Some(&parent_id) = self.cached_parent_of.get(&cur) {
+            self.collapsed_nodes.remove(&parent_id);
+            cur = parent_id;
+            hops += 1;
+            if hops > 256 {
+                break;
+            }
+        }
+        self.cached_layout_key = None;
+        self.pending_center_node = Some(node_id);
+        self.pending_fit = false;
+    }
+
     pub fn reveal_byte_offset(&mut self, graph: &DiagramGraph, byte_offset: usize) -> bool {
         if graph.nodes.is_empty() {
             return false;
         }
-        let mut parent_of: HashMap<usize, usize> = HashMap::new();
-        for edge in &graph.edges {
-            parent_of.insert(edge.to_node, edge.from_node);
-        }
+        self.ensure_index_cache(graph);
+        let parent_of = &self.cached_parent_of;
 
         // Compute depth of each node from root for tie-breaking deepest match.
         let depth_of = |mut id: usize| -> usize {
@@ -160,10 +212,22 @@ impl DiagramViewState {
             return false;
         };
 
+        // If the graph is dynamically windowed and the target lies outside the current window,
+        // refocus the 600-node window around target_id so it is loaded and centered.
+        if graph.nodes.len() > DIAGRAM_WINDOW_MAX_NODES
+            && !self
+                .active_window
+                .as_ref()
+                .is_some_and(|w| w.contains(&target_id))
+        {
+            self.focus_node = Some(target_id);
+            self.cached_layout_key = None;
+        }
+
         // Expand any collapsed ancestors so target card is rendered.
         let mut cur = target_id;
         let mut uncollapsed = false;
-        while let Some(&parent_id) = parent_of.get(&cur) {
+        while let Some(&parent_id) = self.cached_parent_of.get(&cur) {
             if self.collapsed_nodes.remove(&parent_id) {
                 uncollapsed = true;
             }
@@ -174,10 +238,10 @@ impl DiagramViewState {
         }
 
         // Check if cursor also lands on a specific property row inside the matched card.
-        let matched_prop = graph
-            .nodes
-            .iter()
-            .find(|n| n.id == target_id)
+        let matched_prop = self
+            .cached_id_to_idx
+            .get(&target_id)
+            .and_then(|&idx| graph.nodes.get(idx))
             .and_then(|node| {
                 node.props
                     .iter()
@@ -217,17 +281,29 @@ impl DiagramViewState {
             self.selected_node = None;
             self.selected_prop_idx = None;
             self.context_prop_idx = None;
+            self.focus_node = None;
+            self.active_window = None;
+            self.cached_parent_of.clear();
+            self.cached_id_to_idx.clear();
             self.pending_fit = true;
             self.pending_center_node = None;
             self.cached_layout_key = None;
         }
 
-        if graph.truncated {
-            render_truncated_notice(ui, graph, palette, zoom, i18n);
-            ui.add_space(zoom.scaled(4.0).round());
-        }
-
         if graph.root.is_none() || graph.nodes.is_empty() {
+            if graph.truncated {
+                render_window_banner(
+                    ui,
+                    graph,
+                    graph.nodes.len(),
+                    &[],
+                    false,
+                    palette,
+                    zoom,
+                    i18n,
+                );
+                ui.add_space(zoom.scaled(4.0).round());
+            }
             let resp = ui
                 .centered_and_justified(|ui| {
                     ui.label(
@@ -244,13 +320,36 @@ impl DiagramViewState {
             return actions;
         }
 
+        self.ensure_index_cache(graph);
+        let is_windowed = graph.nodes.len() > DIAGRAM_WINDOW_MAX_NODES;
+        if let Some(f) = self.focus_node
+            && !self.cached_id_to_idx.contains_key(&f)
+        {
+            self.focus_node = None;
+        }
+        let effective_focus = self.focus_node.or(graph.root);
+
         let collapsed_hash = hash_set_u64(&self.collapsed_nodes);
-        let layout_key = (doc_version, collapsed_hash);
+        let layout_key = (doc_version, collapsed_hash, effective_focus);
         if self.cached_layout_key != Some(layout_key) {
             self.cached_layout_key = Some(layout_key);
-            self.layout = compute_diagram_layout(
+            self.active_window = if is_windowed {
+                effective_focus.map(|focus_id| {
+                    compute_focus_window(
+                        graph,
+                        focus_id,
+                        DIAGRAM_WINDOW_MAX_NODES,
+                        &self.cached_id_to_idx,
+                        &self.cached_parent_of,
+                    )
+                })
+            } else {
+                None
+            };
+            self.layout = compute_diagram_layout_windowed(
                 graph,
                 &self.collapsed_nodes,
+                self.active_window.as_ref(),
                 ZoomState::default(),
                 |text, sz, bold| {
                     let font = FontId::new(
@@ -267,6 +366,45 @@ impl DiagramViewState {
                         / TEXT_RASTER_SCALE
                 },
             );
+        }
+
+        let mut focus_req: Option<usize> = None;
+        let mut reset_focus_req = false;
+
+        if is_windowed || graph.truncated {
+            let breadcrumbs = if is_windowed {
+                effective_focus
+                    .map(|f| build_focus_breadcrumbs(graph, f, &self.cached_id_to_idx, &self.cached_parent_of))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let shown_count = if is_windowed {
+                self.active_window
+                    .as_ref()
+                    .map_or(self.layout.cards.len(), HashSet::len)
+            } else {
+                graph.nodes.len()
+            };
+            let has_non_root_focus = is_windowed
+                && effective_focus.is_some()
+                && effective_focus != graph.root;
+            if let Some(action) = render_window_banner(
+                ui,
+                graph,
+                shown_count,
+                &breadcrumbs,
+                has_non_root_focus,
+                palette,
+                zoom,
+                i18n,
+            ) {
+                match action {
+                    BannerAction::FocusNode(id) => focus_req = Some(id),
+                    BannerAction::ResetFocus => reset_focus_req = true,
+                }
+            }
+            ui.add_space(zoom.scaled(4.0).round());
         }
 
         let avail = ui.available_size().max(Vec2::new(80.0, 80.0));
@@ -329,7 +467,8 @@ impl DiagramViewState {
             let active_edge_color = palette.ui.accent.to_color32();
             let edge_stroke_w = (1.6 * eff_scale).clamp(1.0, 3.0);
 
-            for edge in &graph.edges {
+            for &edge_idx in &self.layout.visible_edge_indices {
+                let edge = &graph.edges[edge_idx];
                 let (Some(from_card), Some(to_card)) = (
                     self.layout.cards.get(&edge.from_node),
                     self.layout.cards.get(&edge.to_node),
@@ -435,11 +574,14 @@ impl DiagramViewState {
 
             let card_border_w = if is_selected { 2.0 } else { 1.0 };
 
-            // Interactive collapse toggle button on cards with children.
+            // Interactive collapse / focus-to-load toggle button on cards with children.
             let mut collapse_clicked = false;
             if !node.children.is_empty() {
+                let has_window_hidden = !is_collapsed && card.window_hidden_children > 0;
                 let label = if is_collapsed {
                     format!("+{}", node.children.len())
+                } else if has_window_hidden {
+                    format!("+{}", card.window_hidden_children)
                 } else {
                     "−".to_owned()
                 };
@@ -468,8 +610,22 @@ impl DiagramViewState {
                     cards_ui.scope_id().with(("diagram_collapse", node.id)),
                     Sense::click(),
                 );
+                let btn_resp = if has_window_hidden {
+                    let count_str = card.window_hidden_children.to_string();
+                    btn_resp.on_hover_text(
+                        i18n.tf("diagram.load_more_tooltip", &[("count", &count_str)]),
+                    )
+                } else {
+                    btn_resp
+                };
                 let btn_bg = if btn_resp.hovered() {
                     palette.ui.accent.to_color32()
+                } else if has_window_hidden {
+                    blend_color(
+                        palette.ui.bg_toolbar.to_color32(),
+                        palette.ui.warning.to_color32(),
+                        0.28,
+                    )
                 } else {
                     palette.ui.bg_toolbar.to_color32()
                 };
@@ -478,11 +634,20 @@ impl DiagramViewState {
                 } else {
                     palette.ui.text_primary.to_color32()
                 };
+                let btn_border = if has_window_hidden {
+                    blend_color(
+                        palette.ui.border.to_color32(),
+                        palette.ui.warning.to_color32(),
+                        0.65,
+                    )
+                } else {
+                    palette.ui.border.to_color32()
+                };
                 cards_ui.painter().rect(
                     btn_rect,
                     CornerRadius::same(4),
                     btn_bg,
-                    Stroke::new(1.0, palette.ui.border.to_color32()),
+                    Stroke::new(1.0, btn_border),
                     egui::StrokeKind::Inside,
                 );
                 paint_scaled_galley(
@@ -497,7 +662,11 @@ impl DiagramViewState {
                     true,
                 );
                 if btn_resp.clicked() {
-                    toggle_collapse = Some(node.id);
+                    if has_window_hidden {
+                        focus_req = Some(node.id);
+                    } else {
+                        toggle_collapse = Some(node.id);
+                    }
                     collapse_clicked = true;
                 }
             }
@@ -644,6 +813,28 @@ impl DiagramViewState {
                     ui.close();
                 }
                 ui.separator();
+                if is_windowed {
+                    if ui.button(i18n.t("diagram.focus_here")).clicked() {
+                        focus_req = Some(node.id);
+                        ui.close();
+                    }
+                    if let Some(prop) = ctx_prop
+                        && let Some(child_id) = prop.child_node_id
+                        && !self.layout.cards.contains_key(&child_id)
+                        && ui
+                            .button(i18n.tf("diagram.focus_child", &[("key", &prop.key)]))
+                            .clicked()
+                    {
+                        focus_req = Some(child_id);
+                        ui.close();
+                    }
+                    if effective_focus != graph.root
+                        && ui.button(i18n.t("diagram.reset_focus")).clicked()
+                    {
+                        reset_focus_req = true;
+                        ui.close();
+                    }
+                }
                 if !node.children.is_empty() {
                     let toggle_label = if is_collapsed {
                         i18n.t("diagram.expand_children")
@@ -663,6 +854,17 @@ impl DiagramViewState {
             });
         }
 
+        if let Some(node_id) = focus_req {
+            self.focus_on_node(graph, node_id);
+            ui.ctx().request_repaint();
+        } else if reset_focus_req {
+            self.focus_node = None;
+            self.cached_layout_key = None;
+            self.pending_fit = true;
+            self.pending_center_node = None;
+            ui.ctx().request_repaint();
+        }
+
         if let Some(node_id) = toggle_collapse {
             if !self.collapsed_nodes.remove(&node_id) {
                 self.collapsed_nodes.insert(node_id);
@@ -677,7 +879,13 @@ impl DiagramViewState {
         let mut do_reset_zoom = false;
         let mut do_expand_all = false;
         let mut do_collapse_all = false;
-        let has_collapsible = graph.nodes.iter().any(|n| !n.children.is_empty());
+        let mut do_reset_focus_bg = false;
+        let has_collapsible = self.layout.ordered_ids.iter().any(|id| {
+            self.layout
+                .cards
+                .get(id)
+                .is_some_and(|c| !graph.nodes[c.node_idx].children.is_empty())
+        });
         canvas_resp.context_menu(|ui| {
             ui.set_min_width(195.0);
             if ui.button(i18n.t("diagram.fit_to_view")).clicked() {
@@ -687,6 +895,12 @@ impl DiagramViewState {
             if ui.button(i18n.t("diagram.reset_canvas_zoom")).clicked() {
                 do_reset_zoom = true;
                 ui.close();
+            }
+            if is_windowed && effective_focus != graph.root {
+                if ui.button(i18n.t("diagram.reset_focus")).clicked() {
+                    do_reset_focus_bg = true;
+                    ui.close();
+                }
             }
             if has_collapsible {
                 ui.separator();
@@ -701,6 +915,12 @@ impl DiagramViewState {
             }
             render_structured_common_menu_items(ui, menu_ctx, true, i18n, &mut actions);
         });
+        if do_reset_focus_bg {
+            self.focus_node = None;
+            self.cached_layout_key = None;
+            self.pending_fit = true;
+            self.pending_center_node = None;
+        }
         if do_fit {
             self.fit_to_rect(canvas_rect, zoom.factor);
         }
@@ -712,9 +932,13 @@ impl DiagramViewState {
             self.cached_layout_key = None;
         }
         if do_collapse_all {
-            for node in &graph.nodes {
-                if !node.children.is_empty() && Some(node.id) != graph.root {
-                    self.collapsed_nodes.insert(node.id);
+            for &id in &self.layout.ordered_ids {
+                if let Some(card) = self.layout.cards.get(&id)
+                    && !graph.nodes[card.node_idx].children.is_empty()
+                    && Some(id) != graph.root
+                    && Some(id) != effective_focus
+                {
+                    self.collapsed_nodes.insert(id);
                 }
             }
             self.cached_layout_key = None;
@@ -922,13 +1146,48 @@ fn compute_hud_rect(ui: &mut egui::Ui, canvas_rect: Rect, zoom: ZoomState, i18n:
     )
 }
 
-fn render_truncated_notice(
+enum BannerAction {
+    FocusNode(usize),
+    ResetFocus,
+}
+
+fn build_focus_breadcrumbs(
+    graph: &DiagramGraph,
+    focus_id: usize,
+    id_to_idx: &HashMap<usize, usize>,
+    parent_of: &HashMap<usize, usize>,
+) -> Vec<(usize, String)> {
+    let mut chain = Vec::new();
+    let mut cur = focus_id;
+    let mut seen = HashSet::new();
+    while seen.insert(cur) {
+        if let Some(&idx) = id_to_idx.get(&cur) {
+            chain.push((cur, graph.nodes[idx].title.clone()));
+        }
+        if let Some(&parent) = parent_of.get(&cur) {
+            cur = parent;
+        } else {
+            break;
+        }
+        if chain.len() > 256 {
+            break;
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_window_banner(
     ui: &mut egui::Ui,
     graph: &DiagramGraph,
+    shown_count: usize,
+    breadcrumbs: &[(usize, String)],
+    has_non_root_focus: bool,
     palette: &ThemePalette,
     zoom: ZoomState,
     i18n: &I18n,
-) {
+) -> Option<BannerAction> {
     let warn = palette.ui.warning.to_color32();
     let bg = blend_color(palette.ui.bg_toolbar.to_color32(), warn, 0.14);
     let frame = egui::Frame::NONE
@@ -936,19 +1195,112 @@ fn render_truncated_notice(
         .stroke(Stroke::new(1.0, blend_color(palette.ui.border.to_color32(), warn, 0.5)))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(8, 4));
-    let shown = graph.nodes.len().to_string();
-    let total = graph.total_source_nodes.to_string();
+    let shown = shown_count.to_string();
+    let total = graph.total_source_nodes.max(graph.nodes.len()).to_string();
+    let mut action = None;
+
     frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.label(
-            RichText::new(i18n.tf(
-                "diagram.truncated_notice",
-                &[("shown", &shown), ("total", &total)],
-            ))
-            .size(scaled_font(zoom, 11.5))
-            .color(palette.ui.text_primary.to_color32()),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+            let font_sz = scaled_font(zoom, 11.5);
+            ui.label(
+                RichText::new(i18n.tf(
+                    "diagram.truncated_notice",
+                    &[("shown", &shown), ("total", &total)],
+                ))
+                .size(font_sz)
+                .color(palette.ui.text_primary.to_color32()),
+            );
+
+            if !breadcrumbs.is_empty() {
+                ui.label(
+                    RichText::new("·")
+                        .size(font_sz)
+                        .color(palette.ui.text_muted.to_color32()),
+                );
+                ui.label(
+                    RichText::new(i18n.t("diagram.focus_label"))
+                        .size(font_sz)
+                        .color(palette.ui.text_muted.to_color32()),
+                );
+
+                // Show at most the last 6 breadcrumb segments with an ellipsis + root if deeper.
+                let max_crumbs = 6usize;
+                let display_indices: Vec<Option<usize>> = if breadcrumbs.len() <= max_crumbs {
+                    (0..breadcrumbs.len()).map(Some).collect()
+                } else {
+                    let mut v = vec![Some(0), None];
+                    let tail_start = breadcrumbs.len() - (max_crumbs - 1);
+                    for i in tail_start..breadcrumbs.len() {
+                        v.push(Some(i));
+                    }
+                    v
+                };
+
+                for (pos, slot) in display_indices.iter().enumerate() {
+                    if pos > 0 {
+                        ui.label(
+                            RichText::new("›")
+                                .size(font_sz)
+                                .color(palette.ui.text_muted.to_color32()),
+                        );
+                    }
+                    let Some(idx) = *slot else {
+                        ui.label(
+                            RichText::new("…")
+                                .size(font_sz)
+                                .color(palette.ui.text_muted.to_color32()),
+                        );
+                        continue;
+                    };
+                    let (node_id, title) = &breadcrumbs[idx];
+                    let is_last = idx + 1 == breadcrumbs.len();
+                    let text = if is_last {
+                        RichText::new(title)
+                            .size(font_sz)
+                            .strong()
+                            .color(palette.ui.accent.to_color32())
+                    } else {
+                        RichText::new(title)
+                            .size(font_sz)
+                            .color(palette.ui.text_primary.to_color32())
+                    };
+                    let btn = egui::Button::new(text)
+                        .fill(if is_last {
+                            Color32::TRANSPARENT
+                        } else {
+                            palette.ui.bg_elevated.to_color32()
+                        })
+                        .stroke(if is_last {
+                            Stroke::NONE
+                        } else {
+                            Stroke::new(1.0, palette.ui.border.to_color32())
+                        })
+                        .corner_radius(CornerRadius::same(3));
+                    if ui.add(btn).clicked() && !is_last {
+                        action = Some(BannerAction::FocusNode(*node_id));
+                    }
+                }
+
+                if has_non_root_focus {
+                    let reset_btn = egui::Button::new(
+                        RichText::new(i18n.t("diagram.reset_focus"))
+                            .size(scaled_font(zoom, 10.5))
+                            .color(palette.ui.text_primary.to_color32()),
+                    )
+                    .fill(palette.ui.bg_elevated.to_color32())
+                    .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                    .corner_radius(CornerRadius::same(4));
+                    if ui.add(reset_btn).clicked() {
+                        action = Some(BannerAction::ResetFocus);
+                    }
+                }
+            }
+        });
     });
+
+    action
 }
 
 fn world_to_screen(origin: Pos2, pan: Vec2, scale: f32, world: Pos2) -> Pos2 {
@@ -1281,9 +1633,195 @@ fn hash_set_u64(set: &HashSet<usize>) -> u64 {
     h.finish()
 }
 
+/// Select a connected tree window of at most `max_nodes` nodes centered around `focus_id`.
+///
+/// Priority order:
+/// 1. Ancestor spine from `root` down to `focus_id` (preserves tree connectivity & breadcrumbs).
+/// 2. Small sibling neighborhood around `focus_id` (up to `FOCUS_SIBLING_RESERVE`).
+/// 3. BFS descendants of `focus_id`.
+/// 4. Outward sibling + subtree expansion along the ancestor spine (handles wide flat arrays).
+pub(crate) fn compute_focus_window(
+    graph: &DiagramGraph,
+    focus_id: usize,
+    max_nodes: usize,
+    id_to_idx: &HashMap<usize, usize>,
+    parent_of: &HashMap<usize, usize>,
+) -> HashSet<usize> {
+    let mut included = HashSet::with_capacity(max_nodes.min(graph.nodes.len()));
+    let Some(root_id) = graph.root else {
+        return included;
+    };
+    if max_nodes == 0 || !id_to_idx.contains_key(&root_id) {
+        return included;
+    }
+
+    let focus = if id_to_idx.contains_key(&focus_id) {
+        focus_id
+    } else {
+        root_id
+    };
+
+    // 1. Ancestor spine: root -> ... -> focus
+    let mut spine = Vec::new();
+    let mut cur = focus;
+    let mut spine_seen = HashSet::new();
+    while spine_seen.insert(cur) {
+        spine.push(cur);
+        if cur == root_id {
+            break;
+        }
+        if let Some(&parent) = parent_of.get(&cur) {
+            cur = parent;
+        } else {
+            break;
+        }
+        if spine.len() > 256 {
+            break;
+        }
+    }
+    spine.reverse();
+    for &id in &spine {
+        if included.len() >= max_nodes {
+            return included;
+        }
+        included.insert(id);
+    }
+
+    // Helper: add up to `count` not-yet-included siblings around `child_id` in `parent_id`'s children list,
+    // alternating -1, +1, -2, +2... and return the newly inserted IDs.
+    let add_nearby_siblings =
+        |parent_id: usize, child_id: usize, count: usize, included: &mut HashSet<usize>| -> Vec<usize> {
+            let Some(&p_idx) = id_to_idx.get(&parent_id) else {
+                return Vec::new();
+            };
+            let children = &graph.nodes[p_idx].children;
+            let Some(pos) = children.iter().position(|&c| c == child_id) else {
+                return Vec::new();
+            };
+            let mut added = Vec::new();
+            let mut step = 1usize;
+            while added.len() < count && included.len() < max_nodes {
+                let mut progressed = false;
+                if let Some(left) = pos.checked_sub(step) {
+                    progressed = true;
+                    let sib = children[left];
+                    if id_to_idx.contains_key(&sib) && included.insert(sib) {
+                        added.push(sib);
+                        if added.len() >= count || included.len() >= max_nodes {
+                            break;
+                        }
+                    }
+                }
+                if pos + step < children.len() {
+                    progressed = true;
+                    let sib = children[pos + step];
+                    if id_to_idx.contains_key(&sib) && included.insert(sib) {
+                        added.push(sib);
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                step += 1;
+            }
+            added
+        };
+
+    // 2. Reserve immediate sibling context around `focus` so context isn't lost even if `focus` has >600 children.
+    let mut reserved_siblings = Vec::new();
+    if let Some(&focus_parent) = parent_of.get(&focus) {
+        let reserve = FOCUS_SIBLING_RESERVE.min(max_nodes.saturating_sub(included.len()));
+        reserved_siblings = add_nearby_siblings(focus_parent, focus, reserve, &mut included);
+    }
+
+    // 3. BFS downward from `focus`
+    let mut queue = VecDeque::new();
+    queue.push_back(focus);
+    while let Some(node_id) = queue.pop_front() {
+        if included.len() >= max_nodes {
+            return included;
+        }
+        let Some(&idx) = id_to_idx.get(&node_id) else {
+            continue;
+        };
+        for &child_id in &graph.nodes[idx].children {
+            if included.len() >= max_nodes {
+                return included;
+            }
+            if id_to_idx.contains_key(&child_id) && included.insert(child_id) {
+                queue.push_back(child_id);
+            }
+        }
+    }
+
+    // 4. Fill remaining budget outward: first expand reserved siblings' subtrees, then remaining
+    //    siblings walking up the spine toward root (centered around each spine child).
+    let mut outer_queue = VecDeque::new();
+    for sib in reserved_siblings {
+        outer_queue.push_back(sib);
+    }
+
+    // Walk up the spine (from focus's parent up to root) adding nearby siblings first.
+    for pair in spine.windows(2).rev() {
+        let (parent_id, spine_child) = (pair[0], pair[1]);
+        let remaining = max_nodes.saturating_sub(included.len());
+        if remaining == 0 {
+            return included;
+        }
+        for sib in add_nearby_siblings(parent_id, spine_child, remaining, &mut included) {
+            outer_queue.push_back(sib);
+        }
+    }
+
+    while let Some(node_id) = outer_queue.pop_front() {
+        if included.len() >= max_nodes {
+            return included;
+        }
+        let Some(&idx) = id_to_idx.get(&node_id) else {
+            continue;
+        };
+        for &child_id in &graph.nodes[idx].children {
+            if included.len() >= max_nodes {
+                return included;
+            }
+            if id_to_idx.contains_key(&child_id) && included.insert(child_id) {
+                outer_queue.push_back(child_id);
+            }
+        }
+    }
+
+    included
+}
+
+fn estimate_mono_width(s: &str, mono_char_w: f32) -> f32 {
+    let mut units = 0.0_f32;
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            units += 1.0;
+        } else {
+            units += 1.85;
+        }
+    }
+    units * mono_char_w
+}
+
+#[cfg(test)]
 pub(crate) fn compute_diagram_layout<F>(
     graph: &DiagramGraph,
     collapsed_nodes: &HashSet<usize>,
+    zoom: ZoomState,
+    measure_text_w: F,
+) -> DiagramLayout
+where
+    F: FnMut(&str, f32, bool) -> f32,
+{
+    compute_diagram_layout_windowed(graph, collapsed_nodes, None, zoom, measure_text_w)
+}
+
+pub(crate) fn compute_diagram_layout_windowed<F>(
+    graph: &DiagramGraph,
+    collapsed_nodes: &HashSet<usize>,
+    allowed_nodes: Option<&HashSet<usize>>,
     zoom: ZoomState,
     mut measure_text_w: F,
 ) -> DiagramLayout
@@ -1294,6 +1832,11 @@ where
     let Some(root_id) = graph.root else {
         return layout;
     };
+    if let Some(allowed) = allowed_nodes
+        && !allowed.contains(&root_id)
+    {
+        return layout;
+    }
 
     let id_to_idx: HashMap<usize, usize> = graph
         .nodes
@@ -1315,6 +1858,8 @@ where
     let title_sz = BASE_TITLE_FONT * zoom.factor;
     let badge_sz = BASE_BADGE_FONT * zoom.factor;
     let prop_sz = BASE_PROP_FONT * zoom.factor;
+    let badge_mono_w = measure_text_w("M", badge_sz, false).max(badge_sz * 0.55);
+    let prop_mono_w = measure_text_w("M", prop_sz, false).max(prop_sz * 0.55);
 
     struct SubtreeInfo {
         node_id: usize,
@@ -1324,6 +1869,7 @@ where
         card_h: f32,
         visible_props: usize,
         overflow_props: usize,
+        window_hidden_children: usize,
         subtree_h: f32,
         children_total_h: f32,
         children: Vec<SubtreeInfo>,
@@ -1336,6 +1882,7 @@ where
         graph: &DiagramGraph,
         id_to_idx: &HashMap<usize, usize>,
         collapsed: &HashSet<usize>,
+        allowed: Option<&HashSet<usize>>,
         visited: &mut HashSet<usize>,
         col_widths: &mut Vec<f32>,
         measure_text_w: &mut F,
@@ -1346,10 +1893,15 @@ where
         max_card_w: f32,
         row_gap: f32,
         title_sz: f32,
-        badge_sz: f32,
-        prop_sz: f32,
+        badge_mono_w: f32,
+        prop_mono_w: f32,
         zoom: ZoomState,
     ) -> Option<SubtreeInfo> {
+        if let Some(allowed_set) = allowed
+            && !allowed_set.contains(&node_id)
+        {
+            return None;
+        }
         if !visited.insert(node_id) {
             return None;
         }
@@ -1369,15 +1921,14 @@ where
         let header_w = pad_x * 2.0
             + measure_text_w(&node.title, title_sz, true)
             + zoom.scaled(8.0)
-            + measure_text_w(&node.badge, badge_sz, false)
+            + estimate_mono_width(&node.badge, badge_mono_w)
             + zoom.scaled(14.0)
             + collapse_w;
 
         let mut max_prop_w = 0.0_f32;
         for prop in node.props.iter().take(visible_props) {
-            let key_label = format!("{}:", prop.key);
-            let kw = measure_text_w(&key_label, prop_sz, false);
-            let vw = measure_text_w(&prop.value, prop_sz, false);
+            let kw = estimate_mono_width(&prop.key, prop_mono_w) + prop_mono_w;
+            let vw = estimate_mono_width(&prop.value, prop_mono_w);
             let w = (pad_x + 2.0) * 2.0 + kw + zoom.scaled(12.0) + vw;
             max_prop_w = max_prop_w.max(w);
         }
@@ -1390,14 +1941,22 @@ where
         col_widths[depth] = col_widths[depth].max(card_w);
 
         let mut children = Vec::new();
+        let mut window_hidden_children = 0usize;
         if !collapsed.contains(&node_id) {
             for &child_id in &node.children {
+                if let Some(allowed_set) = allowed
+                    && !allowed_set.contains(&child_id)
+                {
+                    window_hidden_children += 1;
+                    continue;
+                }
                 if let Some(child_info) = build_subtree(
                     child_id,
                     depth + 1,
                     graph,
                     id_to_idx,
                     collapsed,
+                    allowed,
                     visited,
                     col_widths,
                     measure_text_w,
@@ -1408,8 +1967,8 @@ where
                     max_card_w,
                     row_gap,
                     title_sz,
-                    badge_sz,
-                    prop_sz,
+                    badge_mono_w,
+                    prop_mono_w,
                     zoom,
                 ) {
                     children.push(child_info);
@@ -1433,6 +1992,7 @@ where
             card_h,
             visible_props,
             overflow_props,
+            window_hidden_children,
             subtree_h,
             children_total_h,
             children,
@@ -1447,6 +2007,7 @@ where
         graph,
         &id_to_idx,
         collapsed_nodes,
+        allowed_nodes,
         &mut visited,
         &mut col_widths,
         &mut measure_text_w,
@@ -1457,8 +2018,8 @@ where
         max_card_w,
         row_gap,
         title_sz,
-        badge_sz,
-        prop_sz,
+        badge_mono_w,
+        prop_mono_w,
         zoom,
     ) else {
         return layout;
@@ -1505,6 +2066,7 @@ where
                 visible_props: info.visible_props,
                 overflow_props: info.overflow_props,
                 pad_x,
+                window_hidden_children: info.window_hidden_children,
             },
         );
 
@@ -1541,6 +2103,16 @@ where
         pad_x,
         &mut layout,
     );
+
+    layout.visible_edge_indices = graph
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            (layout.cards.contains_key(&e.from_node) && layout.cards.contains_key(&e.to_node))
+                .then_some(idx)
+        })
+        .collect();
 
     layout
 }
@@ -1898,5 +2470,148 @@ mod tests {
             layout.cards[&1].rect.size()
         });
         out_card.textures_delta.clear();
+    }
+
+    fn build_wide_array_graph(item_count: usize) -> DiagramGraph {
+        let mut nodes = Vec::with_capacity(item_count + 1);
+        let mut edges = Vec::with_capacity(item_count);
+        let mut root_children = Vec::with_capacity(item_count);
+        let mut root_props = Vec::with_capacity(item_count);
+
+        for i in 0..item_count {
+            let id = i + 1;
+            let off = 10 + i * 20;
+            root_children.push(id);
+            root_props.push(DiagramProp {
+                key: format!("[{i}]"),
+                value: "{1}".to_owned(),
+                kind: ValueKind::Object,
+                child_node_id: Some(id),
+                byte_offset: off,
+                byte_end: off + 15,
+            });
+            edges.push(DiagramEdge {
+                from_node: 0,
+                from_prop_idx: Some(i),
+                to_node: id,
+                label: None,
+            });
+        }
+
+        nodes.push(DiagramNode {
+            id: 0,
+            title: "$".to_owned(),
+            badge: format!("[{item_count}]"),
+            badge_kind: DiagramBadgeKind::Array,
+            path: "$".to_owned(),
+            byte_offset: 0,
+            byte_end: 10 + item_count * 20,
+            props: root_props,
+            children: root_children,
+        });
+
+        for i in 0..item_count {
+            let id = i + 1;
+            let off = 10 + i * 20;
+            nodes.push(DiagramNode {
+                id,
+                title: format!("[{i}]"),
+                badge: "{1}".to_owned(),
+                badge_kind: DiagramBadgeKind::Object,
+                path: format!("$[{i}]"),
+                byte_offset: off,
+                byte_end: off + 15,
+                props: vec![DiagramProp {
+                    key: "id".to_owned(),
+                    value: i.to_string(),
+                    kind: ValueKind::Number,
+                    child_node_id: None,
+                    byte_offset: off + 2,
+                    byte_end: off + 12,
+                }],
+                children: Vec::new(),
+            });
+        }
+
+        DiagramGraph {
+            root: Some(0),
+            nodes,
+            edges,
+            truncated: false,
+            total_source_nodes: item_count + 1,
+        }
+    }
+
+    #[test]
+    fn focus_window_centers_around_deep_and_wide_nodes_within_budget() {
+        let graph = build_wide_array_graph(1_200);
+        let id_to_idx: HashMap<usize, usize> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+        let parent_of: HashMap<usize, usize> = graph
+            .edges
+            .iter()
+            .map(|e| (e.to_node, e.from_node))
+            .collect();
+
+        // Focusing on item #1050 (node_id = 1051) keeps root + item #1050 + nearby siblings within 600.
+        let window = compute_focus_window(&graph, 1051, DIAGRAM_WINDOW_MAX_NODES, &id_to_idx, &parent_of);
+        assert_eq!(window.len(), DIAGRAM_WINDOW_MAX_NODES);
+        assert!(window.contains(&0), "root must always be included");
+        assert!(window.contains(&1051), "focused node must be included");
+        assert!(window.contains(&1050) && window.contains(&1052), "immediate siblings included");
+        assert!(!window.contains(&1), "distant node outside window should be omitted");
+
+        let layout = compute_diagram_layout_windowed(
+            &graph,
+            &HashSet::new(),
+            Some(&window),
+            ZoomState::default(),
+            |s, sz, _| s.chars().count() as f32 * sz * 0.6,
+        );
+        assert_eq!(layout.cards.len(), DIAGRAM_WINDOW_MAX_NODES);
+        assert_eq!(layout.visible_edge_indices.len(), DIAGRAM_WINDOW_MAX_NODES - 1);
+        assert_eq!(layout.cards[&0].window_hidden_children, 1_200 - (DIAGRAM_WINDOW_MAX_NODES - 1));
+    }
+
+    #[test]
+    fn reveal_byte_offset_refocuses_window_for_nodes_beyond_initial_600() {
+        let graph = build_wide_array_graph(1_200);
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("one-dark").clone();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let menu_ctx = StructuredMenuContext {
+            file_type: crate::model::FileType::Json,
+            structured_mode: crate::model::StructuredViewMode::Diagram,
+            view_mode: crate::model::ViewMode::Split,
+            csv_delimiter: crate::model::CsvDelimiter::Auto,
+            csv_has_header: true,
+        };
+
+        let mut state = DiagramViewState::default();
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+        });
+        out1.textures_delta.clear();
+        assert_eq!(state.layout.cards.len(), DIAGRAM_WINDOW_MAX_NODES);
+        assert!(!state.layout.cards.contains_key(&1101));
+
+        // Reveal byte offset belonging to item #1100 (node_id = 1101)
+        let target_off = 10 + 1100 * 20 + 4;
+        assert!(state.reveal_byte_offset(&graph, target_off));
+        assert_eq!(state.selected_node, Some(1101));
+        assert_eq!(state.focus_node, Some(1101));
+
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+        });
+        out2.textures_delta.clear();
+        assert_eq!(state.layout.cards.len(), DIAGRAM_WINDOW_MAX_NODES);
+        assert!(state.layout.cards.contains_key(&1101));
+        assert!(state.layout.cards.contains_key(&0));
     }
 }

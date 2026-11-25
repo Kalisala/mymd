@@ -275,6 +275,11 @@ collapse_all_cards = "すべてのカードを折りたたむ"
 label_path = "パス"
 label_prop_value = "「{key}」の値"
 label_property = "プロパティ"
+focus_here = "ここに表示ウィンドウをフォーカス"
+focus_child = "子ノードにフォーカス ({key})"
+reset_focus = "フォーカスをリセット"
+focus_label = "フォーカス:"
+load_more_tooltip = "ここにフォーカスして非表示の {count} 個の子ノードを読み込む"
 
 [table]
 empty_no_datasets = "このドキュメントにテーブルデータセットがありません。"

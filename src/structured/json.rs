@@ -7,7 +7,7 @@ use crate::structured::model::{
 };
 
 const MAX_DEPTH: usize = 128;
-const MAX_DIAGRAM_NODES: usize = 600;
+const MAX_DIAGRAM_NODES: usize = 50_000;
 const MAX_PREVIEW_CHARS: usize = 80;
 
 #[derive(Debug, Clone)]

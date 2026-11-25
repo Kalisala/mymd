@@ -275,6 +275,11 @@ collapse_all_cards = "Contraer todas las tarjetas"
 label_path = "ruta"
 label_prop_value = "valor de \"{key}\""
 label_property = "propiedad"
+focus_here = "Enfocar ventana aquí"
+focus_child = "Enfocar hijo ({key})"
+reset_focus = "Restablecer enfoque"
+focus_label = "Enfoque:"
+load_more_tooltip = "Enfocar aquí para cargar {count} nodos hijos ocultos"
 
 [table]
 empty_no_datasets = "No hay conjuntos de datos tabulares en este documento."

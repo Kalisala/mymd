@@ -275,6 +275,11 @@ collapse_all_cards = "Réduire toutes les cartes"
 label_path = "le chemin"
 label_prop_value = "la valeur de « {key} »"
 label_property = "la propriété"
+focus_here = "Centrer la fenêtre ici"
+focus_child = "Focus sur l'enfant ({key})"
+reset_focus = "Réinitialiser le focus"
+focus_label = "Focus :"
+load_more_tooltip = "Cliquer pour charger {count} nœuds enfants masqués"
 
 [table]
 empty_no_datasets = "Aucun jeu de données tabulaire dans ce document."

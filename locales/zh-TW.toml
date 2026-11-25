@@ -275,6 +275,11 @@ collapse_all_cards = "摺疊所有卡片"
 label_path = "路徑"
 label_prop_value = "「{key}」的值"
 label_property = "屬性"
+focus_here = "以此節點為中心檢視"
+focus_child = "聚焦至子節點 ({key})"
+reset_focus = "重設焦點"
+focus_label = "焦點："
+load_more_tooltip = "點擊此處以載入 {count} 個隱藏的子節點"
 
 [table]
 empty_no_datasets = "此文件中沒有表格資料集。"

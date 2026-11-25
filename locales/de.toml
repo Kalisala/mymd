@@ -275,6 +275,11 @@ collapse_all_cards = "Alle Karten einklappen"
 label_path = "Pfad"
 label_prop_value = "Wert von „{key}“"
 label_property = "Eigenschaft"
+focus_here = "Ansicht hier fokussieren"
+focus_child = "Unterknoten fokussieren ({key})"
+reset_focus = "Fokus zurücksetzen"
+focus_label = "Fokus:"
+load_more_tooltip = "Hier fokussieren, um {count} ausgeblendete Unterknoten zu laden"
 
 [table]
 empty_no_datasets = "Keine tabellarischen Datensätze in diesem Dokument."

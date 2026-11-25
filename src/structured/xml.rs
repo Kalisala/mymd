@@ -8,7 +8,7 @@ use crate::structured::model::{
     StructuredDocument, StructuredParseOutcome, TableColumn, TableDataset, TreeNode, ValueKind,
 };
 
-const MAX_DIAGRAM_NODES: usize = 600;
+const MAX_DIAGRAM_NODES: usize = 50_000;
 const MAX_PREVIEW_CHARS: usize = 80;
 
 pub fn parse_xml(text: &str) -> StructuredParseOutcome {

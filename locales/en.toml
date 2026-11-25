@@ -275,6 +275,11 @@ collapse_all_cards = "Collapse All Cards"
 label_path = "path"
 label_prop_value = "\"{key}\" value"
 label_property = "property"
+focus_here = "Focus Window Here"
+focus_child = "Focus Child ({key})"
+reset_focus = "Reset Focus"
+focus_label = "Focus:"
+load_more_tooltip = "Focus here to load {count} hidden child nodes"
 
 [table]
 empty_no_datasets = "No tabular datasets in this document."
