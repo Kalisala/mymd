@@ -46,6 +46,16 @@ impl CalloutKind {
         }
     }
 
+    pub fn localized_label<'a>(self, i18n: &'a crate::i18n::I18n) -> &'a str {
+        match self {
+            Self::Note => i18n.t("callout.note"),
+            Self::Tip => i18n.t("callout.tip"),
+            Self::Important => i18n.t("callout.important"),
+            Self::Warning => i18n.t("callout.warning"),
+            Self::Caution => i18n.t("callout.caution"),
+        }
+    }
+
     fn from_marker(marker: &str) -> Option<Self> {
         match marker.to_ascii_uppercase().as_str() {
             "NOTE" => Some(Self::Note),

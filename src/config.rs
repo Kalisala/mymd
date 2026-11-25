@@ -28,6 +28,10 @@ pub fn themes_dir() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("themes"))
 }
 
+pub fn locales_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("locales"))
+}
+
 pub fn load_config() -> AppConfig {
     config_file_path()
         .map(|path| load_config_from(&path))
@@ -117,6 +121,9 @@ mod tests {
         if let Some(themes) = themes_dir() {
             assert_eq!(themes.file_name().and_then(|n| n.to_str()), Some("themes"));
         }
+        if let Some(locales) = locales_dir() {
+            assert_eq!(locales.file_name().and_then(|n| n.to_str()), Some("locales"));
+        }
     }
 
     #[test]
@@ -129,6 +136,7 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.theme_id = "github-light".to_owned();
+        cfg.locale = "zh-TW".to_owned();
         cfg.zoom = ZoomState::new(1.25);
         cfg.view_mode = ViewMode::PreviewOnly;
         cfg.scroll_sync = false;

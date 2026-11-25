@@ -9,6 +9,7 @@ use std::path::Path;
 use egui::text::LayoutJob;
 use egui::Button;
 
+use crate::i18n::I18n;
 use crate::model::{PreviewAction, ThemePalette, ViewMode, ZoomState};
 use crate::preview::ast::{parse_markdown_with_offsets, Block};
 use crate::preview::renderer::{render_blocks, resolve_image_uri, RenderContext};
@@ -74,7 +75,7 @@ pub struct PreviewCache {
     cached_revision: Option<u64>,
     heading_offsets: HashMap<String, f32>,
     syntax: SyntaxHighlighter,
-    layout_key: Option<(u64, u32, u32, String)>,
+    layout_key: Option<(u64, u32, u32, String, String)>,
     block_heights: Vec<Option<f32>>,
     block_y_offsets: Vec<Option<f32>>,
     block_jobs: HashMap<u64, LayoutJob>,
@@ -144,6 +145,7 @@ impl PreviewCache {
         Some(y)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         ui: &mut egui::Ui,
@@ -152,16 +154,28 @@ impl PreviewCache {
         base_dir: Option<&Path>,
         palette: &ThemePalette,
         zoom: ZoomState,
+        i18n: &I18n,
     ) -> Vec<PreviewAction> {
         self.ensure_parsed(markdown, revision);
 
         let avail_w_px = ui.available_width().max(1.0).round() as u32;
         let zoom_pct = zoom.percent();
-        let needs_layout_reset = self.layout_key.as_ref().is_none_or(|(rev, w, z, tid)| {
-            *rev != revision || *w != avail_w_px || *z != zoom_pct || tid != &palette.id
+        let locale_id = i18n.locale_id();
+        let needs_layout_reset = self.layout_key.as_ref().is_none_or(|(rev, w, z, tid, lid)| {
+            *rev != revision
+                || *w != avail_w_px
+                || *z != zoom_pct
+                || tid != &palette.id
+                || lid != locale_id
         });
         if needs_layout_reset {
-            self.layout_key = Some((revision, avail_w_px, zoom_pct, palette.id.clone()));
+            self.layout_key = Some((
+                revision,
+                avail_w_px,
+                zoom_pct,
+                palette.id.clone(),
+                locale_id.to_owned(),
+            ));
             self.block_heights = vec![None; self.blocks.len()];
             self.block_y_offsets = vec![None; self.blocks.len()];
             self.block_jobs.clear();
@@ -191,6 +205,7 @@ impl PreviewCache {
         let mut ctx = RenderContext {
             base_dir,
             palette,
+            i18n,
             zoom,
             syntax: &mut self.syntax,
             heading_offsets: &mut self.heading_offsets,
@@ -213,6 +228,7 @@ impl PreviewCache {
         actions
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show_context_menu(
         &mut self,
         resp: &egui::Response,
@@ -220,6 +236,7 @@ impl PreviewCache {
         base_dir: Option<&Path>,
         full_markdown: &str,
         live_selected_text: Option<&str>,
+        i18n: &I18n,
         actions: &mut Vec<PreviewAction>,
     ) {
         if resp.container_secondary_clicked() {
@@ -240,7 +257,7 @@ impl PreviewCache {
                 PreviewContextTarget::Link { url, .. } => {
                     had_target_items = true;
                     if let Some(slug) = url.strip_prefix('#') {
-                        if ui.button("Jump to Heading").clicked() {
+                        if ui.button(i18n.t("preview.jump_to_heading")).clicked() {
                             let byte_offset = self
                                 .heading_byte_offsets
                                 .get(slug)
@@ -252,13 +269,13 @@ impl PreviewCache {
                             });
                             ui.close();
                         }
-                    } else if ui.button("Open Link").clicked() {
+                    } else if ui.button(i18n.t("preview.open_link")).clicked() {
                         actions.push(PreviewAction::OpenUrl(url.clone()));
                         ui.close();
                     }
-                    if ui.button("Copy Link Address").clicked() {
+                    if ui.button(i18n.t("preview.copy_link_address")).clicked() {
                         actions.push(PreviewAction::CopyText {
-                            label: "link address".to_owned(),
+                            label: i18n.t("preview.label_link_address").to_owned(),
                             text: url.clone(),
                         });
                         ui.close();
@@ -266,7 +283,7 @@ impl PreviewCache {
                 }
                 PreviewContextTarget::CodeBlock { code, .. } => {
                     had_target_items = true;
-                    if ui.button("Copy Code Block").clicked() {
+                    if ui.button(i18n.t("preview.copy_code_block")).clicked() {
                         actions.push(PreviewAction::CopyCode(code.clone()));
                         ui.close();
                     }
@@ -274,13 +291,15 @@ impl PreviewCache {
                 PreviewContextTarget::Image { url, .. } => {
                     had_target_items = true;
                     let resolved = resolve_image_uri(url, base_dir);
-                    if !resolved.starts_with("data:") && ui.button("Open Image").clicked() {
+                    if !resolved.starts_with("data:")
+                        && ui.button(i18n.t("preview.open_image")).clicked()
+                    {
                         actions.push(PreviewAction::OpenUrl(resolved));
                         ui.close();
                     }
-                    if ui.button("Copy Image Path / URL").clicked() {
+                    if ui.button(i18n.t("preview.copy_image_url")).clicked() {
                         actions.push(PreviewAction::CopyText {
-                            label: "image URL".to_owned(),
+                            label: i18n.t("preview.label_image_url").to_owned(),
                             text: url.clone(),
                         });
                         ui.close();
@@ -296,13 +315,13 @@ impl PreviewCache {
             if ui
                 .add_enabled(
                     selected_text.is_some(),
-                    Button::new("Copy").shortcut_text("Ctrl+C"),
+                    Button::new(i18n.t("preview.copy")).shortcut_text("Ctrl+C"),
                 )
                 .clicked()
             {
                 if let Some(sel) = selected_text.clone() {
                     actions.push(PreviewAction::CopyText {
-                        label: "selection".to_owned(),
+                        label: i18n.t("preview.label_selection").to_owned(),
                         text: sel,
                     });
                 }
@@ -310,18 +329,21 @@ impl PreviewCache {
             }
 
             if let Some(byte_offset) = target.block_byte_offset()
-                && ui.button("Jump to Source").clicked()
+                && ui.button(i18n.t("preview.jump_to_source")).clicked()
             {
                 actions.push(PreviewAction::JumpToByte(byte_offset));
                 ui.close();
             }
 
             if ui
-                .add_enabled(!full_markdown.is_empty(), Button::new("Copy Source Markdown"))
+                .add_enabled(
+                    !full_markdown.is_empty(),
+                    Button::new(i18n.t("preview.copy_source_markdown")),
+                )
                 .clicked()
             {
                 actions.push(PreviewAction::CopyText {
-                    label: "Markdown source".to_owned(),
+                    label: i18n.t("preview.label_markdown_source").to_owned(),
                     text: full_markdown.to_owned(),
                 });
                 ui.close();
@@ -329,13 +351,14 @@ impl PreviewCache {
 
             ui.separator();
 
-            ui.menu_button("Layout", |ui| {
+            ui.menu_button(i18n.t("preview.layout"), |ui| {
                 ui.set_min_width(150.0);
-                for (mode, name) in [
-                    (ViewMode::Split, "Split View"),
-                    (ViewMode::EditorOnly, "Editor Only"),
-                    (ViewMode::PreviewOnly, "Preview Only"),
+                for (mode, key) in [
+                    (ViewMode::Split, "view_mode.split_view"),
+                    (ViewMode::EditorOnly, "view_mode.editor_only"),
+                    (ViewMode::PreviewOnly, "view_mode.preview_only"),
                 ] {
+                    let name = i18n.t(key);
                     let label = if mode == menu_ctx.view_mode {
                         format!("✓ {name}")
                     } else {
@@ -348,24 +371,24 @@ impl PreviewCache {
                 }
             });
 
-            ui.menu_button("Zoom", |ui| {
+            ui.menu_button(i18n.t("preview.zoom"), |ui| {
                 ui.set_min_width(175.0);
                 if ui
-                    .add(Button::new("Zoom In").shortcut_text("Ctrl++"))
+                    .add(Button::new(i18n.t("preview.zoom_in")).shortcut_text("Ctrl++"))
                     .clicked()
                 {
                     actions.push(PreviewAction::ZoomIn);
                     ui.close();
                 }
                 if ui
-                    .add(Button::new("Zoom Out").shortcut_text("Ctrl+-"))
+                    .add(Button::new(i18n.t("preview.zoom_out")).shortcut_text("Ctrl+-"))
                     .clicked()
                 {
                     actions.push(PreviewAction::ZoomOut);
                     ui.close();
                 }
                 if ui
-                    .add(Button::new("Reset Zoom (100%)").shortcut_text("Ctrl+0"))
+                    .add(Button::new(i18n.t("preview.zoom_reset")).shortcut_text("Ctrl+0"))
                     .clicked()
                 {
                     actions.push(PreviewAction::ZoomReset);
@@ -373,20 +396,22 @@ impl PreviewCache {
                 }
             });
 
+            let show_outline_text = i18n.t("preview.show_outline");
             let outline_label = if menu_ctx.show_outline {
-                "✓ Show Outline"
+                format!("✓ {show_outline_text}")
             } else {
-                "   Show Outline"
+                format!("   {show_outline_text}")
             };
             if ui.button(outline_label).clicked() {
                 actions.push(PreviewAction::ToggleOutline);
                 ui.close();
             }
 
+            let sync_text = i18n.t("preview.sync_scrolling");
             let sync_label = if menu_ctx.scroll_sync {
-                "✓ Synchronized Scrolling"
+                format!("✓ {sync_text}")
             } else {
-                "   Synchronized Scrolling"
+                format!("   {sync_text}")
             };
             if ui.button(sync_label).clicked() {
                 actions.push(PreviewAction::ToggleScrollSync);

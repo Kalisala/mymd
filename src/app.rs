@@ -11,6 +11,7 @@ use crate::config;
 use crate::dnd;
 use crate::document::Document;
 use crate::editor::{EditorContextAction, EditorState};
+use crate::i18n::{I18n, LocaleRegistry};
 use crate::model::{
     AppConfig, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
     FormatAction, PreviewAction, StructuredPreviewAction, StructuredViewMode, ThemePalette,
@@ -68,6 +69,8 @@ pub struct MyMdApp {
     config: AppConfig,
     last_saved_config: AppConfig,
     themes: ThemeRegistry,
+    locales: LocaleRegistry,
+    i18n: I18n,
     doc: Document,
     editor: EditorState,
     preview: PreviewCache,
@@ -110,8 +113,22 @@ impl MyMdApp {
 
         let mut config = config::load_config();
         let mut themes = ThemeRegistry::new_with_builtins();
+        let (locales, locale_warnings) = LocaleRegistry::load_default();
         let mut toasts = Vec::new();
         let mut next_toast_id = 1u64;
+
+        for warning in locale_warnings {
+            toasts.push(ToastNotification::new(
+                next_toast_id,
+                warning,
+                ToastLevel::Warning,
+            ));
+            next_toast_id += 1;
+        }
+
+        let resolved_locale = locales.get(&config.locale).id.clone();
+        config.locale = resolved_locale.clone();
+        let i18n = locales.build_i18n(&resolved_locale);
 
         if let Some(themes_dir) = config::themes_dir() {
             for warning in themes.load_custom_themes_from(&themes_dir) {
@@ -155,6 +172,8 @@ impl MyMdApp {
             config,
             last_saved_config,
             themes,
+            locales,
+            i18n,
             doc,
             editor: EditorState::new(),
             preview: PreviewCache::new(),
@@ -293,7 +312,8 @@ impl MyMdApp {
                 .structured_preview
                 .reveal_byte_offset(mode, byte_offset)
             {
-                self.push_toast("No matching preview element at cursor", ToastLevel::Info);
+                let msg = self.i18n.t("toast.no_preview_element").to_owned();
+                self.push_toast(msg, ToastLevel::Info);
             }
         }
         ctx.request_repaint();
@@ -330,7 +350,8 @@ impl MyMdApp {
                 }
                 if let Some(sel) = self.cached_preview_selection.clone() {
                     ctx.copy_text(sel);
-                    self.push_toast("Copied selection to clipboard", ToastLevel::Success);
+                    let msg = self.i18n.t("toast.copied_selection").to_owned();
+                    self.push_toast(msg, ToastLevel::Success);
                 }
             }
             EditAction::Paste => {
@@ -408,7 +429,11 @@ impl MyMdApp {
 
     fn update_window_title(&mut self, ctx: &egui::Context) {
         let dirty_mark = if self.doc.is_dirty() { "*" } else { "" };
-        let title = format!("{}{} — MyMD", self.doc.display_title(), dirty_mark);
+        let doc_title = self.doc.display_title();
+        let title = self.i18n.tf(
+            "app.window_title_doc",
+            &[("title", &doc_title), ("dirty", dirty_mark)],
+        );
         if self.last_window_title != title {
             self.last_window_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -628,19 +653,31 @@ impl MyMdApp {
                 };
                 match result {
                     Ok(formatted) => {
-                        let verb = if pretty { "Formatted" } else { "Minified" };
-                        let ft_name = self.doc.file_type().display_name();
+                        let ft_name = self.doc.file_type().localized_name(&self.i18n).to_owned();
                         if formatted != self.doc.content {
                             self.editor.record_undo_snapshot(ctx, &self.doc.content);
                             self.doc.set_content(formatted);
                         }
-                        self.push_toast(format!("{verb} {ft_name}"), ToastLevel::Success);
+                        let key = if pretty {
+                            "toast.formatted_doc"
+                        } else {
+                            "toast.minified_doc"
+                        };
+                        let msg = self.i18n.tf(key, &[("file_type", &ft_name)]);
+                        self.push_toast(msg, ToastLevel::Success);
                     }
                     Err(diag) => {
-                        self.push_toast(
-                            format!("Ln {}, Col {}: {}", diag.line, diag.col, diag.message),
-                            ToastLevel::Error,
+                        let line_s = diag.line.to_string();
+                        let col_s = diag.col.to_string();
+                        let msg = self.i18n.tf(
+                            "toast.diag_error",
+                            &[
+                                ("line", &line_s),
+                                ("col", &col_s),
+                                ("message", &diag.message),
+                            ],
                         );
+                        self.push_toast(msg, ToastLevel::Error);
                         self.editor.jump_to_byte(&self.doc.content, diag.byte_offset);
                     }
                 }
@@ -661,10 +698,17 @@ impl MyMdApp {
                         self.push_toast(msg, ToastLevel::Success);
                     }
                     Err(diag) => {
-                        self.push_toast(
-                            format!("Ln {}, Col {}: {}", diag.line, diag.col, diag.message),
-                            ToastLevel::Error,
+                        let line_s = diag.line.to_string();
+                        let col_s = diag.col.to_string();
+                        let msg = self.i18n.tf(
+                            "toast.diag_error",
+                            &[
+                                ("line", &line_s),
+                                ("col", &col_s),
+                                ("message", &diag.message),
+                            ],
                         );
+                        self.push_toast(msg, ToastLevel::Error);
                         self.editor.jump_to_byte(&self.doc.content, diag.byte_offset);
                     }
                 }
@@ -712,7 +756,8 @@ impl MyMdApp {
                     if let Some(path) = self.doc.path.clone() {
                         config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
                     }
-                    self.push_toast(format!("Saved {title}"), ToastLevel::Success);
+                    let msg = self.i18n.tf("toast.saved", &[("title", &title)]);
+                    self.push_toast(msg, ToastLevel::Success);
                     true
                 }
                 Err(err) => {
@@ -727,11 +772,31 @@ impl MyMdApp {
 
     fn save_as_with_dialog(&mut self) -> bool {
         let all_filters: &[(FileType, &str, &[&str])] = &[
-            (FileType::Markdown, "Markdown", &["md", "markdown", "mdown", "mkd", "mdx"]),
-            (FileType::Json, "JSON", &["json", "geojson"]),
-            (FileType::Xml, "XML", &["xml", "xhtml", "xsd", "xsl", "xslt"]),
-            (FileType::Csv, "CSV / TSV", &["csv", "tsv"]),
-            (FileType::PlainText, "Plain Text", &["txt"]),
+            (
+                FileType::Markdown,
+                self.i18n.t("dialog.filter_markdown"),
+                &["md", "markdown", "mdown", "mkd", "mdx"],
+            ),
+            (
+                FileType::Json,
+                self.i18n.t("dialog.filter_json"),
+                &["json", "geojson"],
+            ),
+            (
+                FileType::Xml,
+                self.i18n.t("dialog.filter_xml"),
+                &["xml", "xhtml", "xsd", "xsl", "xslt"],
+            ),
+            (
+                FileType::Csv,
+                self.i18n.t("dialog.filter_csv"),
+                &["csv", "tsv"],
+            ),
+            (
+                FileType::PlainText,
+                self.i18n.t("dialog.filter_plain_text"),
+                &["txt"],
+            ),
         ];
         let active_ft = self.doc.file_type();
         let mut dialog = rfd::FileDialog::new();
@@ -746,7 +811,7 @@ impl MyMdApp {
             }
         }
         dialog = dialog
-            .add_filter("All Files", &["*"])
+            .add_filter(self.i18n.t("dialog.filter_all"), &["*"])
             .set_file_name(self.doc.display_title());
         if let Some(dir) = self.doc.base_dir() {
             dialog = dialog.set_directory(dir);
@@ -760,7 +825,8 @@ impl MyMdApp {
             Ok(()) => {
                 let title = self.doc.display_title();
                 config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
-                self.push_toast(format!("Saved as {title}"), ToastLevel::Success);
+                let msg = self.i18n.tf("toast.saved_as", &[("title", &title)]);
+                self.push_toast(msg, ToastLevel::Success);
                 true
             }
             Err(err) => {
@@ -775,30 +841,38 @@ impl MyMdApp {
             PendingAction::NewFile => {
                 self.doc = Document::new_empty();
                 self.reset_document_view_state();
-                self.push_toast("Created new document", ToastLevel::Info);
+                let msg = self.i18n.t("toast.created_new").to_owned();
+                self.push_toast(msg, ToastLevel::Info);
             }
             PendingAction::NewFileWithType(ft) => {
                 self.doc = Document::new_empty_with_type(ft);
                 self.reset_document_view_state();
-                self.push_toast(
-                    format!("Created new {} document", ft.display_name()),
-                    ToastLevel::Info,
+                let msg = self.i18n.tf(
+                    "toast.created_new_type",
+                    &[("file_type", ft.localized_name(&self.i18n))],
                 );
+                self.push_toast(msg, ToastLevel::Info);
             }
             PendingAction::OpenDialog => {
                 let mut dialog = rfd::FileDialog::new()
                     .add_filter(
-                        "Supported Files",
+                        self.i18n.t("dialog.filter_supported"),
                         &[
                             "md", "markdown", "mdown", "mkd", "mdx", "json", "geojson", "xml",
                             "xhtml", "xsd", "xsl", "xslt", "csv", "tsv", "txt",
                         ],
                     )
-                    .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mdx"])
-                    .add_filter("JSON", &["json", "geojson"])
-                    .add_filter("XML", &["xml", "xhtml", "xsd", "xsl", "xslt"])
-                    .add_filter("CSV / TSV", &["csv", "tsv"])
-                    .add_filter("All Files", &["*"]);
+                    .add_filter(
+                        self.i18n.t("dialog.filter_markdown"),
+                        &["md", "markdown", "mdown", "mkd", "mdx"],
+                    )
+                    .add_filter(self.i18n.t("dialog.filter_json"), &["json", "geojson"])
+                    .add_filter(
+                        self.i18n.t("dialog.filter_xml"),
+                        &["xml", "xhtml", "xsd", "xsl", "xslt"],
+                    )
+                    .add_filter(self.i18n.t("dialog.filter_csv"), &["csv", "tsv"])
+                    .add_filter(self.i18n.t("dialog.filter_all"), &["*"]);
                 if let Some(dir) = self.doc.base_dir() {
                     dialog = dialog.set_directory(dir);
                 }
@@ -822,7 +896,8 @@ impl MyMdApp {
                 self.doc = doc;
                 self.reset_document_view_state();
                 config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
-                self.push_toast(format!("Opened {title}"), ToastLevel::Success);
+                let msg = self.i18n.tf("toast.opened", &[("title", &title)]);
+                self.push_toast(msg, ToastLevel::Success);
             }
             Err(err) => {
                 self.push_toast(err, ToastLevel::Error);
@@ -842,16 +917,18 @@ impl MyMdApp {
                     } else {
                         self.preview = PreviewCache::new();
                     }
-                    self.push_toast(
-                        format!("Switched mode to {}", ft.display_name()),
-                        ToastLevel::Info,
+                    let msg = self.i18n.tf(
+                        "toast.switched_mode",
+                        &[("file_type", ft.localized_name(&self.i18n))],
                     );
+                    self.push_toast(msg, ToastLevel::Info);
                 }
                 ToolbarAction::OpenFile => self.request_open_dialog(),
                 ToolbarAction::OpenRecent(path) => self.request_open_file(path),
                 ToolbarAction::ClearRecent => {
                     self.config.recent_files.clear();
-                    self.push_toast("Cleared recent files", ToastLevel::Info);
+                    let msg = self.i18n.t("toast.cleared_recent").to_owned();
+                    self.push_toast(msg, ToastLevel::Info);
                 }
                 ToolbarAction::Save => {
                     self.save_current_or_prompt();
@@ -863,12 +940,11 @@ impl MyMdApp {
                     match shell_integration::register_file_associations() {
                         Ok(count) => {
                             self.file_assoc_registered = true;
-                            self.push_toast(
-                                format!(
-                                    "Registered \"Edit with MyMD\" & Open With for {count} file types"
-                                ),
-                                ToastLevel::Success,
-                            );
+                            let count_s = count.to_string();
+                            let msg = self
+                                .i18n
+                                .tf("toast.assoc_registered", &[("count", &count_s)]);
+                            self.push_toast(msg, ToastLevel::Success);
                         }
                         Err(err) => {
                             self.push_toast(err, ToastLevel::Error);
@@ -879,10 +955,8 @@ impl MyMdApp {
                     match shell_integration::unregister_file_associations() {
                         Ok(_) => {
                             self.file_assoc_registered = false;
-                            self.push_toast(
-                                "Removed MyMD file associations from Explorer",
-                                ToastLevel::Info,
-                            );
+                            let msg = self.i18n.t("toast.assoc_unregistered").to_owned();
+                            self.push_toast(msg, ToastLevel::Info);
                         }
                         Err(err) => {
                             self.push_toast(err, ToastLevel::Error);
@@ -927,6 +1001,19 @@ impl MyMdApp {
                     self.config.theme_id = target;
                     self.sync_theme_visuals(ctx);
                 }
+                ToolbarAction::SelectLocale(id) => {
+                    let resolved = self.locales.get(&id).id.clone();
+                    self.config.locale = resolved.clone();
+                    self.i18n = self.locales.build_i18n(&resolved);
+                    self.persist_config_if_changed(true);
+                    let name = self.i18n.native_name().to_owned();
+                    let msg = self.i18n.tf("toast.language_switched", &[("name", &name)]);
+                    self.push_toast(msg, ToastLevel::Success);
+                    ctx.request_repaint();
+                }
+                ToolbarAction::ImportLocale => self.import_locale_dialog(ctx),
+                ToolbarAction::ExportLocale => self.export_locale_dialog(),
+                ToolbarAction::ReloadLocales => self.reload_locales(ctx),
                 ToolbarAction::JumpToHeading { slug, byte_offset } => {
                     self.jump_to_heading(&slug, byte_offset);
                 }
@@ -934,6 +1021,95 @@ impl MyMdApp {
                 ToolbarAction::ZoomOut => self.config.zoom.zoom_out(),
                 ToolbarAction::ZoomReset => self.config.zoom.reset(),
             }
+        }
+    }
+
+    fn reload_locales(&mut self, ctx: &egui::Context) {
+        let (reg, warnings) = LocaleRegistry::load_default();
+        self.locales = reg;
+        for warning in warnings {
+            self.push_toast(warning, ToastLevel::Warning);
+        }
+        let resolved = self.locales.get(&self.config.locale).id.clone();
+        self.config.locale = resolved.clone();
+        self.i18n = self.locales.build_i18n(&resolved);
+        let count_s = self.locales.all().len().to_string();
+        let msg = self.i18n.tf("toast.locales_reloaded", &[("count", &count_s)]);
+        self.push_toast(msg, ToastLevel::Info);
+        ctx.request_repaint();
+    }
+
+    fn import_locale_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(self.i18n.t("dialog.filter_locale_toml"), &["toml"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                let err_s = err.to_string();
+                let msg = self.i18n.tf("toast.locale_read_error", &[("err", &err_s)]);
+                self.push_toast(msg, ToastLevel::Error);
+                return;
+            }
+        };
+
+        match self.locales.import_locale_toml(&raw, Some(path)) {
+            Ok(id) => {
+                if let Some(dir) = config::locales_dir() {
+                    if let Err(err) = self.locales.save_custom_locale_to_dir(&id, &raw, &dir) {
+                        self.push_toast(err, ToastLevel::Warning);
+                    }
+                }
+                self.config.locale = id.clone();
+                self.i18n = self.locales.build_i18n(&id);
+                self.persist_config_if_changed(true);
+                let name = self.i18n.native_name().to_owned();
+                let msg = self.i18n.tf("toast.locale_imported", &[("name", &name)]);
+                self.push_toast(msg, ToastLevel::Success);
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                self.push_toast(err, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn export_locale_dialog(&mut self) {
+        let locale_id = self.i18n.locale_id().to_owned();
+        let locale_name = self.i18n.native_name().to_owned();
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(self.i18n.t("dialog.filter_locale_toml"), &["toml"])
+            .set_file_name(format!("{locale_id}.toml"));
+        if let Some(dir) = config::locales_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            dialog = dialog.set_directory(&dir);
+        }
+
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+
+        match self.locales.export_locale_toml(&locale_id) {
+            Ok(toml_str) => match std::fs::write(&path, toml_str) {
+                Ok(()) => {
+                    let msg = self
+                        .i18n
+                        .tf("toast.locale_exported", &[("name", &locale_name)]);
+                    self.push_toast(msg, ToastLevel::Success);
+                }
+                Err(err) => {
+                    let err_s = err.to_string();
+                    let msg = self
+                        .i18n
+                        .tf("toast.locale_export_error", &[("err", &err_s)]);
+                    self.push_toast(msg, ToastLevel::Error);
+                }
+            },
+            Err(err) => self.push_toast(err, ToastLevel::Error),
         }
     }
 
@@ -947,7 +1123,7 @@ impl MyMdApp {
 
     fn import_theme_dialog(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Theme JSON", &["json"])
+            .add_filter(self.i18n.t("dialog.filter_theme_json"), &["json"])
             .pick_file()
         else {
             return;
@@ -956,7 +1132,9 @@ impl MyMdApp {
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) => {
-                self.push_toast(format!("Failed to read theme: {err}"), ToastLevel::Error);
+                let err_s = err.to_string();
+                let msg = self.i18n.tf("toast.theme_read_error", &[("err", &err_s)]);
+                self.push_toast(msg, ToastLevel::Error);
                 return;
             }
         };
@@ -973,7 +1151,8 @@ impl MyMdApp {
                 self.last_applied_theme_id.clear();
                 self.sync_theme_visuals(ctx);
                 self.persist_config_if_changed(true);
-                self.push_toast(format!("Imported theme \"{theme_name}\""), ToastLevel::Success);
+                let msg = self.i18n.tf("toast.theme_imported", &[("name", &theme_name)]);
+                self.push_toast(msg, ToastLevel::Success);
             }
             Err(err) => {
                 self.push_toast(err, ToastLevel::Error);
@@ -984,7 +1163,7 @@ impl MyMdApp {
     fn export_theme_dialog(&mut self) {
         let palette = self.active_palette.clone();
         let mut dialog = rfd::FileDialog::new()
-            .add_filter("Theme JSON", &["json"])
+            .add_filter(self.i18n.t("dialog.filter_theme_json"), &["json"])
             .set_file_name(format!("{}.json", palette.id));
         if let Some(dir) = config::themes_dir() {
             let _ = std::fs::create_dir_all(&dir);
@@ -998,13 +1177,15 @@ impl MyMdApp {
         match self.themes.export_theme_json(&palette.id) {
             Ok(json) => match std::fs::write(&path, json) {
                 Ok(()) => {
-                    self.push_toast(
-                        format!("Exported theme \"{}\"", palette.name),
-                        ToastLevel::Success,
-                    );
+                    let msg = self
+                        .i18n
+                        .tf("toast.theme_exported", &[("name", &palette.name)]);
+                    self.push_toast(msg, ToastLevel::Success);
                 }
                 Err(err) => {
-                    self.push_toast(format!("Failed to export theme: {err}"), ToastLevel::Error);
+                    let err_s = err.to_string();
+                    let msg = self.i18n.tf("toast.theme_export_error", &[("err", &err_s)]);
+                    self.push_toast(msg, ToastLevel::Error);
                 }
             },
             Err(err) => self.push_toast(err, ToastLevel::Error),
@@ -1034,11 +1215,13 @@ impl MyMdApp {
                 }
                 PreviewAction::CopyCode(code) => {
                     ctx.copy_text(code);
-                    self.push_toast("Copied code block to clipboard", ToastLevel::Success);
+                    let msg = self.i18n.t("toast.copied_code_block").to_owned();
+                    self.push_toast(msg, ToastLevel::Success);
                 }
                 PreviewAction::CopyText { label, text } => {
                     ctx.copy_text(text);
-                    self.push_toast(format!("Copied {label} to clipboard"), ToastLevel::Success);
+                    let msg = self.i18n.tf("toast.copied_item", &[("label", &label)]);
+                    self.push_toast(msg, ToastLevel::Success);
                 }
                 PreviewAction::SetViewMode(mode) => {
                     self.config.view_mode = mode;
@@ -1073,7 +1256,8 @@ impl MyMdApp {
                 }
                 StructuredPreviewAction::CopyText { label, text } => {
                     ctx.copy_text(text);
-                    self.push_toast(format!("Copied {label} to clipboard"), ToastLevel::Success);
+                    let msg = self.i18n.tf("toast.copied_item", &[("label", &label)]);
+                    self.push_toast(msg, ToastLevel::Success);
                 }
                 StructuredPreviewAction::SetStructuredViewMode(mode) => {
                     self.set_active_structured_mode(self.doc.file_type(), mode);
@@ -1132,7 +1316,7 @@ impl MyMdApp {
                     painter.text(
                         screen.center(),
                         Align2::CENTER_CENTER,
-                        "Drop Markdown, JSON, XML, CSV, or text file to open (or image into Markdown)",
+                        self.i18n.t("app.dnd_overlay"),
                         FontId::proportional(20.0),
                         Color32::WHITE,
                     );
@@ -1155,13 +1339,12 @@ impl MyMdApp {
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("image");
-                            self.push_toast(format!("Inserted image {name}"), ToastLevel::Success);
+                            let msg = self.i18n.tf("toast.inserted_image", &[("name", name)]);
+                            self.push_toast(msg, ToastLevel::Success);
                         }
                     } else {
-                        self.push_toast(
-                            "Image links can only be inserted into Markdown documents",
-                            ToastLevel::Warning,
-                        );
+                        let msg = self.i18n.t("toast.image_markdown_only").to_owned();
+                        self.push_toast(msg, ToastLevel::Warning);
                     }
                 }
                 DropAction::Unsupported { reason, .. } => {
@@ -1210,6 +1393,7 @@ impl MyMdApp {
                             self.csv_has_header,
                             &self.active_palette,
                             zoom,
+                            &self.i18n,
                         )
                     })
                     .inner
@@ -1262,6 +1446,7 @@ impl MyMdApp {
                             self.doc.base_dir(),
                             &self.active_palette,
                             zoom,
+                            &self.i18n,
                         )
                     })
                     .inner
@@ -1284,6 +1469,7 @@ impl MyMdApp {
             self.doc.base_dir(),
             &self.doc.content,
             self.cached_preview_selection.as_deref(),
+            &self.i18n,
             &mut pane_actions,
         );
 
@@ -1340,7 +1526,9 @@ impl eframe::App for MyMdApp {
                     file_type,
                     &self.config,
                     &self.themes,
+                    &self.locales,
                     &self.active_palette,
+                    &self.i18n,
                     self.doc.is_dirty(),
                     self.file_assoc_registered,
                     edit_caps,
@@ -1375,6 +1563,7 @@ impl eframe::App for MyMdApp {
                     &self.active_palette,
                     self.config.zoom,
                     structured_status,
+                    &self.i18n,
                 ));
             });
 
@@ -1392,9 +1581,12 @@ impl eframe::App for MyMdApp {
                 )
                 .show_separator_line(true)
                 .show(ui, |ui| {
-                    if let Some(act) =
-                        render_outline_panel(ui, &self.doc.headings, &self.active_palette)
-                    {
+                    if let Some(act) = render_outline_panel(
+                        ui,
+                        &self.doc.headings,
+                        &self.active_palette,
+                        &self.i18n,
+                    ) {
                         toolbar_actions.push(act);
                     }
                 });
@@ -1439,6 +1631,7 @@ impl eframe::App for MyMdApp {
                         &self.active_palette,
                         self.config.zoom,
                         self.config.show_line_numbers,
+                        &self.i18n,
                     );
                     if ed_out.changed {
                         self.doc.mark_modified();
@@ -1500,6 +1693,7 @@ impl eframe::App for MyMdApp {
                                     &self.active_palette,
                                     self.config.zoom,
                                     self.config.show_line_numbers,
+                                    &self.i18n,
                                 )
                             },
                         )
@@ -1643,6 +1837,7 @@ impl eframe::App for MyMdApp {
                 &pending,
                 &self.doc.display_title(),
                 &self.active_palette,
+                &self.i18n,
             ) {
                 match choice {
                     ModalAction::Save => {

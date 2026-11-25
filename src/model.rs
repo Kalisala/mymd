@@ -330,6 +330,14 @@ impl StructuredViewMode {
             Self::Table => "Table",
         }
     }
+
+    pub fn localized_label<'a>(self, i18n: &'a crate::i18n::I18n) -> &'a str {
+        match self {
+            Self::Tree => i18n.t("structured_mode.tree"),
+            Self::Diagram => i18n.t("structured_mode.diagram"),
+            Self::Table => i18n.t("structured_mode.table"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -363,6 +371,16 @@ impl CsvDelimiter {
         }
     }
 
+    pub fn localized_label<'a>(self, i18n: &'a crate::i18n::I18n) -> &'a str {
+        match self {
+            Self::Auto => i18n.t("csv_delimiter.auto"),
+            Self::Comma => i18n.t("csv_delimiter.comma"),
+            Self::Semicolon => i18n.t("csv_delimiter.semicolon"),
+            Self::Tab => i18n.t("csv_delimiter.tab"),
+            Self::Pipe => i18n.t("csv_delimiter.pipe"),
+        }
+    }
+
     pub fn short_label(self, detected: Option<u8>) -> String {
         match self {
             Self::Auto => match detected {
@@ -375,6 +393,25 @@ impl CsvDelimiter {
             Self::Comma => ",".to_owned(),
             Self::Semicolon => ";".to_owned(),
             Self::Tab => "Tab".to_owned(),
+            Self::Pipe => "|".to_owned(),
+        }
+    }
+
+    pub fn localized_short_label(self, detected: Option<u8>, i18n: &crate::i18n::I18n) -> String {
+        match self {
+            Self::Auto => match detected {
+                Some(b',') => i18n.tf("csv_delimiter.auto_detected", &[("delim", ",")]),
+                Some(b';') => i18n.tf("csv_delimiter.auto_detected", &[("delim", ";")]),
+                Some(b'\t') => i18n.tf(
+                    "csv_delimiter.auto_detected",
+                    &[("delim", i18n.t("csv_delimiter.tab_short"))],
+                ),
+                Some(b'|') => i18n.tf("csv_delimiter.auto_detected", &[("delim", "|")]),
+                _ => i18n.t("csv_delimiter.auto").to_owned(),
+            },
+            Self::Comma => ",".to_owned(),
+            Self::Semicolon => ";".to_owned(),
+            Self::Tab => i18n.t("csv_delimiter.tab_short").to_owned(),
             Self::Pipe => "|".to_owned(),
         }
     }
@@ -419,6 +456,16 @@ impl FileType {
             Self::Xml => "XML",
             Self::Csv => "CSV",
             Self::PlainText => "Plain Text",
+        }
+    }
+
+    pub fn localized_name<'a>(self, i18n: &'a crate::i18n::I18n) -> &'a str {
+        match self {
+            Self::Markdown => i18n.t("file_type.markdown"),
+            Self::Json => i18n.t("file_type.json"),
+            Self::Xml => i18n.t("file_type.xml"),
+            Self::Csv => i18n.t("file_type.csv"),
+            Self::PlainText => i18n.t("file_type.plain_text"),
         }
     }
 
@@ -472,6 +519,7 @@ impl FileType {
 #[serde(default)]
 pub struct AppConfig {
     pub theme_id: String,
+    pub locale: String,
     pub zoom: ZoomState,
     pub view_mode: ViewMode,
     pub scroll_sync: bool,
@@ -485,6 +533,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme_id: "one-dark".to_owned(),
+            locale: "en".to_owned(),
             zoom: ZoomState::default(),
             view_mode: ViewMode::Split,
             scroll_sync: true,

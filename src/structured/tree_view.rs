@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{StructuredMenuContext, TreeNode, ValueKind};
 use crate::structured::{
@@ -77,6 +78,7 @@ impl TreeViewState {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -85,11 +87,12 @@ impl TreeViewState {
         menu_ctx: StructuredMenuContext,
         palette: &ThemePalette,
         zoom: ZoomState,
+        i18n: &I18n,
     ) -> Vec<StructuredPreviewAction> {
         let mut actions = Vec::new();
         self.sync_document(root, doc_version);
 
-        self.render_toolbar(ui, palette, zoom);
+        self.render_toolbar(ui, palette, zoom, i18n);
 
         ui.add_space(zoom.scaled(4.0).round());
 
@@ -97,9 +100,9 @@ impl TreeViewState {
 
         if root.is_none() || self.flat_rows.is_empty() {
             let msg = if root.is_none() {
-                "No tree structure available."
+                i18n.t("tree.empty_no_tree")
             } else {
-                "No matching nodes."
+                i18n.t("tree.empty_no_matches")
             };
             let has_filter = !self.search_query.is_empty();
             let mut clear_filter = false;
@@ -114,11 +117,11 @@ impl TreeViewState {
                 .response;
             resp.container_context_menu(|ui| {
                 ui.set_min_width(195.0);
-                if has_filter && ui.button("Clear Filter").clicked() {
+                if has_filter && ui.button(i18n.t("tree.clear_filter_menu")).clicked() {
                     clear_filter = true;
                     ui.close();
                 }
-                render_structured_common_menu_items(ui, menu_ctx, has_filter, &mut actions);
+                render_structured_common_menu_items(ui, menu_ctx, has_filter, i18n, &mut actions);
             });
             if clear_filter {
                 self.search_query.clear();
@@ -161,6 +164,7 @@ impl TreeViewState {
                     menu_ctx,
                     palette,
                     zoom,
+                    i18n,
                     &mut tree_cmd,
                     &mut new_selected,
                     &mut actions,
@@ -172,19 +176,19 @@ impl TreeViewState {
                     ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), rem_h), Sense::click());
                 bg_resp.context_menu(|ui| {
                     ui.set_min_width(195.0);
-                    if ui.button("Expand All").clicked() {
+                    if ui.button(i18n.t("tree.expand_all")).clicked() {
                         tree_cmd = Some(TreeUiCmd::ExpandAll);
                         ui.close();
                     }
-                    if ui.button("Collapse All").clicked() {
+                    if ui.button(i18n.t("tree.collapse_all")).clicked() {
                         tree_cmd = Some(TreeUiCmd::CollapseAll);
                         ui.close();
                     }
-                    if has_filter && ui.button("Clear Filter").clicked() {
+                    if has_filter && ui.button(i18n.t("tree.clear_filter_menu")).clicked() {
                         tree_cmd = Some(TreeUiCmd::ClearFilter);
                         ui.close();
                     }
-                    render_structured_common_menu_items(ui, menu_ctx, true, &mut actions);
+                    render_structured_common_menu_items(ui, menu_ctx, true, i18n, &mut actions);
                 });
             }
         });
@@ -289,7 +293,13 @@ impl TreeViewState {
         }
     }
 
-    fn render_toolbar(&mut self, ui: &mut egui::Ui, palette: &ThemePalette, zoom: ZoomState) {
+    fn render_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ThemePalette,
+        zoom: ZoomState,
+        i18n: &I18n,
+    ) {
         let bar_bg = palette.ui.bg_toolbar.to_color32();
         let border = palette.ui.border.to_color32();
         let pad_x = zoom.scaled(8.0).round() as i8;
@@ -309,11 +319,11 @@ impl TreeViewState {
                 let search_w = (ui.available_width() * 0.42).clamp(110.0, zoom.scaled(220.0));
 
                 let search_edit = egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Filter nodes…")
+                    .hint_text(i18n.t("tree.filter_hint"))
                     .font(FontId::new(font_sz, FontFamily::Proportional))
                     .desired_width(search_w);
                 let search_resp = ui.add(search_edit);
-                render_filter_text_edit_context_menu(&search_resp, &mut self.search_query);
+                render_filter_text_edit_context_menu(&search_resp, &mut self.search_query, i18n);
 
                 if !self.search_query.is_empty() {
                     if ui
@@ -327,7 +337,7 @@ impl TreeViewState {
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(4)),
                         )
-                        .on_hover_text("Clear filter")
+                        .on_hover_text(i18n.t("tree.clear_filter"))
                         .clicked()
                     {
                         self.search_query.clear();
@@ -336,6 +346,7 @@ impl TreeViewState {
                     // Show accurate count immediately even before scroll rendering.
                     let match_pill_bg =
                         blend_color(palette.ui.bg_elevated.to_color32(), palette.ui.accent.to_color32(), 0.18);
+                    let count_str = self.match_count.to_string();
                     egui::Frame::NONE
                         .fill(match_pill_bg)
                         .stroke(Stroke::new(1.0, palette.ui.accent.to_color32()))
@@ -343,7 +354,7 @@ impl TreeViewState {
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new(format!("{} matches", self.match_count))
+                                RichText::new(i18n.tf("tree.matches_count", &[("count", &count_str)]))
                                     .size(scaled_font(zoom, 11.0))
                                     .color(palette.ui.text_primary.to_color32()),
                             );
@@ -353,7 +364,7 @@ impl TreeViewState {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let btn_font = scaled_font(zoom, 11.5);
                     let collapse_btn = egui::Button::new(
-                        RichText::new("Collapse All")
+                        RichText::new(i18n.t("tree.collapse_all"))
                             .size(btn_font)
                             .color(palette.ui.text_primary.to_color32()),
                     )
@@ -366,7 +377,7 @@ impl TreeViewState {
                     }
 
                     let expand_btn = egui::Button::new(
-                        RichText::new("Expand All")
+                        RichText::new(i18n.t("tree.expand_all"))
                             .size(btn_font)
                             .color(palette.ui.text_primary.to_color32()),
                     )
@@ -555,6 +566,7 @@ fn render_tree_row(
     menu_ctx: StructuredMenuContext,
     palette: &ThemePalette,
     zoom: ZoomState,
+    i18n: &I18n,
     tree_cmd: &mut Option<TreeUiCmd>,
     new_selected: &mut Option<usize>,
     actions: &mut Vec<StructuredPreviewAction>,
@@ -657,8 +669,23 @@ fn render_tree_row(
     if hovered {
         let btn_h = (row_h - zoom.scaled(6.0)).max(14.0);
         let btn_font = scaled_font(zoom, 10.5);
-        let val_w = zoom.scaled(32.0).round();
-        let path_w = zoom.scaled(38.0).round();
+        let path_label = i18n.t("tree.btn_path");
+        let val_label = i18n.t("tree.btn_val");
+        let measure_btn_w = |text: &str, min_base: f32| -> f32 {
+            let tw = ui
+                .fonts_mut(|f| {
+                    f.layout_no_wrap(
+                        text.to_owned(),
+                        FontId::new(btn_font, FontFamily::Proportional),
+                        Color32::WHITE,
+                    )
+                })
+                .size()
+                .x;
+            (tw + zoom.scaled(12.0)).max(zoom.scaled(min_base)).ceil()
+        };
+        let val_w = measure_btn_w(val_label, 32.0);
+        let path_w = measure_btn_w(path_label, 38.0);
         let gap = zoom.scaled(4.0).round();
         let pad_r = zoom.scaled(6.0).round();
 
@@ -671,16 +698,16 @@ fn render_tree_row(
             Vec2::new(path_w, btn_h),
         );
 
-        if paint_mini_button(ui, path_rect, "Path", btn_font, palette, ("tree_path", row.id)) {
+        if paint_mini_button(ui, path_rect, path_label, btn_font, palette, ("tree_path", row.id)) {
             actions.push(StructuredPreviewAction::CopyText {
-                label: "path".to_owned(),
+                label: i18n.t("tree.label_path").to_owned(),
                 text: row.path.clone(),
             });
             copy_btn_clicked = true;
         }
-        if paint_mini_button(ui, val_rect, "Val", btn_font, palette, ("tree_val", row.id)) {
+        if paint_mini_button(ui, val_rect, val_label, btn_font, palette, ("tree_val", row.id)) {
             actions.push(StructuredPreviewAction::CopyText {
-                label: "value".to_owned(),
+                label: i18n.t("tree.label_value").to_owned(),
                 text: row.copy_value.clone(),
             });
             copy_btn_clicked = true;
@@ -814,65 +841,65 @@ fn render_tree_row(
 
     row_resp.context_menu(|ui| {
         ui.set_min_width(195.0);
-        if ui.button("Copy Value").clicked() {
+        if ui.button(i18n.t("tree.copy_value")).clicked() {
             actions.push(StructuredPreviewAction::CopyText {
-                label: "value".to_owned(),
+                label: i18n.t("tree.label_value").to_owned(),
                 text: row.copy_value.clone(),
             });
             ui.close();
         }
-        if ui.button("Copy Path").clicked() {
+        if ui.button(i18n.t("tree.copy_path")).clicked() {
             actions.push(StructuredPreviewAction::CopyText {
-                label: "path".to_owned(),
+                label: i18n.t("tree.label_path").to_owned(),
                 text: row.path.clone(),
             });
             ui.close();
         }
-        if ui.button("Copy Key / Label").clicked() {
+        if ui.button(i18n.t("tree.copy_key_label")).clicked() {
             actions.push(StructuredPreviewAction::CopyText {
-                label: "label".to_owned(),
+                label: i18n.t("tree.label_key").to_owned(),
                 text: row.display_label.clone(),
             });
             ui.close();
         }
-        if ui.button("Jump to Source").clicked() {
+        if ui.button(i18n.t("tree.jump_to_source")).clicked() {
             actions.push(StructuredPreviewAction::JumpToByte(row.byte_offset));
             ui.close();
         }
         if row.has_children {
             ui.separator();
             let toggle_label = if row.is_expanded {
-                "Collapse Node"
+                i18n.t("tree.collapse_node")
             } else {
-                "Expand Node"
+                i18n.t("tree.expand_node")
             };
             if ui.button(toggle_label).clicked() {
                 *tree_cmd = Some(TreeUiCmd::ToggleNode(row.id));
                 ui.close();
             }
-            if ui.button("Expand Subtree").clicked() {
+            if ui.button(i18n.t("tree.expand_subtree")).clicked() {
                 *tree_cmd = Some(TreeUiCmd::ExpandSubtree(row.id));
                 ui.close();
             }
-            if ui.button("Collapse Subtree").clicked() {
+            if ui.button(i18n.t("tree.collapse_subtree")).clicked() {
                 *tree_cmd = Some(TreeUiCmd::CollapseSubtree(row.id));
                 ui.close();
             }
         }
         ui.separator();
-        if ui.button("Expand All").clicked() {
+        if ui.button(i18n.t("tree.expand_all")).clicked() {
             *tree_cmd = Some(TreeUiCmd::ExpandAll);
             ui.close();
         }
-        if ui.button("Collapse All").clicked() {
+        if ui.button(i18n.t("tree.collapse_all")).clicked() {
             *tree_cmd = Some(TreeUiCmd::CollapseAll);
             ui.close();
         }
-        if has_filter && ui.button("Clear Filter").clicked() {
+        if has_filter && ui.button(i18n.t("tree.clear_filter_menu")).clicked() {
             *tree_cmd = Some(TreeUiCmd::ClearFilter);
             ui.close();
         }
-        render_structured_common_menu_items(ui, menu_ctx, true, actions);
+        render_structured_common_menu_items(ui, menu_ctx, true, i18n, actions);
     });
 }
 
@@ -1051,8 +1078,9 @@ mod tests {
             csv_delimiter: crate::model::CsvDelimiter::Auto,
             csv_has_header: true,
         };
+        let i18n = I18n::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, Some(&root), 1, menu_ctx, &palette, ZoomState::default());
+            let actions = state.show(ui, Some(&root), 1, menu_ctx, &palette, ZoomState::default(), &i18n);
             assert!(actions.is_empty());
         });
         assert!(!output.shapes.is_empty());

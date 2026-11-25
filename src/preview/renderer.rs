@@ -7,6 +7,7 @@ use std::path::Path;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Sense, Stroke, Vec2};
 
+use crate::i18n::I18n;
 use crate::model::{path_to_file_uri, PreviewAction, ThemeMode, ThemePalette, ZoomState};
 use crate::preview::ast::{Alignment, Block, CalloutKind, Inline, ListItem};
 use crate::preview::syntax::SyntaxHighlighter;
@@ -72,6 +73,7 @@ pub fn resolve_image_uri(url: &str, base_dir: Option<&Path>) -> String {
 pub(crate) struct RenderContext<'a> {
     pub base_dir: Option<&'a Path>,
     pub palette: &'a ThemePalette,
+    pub i18n: &'a I18n,
     pub zoom: ZoomState,
     pub syntax: &'a mut SyntaxHighlighter,
     pub heading_offsets: &'a mut HashMap<String, f32>,
@@ -424,7 +426,7 @@ fn render_blockquote(
             ui.set_min_width(ui.available_width());
             if let Some(kind) = callout {
                 ui.label(
-                    egui::RichText::new(kind.label())
+                    egui::RichText::new(kind.localized_label(ctx.i18n))
                         .size(scaled_font(ctx.zoom, 14.0))
                         .color(accent_color)
                         .strong(),
@@ -483,7 +485,7 @@ fn render_code_block(
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let copy_btn = ui.add(
                         egui::Button::new(
-                            egui::RichText::new("Copy")
+                            egui::RichText::new(ctx.i18n.t("preview.copy_button"))
                                 .size(scaled_font(ctx.zoom, 12.0))
                                 .color(ctx.palette.ui.text_primary.to_color32()),
                         )

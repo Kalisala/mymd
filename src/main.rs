@@ -18,11 +18,14 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
+    let startup_cfg = mymd::config::load_config();
+    let (startup_locales, _) = mymd::i18n::LocaleRegistry::load_default();
+    let startup_i18n = startup_locales.build_i18n(&startup_cfg.locale);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([720.0, 480.0])
-        .with_title("MyMD — Markdown Editor")
+        .with_title(startup_i18n.t("app.window_title"))
         .with_drag_and_drop(true);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

@@ -3,6 +3,7 @@ use egui::{
     Modifiers, Order, Rect, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2,
 };
 
+use crate::i18n::I18n;
 use crate::model::{CompletionKind, CompletionResult, ThemePalette};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,6 +64,7 @@ pub fn popup_layer_id(id: Id) -> LayerId {
 /// Render the caret-anchored IntelliSense completion popup.
 ///
 /// Returns `Some(accepted_idx)` if the user clicked on a completion row.
+#[allow(clippy::too_many_arguments)]
 pub fn show_completion_popup(
     ctx: &egui::Context,
     popup_id: Id,
@@ -71,6 +73,7 @@ pub fn show_completion_popup(
     selected_idx: &mut usize,
     scroll_to_selected: bool,
     palette: &ThemePalette,
+    i18n: &I18n,
 ) -> Option<usize> {
     if result.items.is_empty() {
         return None;
@@ -132,6 +135,7 @@ pub fn show_completion_popup(
                                 item,
                                 is_selected,
                                 palette,
+                                i18n,
                             );
 
                             if is_selected && scroll_to_selected {
@@ -151,15 +155,15 @@ pub fn show_completion_popup(
     accepted_idx
 }
 
-fn kind_badge(kind: CompletionKind, palette: &ThemePalette) -> (&'static str, Color32) {
+fn kind_badge<'a>(kind: CompletionKind, palette: &ThemePalette, i18n: &'a I18n) -> (&'a str, Color32) {
     match kind {
-        CompletionKind::Snippet => ("Snippet", palette.popup.badge_snippet.to_color32()),
-        CompletionKind::Heading => ("Heading", palette.popup.badge_heading.to_color32()),
-        CompletionKind::Language => ("Lang", palette.popup.badge_lang.to_color32()),
-        CompletionKind::Path => ("Path", palette.popup.badge_path.to_color32()),
-        CompletionKind::Emoji => ("Emoji", palette.popup.badge_emoji.to_color32()),
-        CompletionKind::Syntax => ("Syntax", palette.popup.badge_syntax.to_color32()),
-        CompletionKind::Footnote => ("Footnote", palette.popup.badge_syntax.to_color32()),
+        CompletionKind::Snippet => (i18n.t("popup.badge_snippet"), palette.popup.badge_snippet.to_color32()),
+        CompletionKind::Heading => (i18n.t("popup.badge_heading"), palette.popup.badge_heading.to_color32()),
+        CompletionKind::Language => (i18n.t("popup.badge_language"), palette.popup.badge_lang.to_color32()),
+        CompletionKind::Path => (i18n.t("popup.badge_path"), palette.popup.badge_path.to_color32()),
+        CompletionKind::Emoji => (i18n.t("popup.badge_emoji"), palette.popup.badge_emoji.to_color32()),
+        CompletionKind::Syntax => (i18n.t("popup.badge_syntax"), palette.popup.badge_syntax.to_color32()),
+        CompletionKind::Footnote => (i18n.t("popup.badge_footnote"), palette.popup.badge_syntax.to_color32()),
     }
 }
 
@@ -168,6 +172,7 @@ fn draw_completion_row(
     item: &crate::model::CompletionItem,
     is_selected: bool,
     palette: &ThemePalette,
+    i18n: &I18n,
 ) -> egui::Response {
     let row_height = 26.0;
     let desired_size = vec2(ui.available_width(), row_height);
@@ -188,7 +193,7 @@ fn draw_completion_row(
             );
         }
 
-        let (badge_text, badge_color) = kind_badge(item.kind, palette);
+        let (badge_text, badge_color) = kind_badge(item.kind, palette, i18n);
         let content_rect = rect.shrink2(vec2(6.0, 2.0));
 
         ui.scope_builder(

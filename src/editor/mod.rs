@@ -12,6 +12,7 @@ use egui::{
     Button, CornerRadius, EventFilter, FontId, Rect, ScrollArea, SurrenderFocusOn, pos2, vec2,
 };
 
+use crate::i18n::I18n;
 use crate::intellisense::{apply_completion, compute_completions};
 use crate::model::{
     CompletionItem, CompletionRequest, CompletionResult, CsvDelimiter, DataToolAction, EditAction,
@@ -28,18 +29,19 @@ pub enum EditorContextAction {
     DataTool(DataToolAction),
 }
 
-pub fn reveal_in_preview_label(
+pub fn reveal_in_preview_label<'a>(
     file_type: FileType,
     structured_mode: StructuredViewMode,
-) -> &'static str {
+    i18n: &'a I18n,
+) -> &'a str {
     match file_type {
-        FileType::Markdown => "Reveal in Preview",
+        FileType::Markdown => i18n.t("edit_menu.reveal_in_preview"),
         FileType::Json | FileType::Xml | FileType::Csv => match structured_mode {
-            StructuredViewMode::Tree => "Reveal in Tree",
-            StructuredViewMode::Diagram => "Reveal in Diagram",
-            StructuredViewMode::Table => "Reveal in Table",
+            StructuredViewMode::Tree => i18n.t("edit_menu.reveal_in_tree"),
+            StructuredViewMode::Diagram => i18n.t("edit_menu.reveal_in_diagram"),
+            StructuredViewMode::Table => i18n.t("edit_menu.reveal_in_table"),
         },
-        FileType::PlainText => "Reveal in Preview",
+        FileType::PlainText => i18n.t("edit_menu.reveal_in_preview"),
     }
 }
 
@@ -401,6 +403,7 @@ impl EditorState {
         palette: &ThemePalette,
         zoom: ZoomState,
         show_line_numbers: bool,
+        i18n: &I18n,
     ) -> EditorOutput {
         self.show_for_file_type(
             ui,
@@ -413,6 +416,7 @@ impl EditorState {
             palette,
             zoom,
             show_line_numbers,
+            i18n,
         )
     }
 
@@ -429,6 +433,7 @@ impl EditorState {
         palette: &ThemePalette,
         zoom: ZoomState,
         show_line_numbers: bool,
+        i18n: &I18n,
     ) -> EditorOutput {
         let mut changed = false;
         let editor_id = Self::editor_id();
@@ -795,6 +800,7 @@ impl EditorState {
                 can_redo,
                 has_sel,
                 has_text,
+                i18n,
                 &mut context_actions,
             );
         });
@@ -875,6 +881,7 @@ impl EditorState {
                     &mut self.selected_idx,
                     self.scroll_popup_to_selected,
                     palette,
+                    i18n,
                 ) {
                     if let Some(item) = result.items.get(clicked_idx) {
                         self.accept_completion_item(text, item);
@@ -1220,19 +1227,20 @@ fn render_editor_context_menu(
     can_redo: bool,
     has_sel: bool,
     has_text: bool,
+    i18n: &I18n,
     actions: &mut Vec<EditorContextAction>,
 ) {
     ui.set_min_width(215.0);
 
     if ui
-        .add_enabled(can_undo, Button::new("Undo").shortcut_text("Ctrl+Z"))
+        .add_enabled(can_undo, Button::new(i18n.t("edit_menu.undo")).shortcut_text("Ctrl+Z"))
         .clicked()
     {
         actions.push(EditorContextAction::Edit(EditAction::Undo));
         ui.close();
     }
     if ui
-        .add_enabled(can_redo, Button::new("Redo").shortcut_text("Ctrl+Y"))
+        .add_enabled(can_redo, Button::new(i18n.t("edit_menu.redo")).shortcut_text("Ctrl+Y"))
         .clicked()
     {
         actions.push(EditorContextAction::Edit(EditAction::Redo));
@@ -1242,25 +1250,28 @@ fn render_editor_context_menu(
     ui.separator();
 
     if ui
-        .add_enabled(has_sel, Button::new("Cut").shortcut_text("Ctrl+X"))
+        .add_enabled(has_sel, Button::new(i18n.t("edit_menu.cut")).shortcut_text("Ctrl+X"))
         .clicked()
     {
         actions.push(EditorContextAction::Edit(EditAction::Cut));
         ui.close();
     }
     if ui
-        .add_enabled(has_sel, Button::new("Copy").shortcut_text("Ctrl+C"))
+        .add_enabled(has_sel, Button::new(i18n.t("edit_menu.copy")).shortcut_text("Ctrl+C"))
         .clicked()
     {
         actions.push(EditorContextAction::Edit(EditAction::Copy));
         ui.close();
     }
-    if ui.add(Button::new("Paste").shortcut_text("Ctrl+V")).clicked() {
+    if ui
+        .add(Button::new(i18n.t("edit_menu.paste")).shortcut_text("Ctrl+V"))
+        .clicked()
+    {
         actions.push(EditorContextAction::Edit(EditAction::Paste));
         ui.close();
     }
     if ui
-        .add_enabled(has_sel, Button::new("Delete").shortcut_text("Del"))
+        .add_enabled(has_sel, Button::new(i18n.t("edit_menu.delete")).shortcut_text("Del"))
         .clicked()
     {
         actions.push(EditorContextAction::Edit(EditAction::Delete));
@@ -1270,7 +1281,10 @@ fn render_editor_context_menu(
     ui.separator();
 
     if ui
-        .add_enabled(has_text, Button::new("Select All").shortcut_text("Ctrl+A"))
+        .add_enabled(
+            has_text,
+            Button::new(i18n.t("edit_menu.select_all")).shortcut_text("Ctrl+A"),
+        )
         .clicked()
     {
         actions.push(EditorContextAction::Edit(EditAction::SelectAll));
@@ -1279,7 +1293,7 @@ fn render_editor_context_menu(
 
     if file_type.supports_preview() {
         ui.separator();
-        let label = reveal_in_preview_label(file_type, structured_mode);
+        let label = reveal_in_preview_label(file_type, structured_mode, i18n);
         if ui
             .add(Button::new(label).shortcut_text("Ctrl+Shift+R"))
             .clicked()
@@ -1292,19 +1306,20 @@ fn render_editor_context_menu(
     match file_type {
         FileType::Markdown => {
             ui.separator();
-            ui.menu_button("Format", |ui| {
+            ui.menu_button(i18n.t("edit_menu.format"), |ui| {
                 ui.set_min_width(185.0);
-                for (label, shortcut, act) in [
-                    ("Bold", Some("Ctrl+B"), FormatAction::Bold),
-                    ("Italic", Some("Ctrl+I"), FormatAction::Italic),
-                    ("Strikethrough", None, FormatAction::Strikethrough),
-                    ("Inline Code", None, FormatAction::InlineCode),
-                    ("Heading 1", None, FormatAction::Heading(1)),
-                    ("Heading 2", None, FormatAction::Heading(2)),
-                    ("Heading 3", None, FormatAction::Heading(3)),
-                    ("Blockquote", None, FormatAction::Blockquote),
-                    ("Code Block", None, FormatAction::CodeBlock),
+                for (key, shortcut, act) in [
+                    ("edit_menu.bold", Some("Ctrl+B"), FormatAction::Bold),
+                    ("edit_menu.italic", Some("Ctrl+I"), FormatAction::Italic),
+                    ("edit_menu.strikethrough", None, FormatAction::Strikethrough),
+                    ("edit_menu.inline_code", None, FormatAction::InlineCode),
+                    ("edit_menu.heading_1", None, FormatAction::Heading(1)),
+                    ("edit_menu.heading_2", None, FormatAction::Heading(2)),
+                    ("edit_menu.heading_3", None, FormatAction::Heading(3)),
+                    ("edit_menu.blockquote", None, FormatAction::Blockquote),
+                    ("edit_menu.code_block", None, FormatAction::CodeBlock),
                 ] {
+                    let label = i18n.t(key);
                     let btn = if let Some(sc) = shortcut {
                         Button::new(label).shortcut_text(sc)
                     } else {
@@ -1316,17 +1331,18 @@ fn render_editor_context_menu(
                     }
                 }
             });
-            ui.menu_button("Insert", |ui| {
+            ui.menu_button(i18n.t("edit_menu.insert"), |ui| {
                 ui.set_min_width(185.0);
-                for (label, shortcut, act) in [
-                    ("Link", Some("Ctrl+K"), FormatAction::Link),
-                    ("Image", None, FormatAction::Image),
-                    ("Bullet List", None, FormatAction::BulletList),
-                    ("Numbered List", None, FormatAction::NumberedList),
-                    ("Task List", None, FormatAction::TaskList),
-                    ("Table", None, FormatAction::Table),
-                    ("Horizontal Rule", None, FormatAction::HorizontalRule),
+                for (key, shortcut, act) in [
+                    ("edit_menu.link", Some("Ctrl+K"), FormatAction::Link),
+                    ("edit_menu.image", None, FormatAction::Image),
+                    ("edit_menu.bullet_list", None, FormatAction::BulletList),
+                    ("edit_menu.numbered_list", None, FormatAction::NumberedList),
+                    ("edit_menu.task_list", None, FormatAction::TaskList),
+                    ("edit_menu.table", None, FormatAction::Table),
+                    ("edit_menu.horizontal_rule", None, FormatAction::HorizontalRule),
                 ] {
+                    let label = i18n.t(key);
                     let btn = if let Some(sc) = shortcut {
                         Button::new(label).shortcut_text(sc)
                     } else {
@@ -1339,7 +1355,10 @@ fn render_editor_context_menu(
                 }
             });
             if ui
-                .add(Button::new("Trigger Completions").shortcut_text("Ctrl+Space"))
+                .add(
+                    Button::new(i18n.t("edit_menu.trigger_completions"))
+                        .shortcut_text("Ctrl+Space"),
+                )
                 .clicked()
             {
                 actions.push(EditorContextAction::Edit(EditAction::TriggerCompletions));
@@ -1349,24 +1368,27 @@ fn render_editor_context_menu(
         FileType::Json | FileType::Xml => {
             ui.separator();
             if ui
-                .add(Button::new("Format / Pretty-Print").shortcut_text("Ctrl+Shift+F"))
+                .add(
+                    Button::new(i18n.t("edit_menu.format_pretty"))
+                        .shortcut_text("Ctrl+Shift+F"),
+                )
                 .clicked()
             {
                 actions.push(EditorContextAction::DataTool(DataToolAction::PrettyPrint));
                 ui.close();
             }
-            if ui.button("Minify").clicked() {
+            if ui.button(i18n.t("edit_menu.minify")).clicked() {
                 actions.push(EditorContextAction::DataTool(DataToolAction::Minify));
                 ui.close();
             }
-            if ui.button("Validate").clicked() {
+            if ui.button(i18n.t("edit_menu.validate")).clicked() {
                 actions.push(EditorContextAction::DataTool(DataToolAction::Validate));
                 ui.close();
             }
         }
         FileType::Csv => {
             ui.separator();
-            if ui.button("Validate CSV").clicked() {
+            if ui.button(i18n.t("edit_menu.validate_csv")).clicked() {
                 actions.push(EditorContextAction::DataTool(DataToolAction::Validate));
                 ui.close();
             }
@@ -1745,6 +1767,7 @@ mod tests {
         let mut text = String::from("{\"k\": \"v\"}");
         let ctx = egui::Context::default();
 
+        let i18n = I18n::default();
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
             ed.show_for_file_type(
                 ui,
@@ -1757,6 +1780,7 @@ mod tests {
                 &palette,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
         });
         out1.textures_delta.clear();
@@ -1779,6 +1803,7 @@ mod tests {
                 &palette,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
         });
         out2.textures_delta.clear();
@@ -1798,6 +1823,7 @@ mod tests {
                 &palette,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
         });
         out3.textures_delta.clear();
@@ -1816,6 +1842,7 @@ mod tests {
         let mut text = String::from("{\n  \"hello\": \"world\",\n  \"count\": 42\n}");
         let ctx = egui::Context::default();
 
+        let i18n = I18n::default();
         // Frame 1: Dark mode initializes Dark GlyphAtlas.
         crate::theme::apply_egui_visuals(&ctx, &dark);
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1830,6 +1857,7 @@ mod tests {
                 &dark,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
         });
         out1.textures_delta.clear();
@@ -1850,6 +1878,7 @@ mod tests {
                 &light,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
             let job = (*ed.cached_layout_job.as_ref().unwrap().job).clone();
             galley_frame2 = Some(ui.fonts_mut(|f| f.layout_job(job)));
@@ -1874,6 +1903,7 @@ mod tests {
                 &light,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
             let job = (*ed.cached_layout_job.as_ref().unwrap().job).clone();
             galley_frame3 = Some(ui.fonts_mut(|f| f.layout_job(job)));
@@ -1899,6 +1929,7 @@ mod tests {
                 &light,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
             let job = (*ed.cached_layout_job.as_ref().unwrap().job).clone();
             galley_frame4 = Some(ui.fonts_mut(|f| f.layout_job(job)));
@@ -1939,20 +1970,21 @@ mod tests {
         assert!(ed.undo(&ctx, &mut text));
         assert_eq!(text, "Hello 世界");
 
+        let i18n = I18n::default();
         assert_eq!(
-            reveal_in_preview_label(FileType::Markdown, StructuredViewMode::Tree),
+            reveal_in_preview_label(FileType::Markdown, StructuredViewMode::Tree, &i18n),
             "Reveal in Preview"
         );
         assert_eq!(
-            reveal_in_preview_label(FileType::Json, StructuredViewMode::Diagram),
+            reveal_in_preview_label(FileType::Json, StructuredViewMode::Diagram, &i18n),
             "Reveal in Diagram"
         );
         assert_eq!(
-            reveal_in_preview_label(FileType::Csv, StructuredViewMode::Table),
+            reveal_in_preview_label(FileType::Csv, StructuredViewMode::Table, &i18n),
             "Reveal in Table"
         );
         assert_eq!(
-            reveal_in_preview_label(FileType::Xml, StructuredViewMode::Tree),
+            reveal_in_preview_label(FileType::Xml, StructuredViewMode::Tree, &i18n),
             "Reveal in Tree"
         );
     }
@@ -1960,6 +1992,7 @@ mod tests {
     #[test]
     fn jump_to_byte_actually_scrolls_editor_scroll_area_and_moves_cursor() {
         let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
         let mut ed = EditorState::new();
         let mut text = (1..=120)
             .map(|i| format!("Line {i:03}: some markdown content here"))
@@ -1986,6 +2019,7 @@ mod tests {
                 &palette,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
             assert!(res.scroll_offset_y < 1.0);
         });
@@ -2007,6 +2041,7 @@ mod tests {
                 &palette,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
             assert_eq!(res.line_col.0, 100);
             assert!(res.scroll_jumped);
@@ -2028,6 +2063,7 @@ mod tests {
                 &palette,
                 ZoomState::default(),
                 true,
+                &i18n,
             );
             final_scroll_y = res.scroll_offset_y;
             final_line = res.line_col.0;
@@ -2043,6 +2079,7 @@ mod tests {
     #[test]
     fn secondary_click_in_editor_preserves_active_selection() {
         let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
         let mut ed = EditorState::new();
         let mut text = String::from("Select this phrase and right click it.");
         let ctx = egui::Context::default();
@@ -2074,6 +2111,7 @@ mod tests {
                     &palette,
                     ZoomState::default(),
                     true,
+                    &i18n,
                 );
             },
         );
@@ -2107,6 +2145,7 @@ mod tests {
                     &palette,
                     ZoomState::default(),
                     true,
+                    &i18n,
                 );
             },
         );
@@ -2141,6 +2180,7 @@ mod tests {
                     &palette,
                     ZoomState::default(),
                     true,
+                    &i18n,
                 );
             },
         );

@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use egui::{Align2, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{StructuredMenuContext, TableColumn, TableDataset};
 use crate::structured::{
@@ -118,6 +119,7 @@ impl TableViewState {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -126,6 +128,7 @@ impl TableViewState {
         menu_ctx: StructuredMenuContext,
         palette: &ThemePalette,
         zoom: ZoomState,
+        i18n: &I18n,
     ) -> Vec<StructuredPreviewAction> {
         let mut actions = Vec::new();
 
@@ -153,7 +156,7 @@ impl TableViewState {
             let resp = ui
                 .centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("No tabular datasets in this document.")
+                        RichText::new(i18n.t("table.empty_no_datasets"))
                             .size(scaled_font(zoom, 13.0))
                             .color(palette.ui.text_muted.to_color32()),
                     );
@@ -161,7 +164,7 @@ impl TableViewState {
                 .response;
             resp.container_context_menu(|ui| {
                 ui.set_min_width(195.0);
-                render_structured_common_menu_items(ui, menu_ctx, false, &mut actions);
+                render_structured_common_menu_items(ui, menu_ctx, false, i18n, &mut actions);
             });
             return actions;
         }
@@ -175,7 +178,7 @@ impl TableViewState {
         let visible_rows = self.filtered_sorted_indices.len();
 
         let prev_dataset = self.selected_dataset_idx;
-        self.render_subheader(ui, tables, visible_rows, total_rows, palette, zoom);
+        self.render_subheader(ui, tables, visible_rows, total_rows, palette, zoom, i18n);
         if self.selected_dataset_idx != prev_dataset {
             self.sort_col = None;
             self.base_widths_key = None;
@@ -195,7 +198,7 @@ impl TableViewState {
             let resp = ui
                 .centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("Selected dataset has no columns.")
+                        RichText::new(i18n.t("table.empty_no_columns"))
                             .size(scaled_font(zoom, 13.0))
                             .color(palette.ui.text_muted.to_color32()),
                     );
@@ -203,7 +206,7 @@ impl TableViewState {
                 .response;
             resp.container_context_menu(|ui| {
                 ui.set_min_width(195.0);
-                render_structured_common_menu_items(ui, menu_ctx, false, &mut actions);
+                render_structured_common_menu_items(ui, menu_ctx, false, i18n, &mut actions);
             });
             return actions;
         }
@@ -275,6 +278,7 @@ impl TableViewState {
                 menu_ctx,
                 palette,
                 zoom,
+                i18n,
                 &mut clicked_sort_col,
                 &mut table_cmd,
                 &mut actions,
@@ -322,6 +326,7 @@ impl TableViewState {
                         menu_ctx,
                         palette,
                         zoom,
+                        i18n,
                         &mut table_cmd,
                         &mut new_highlight,
                         &mut actions,
@@ -333,22 +338,22 @@ impl TableViewState {
                         ui.allocate_exact_size(Vec2::new(table_w, rem_h), Sense::click());
                     bg_resp.context_menu(|ui| {
                         ui.set_min_width(195.0);
-                        if ui.button("Copy Visible Table (TSV)").clicked() {
+                        if ui.button(i18n.t("table.copy_visible_tsv")).clicked() {
                             actions.push(StructuredPreviewAction::CopyText {
-                                label: "table (TSV)".to_owned(),
+                                label: i18n.t("table.label_table_tsv").to_owned(),
                                 text: format_visible_table_tsv(dataset, visible_indices),
                             });
                             ui.close();
                         }
-                        if has_filter && ui.button("Clear Filter").clicked() {
+                        if has_filter && ui.button(i18n.t("table.clear_filter_menu")).clicked() {
                             table_cmd = Some(TableUiCmd::ClearFilter);
                             ui.close();
                         }
-                        if has_sort && ui.button("Clear Sort").clicked() {
+                        if has_sort && ui.button(i18n.t("table.clear_sort")).clicked() {
                             table_cmd = Some(TableUiCmd::SetSort(None));
                             ui.close();
                         }
-                        render_structured_common_menu_items(ui, menu_ctx, true, &mut actions);
+                        render_structured_common_menu_items(ui, menu_ctx, true, i18n, &mut actions);
                     });
                 }
             });
@@ -387,6 +392,7 @@ impl TableViewState {
         actions
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_subheader(
         &mut self,
         ui: &mut egui::Ui,
@@ -395,6 +401,7 @@ impl TableViewState {
         total_rows: usize,
         palette: &ThemePalette,
         zoom: ZoomState,
+        i18n: &I18n,
     ) {
         let border = palette.ui.border.to_color32();
         let frame = egui::Frame::NONE
@@ -442,11 +449,11 @@ impl TableViewState {
                 let search_w = (ui.available_width() * 0.35).clamp(100.0, zoom.scaled(200.0));
                 let search_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text("Filter rows…")
+                        .hint_text(i18n.t("table.filter_hint"))
                         .font(FontId::new(font_sz, FontFamily::Proportional))
                         .desired_width(search_w),
                 );
-                render_filter_text_edit_context_menu(&search_resp, &mut self.search_query);
+                render_filter_text_edit_context_menu(&search_resp, &mut self.search_query, i18n);
                 if !self.search_query.is_empty()
                     && ui
                         .add(
@@ -459,16 +466,21 @@ impl TableViewState {
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(4)),
                         )
-                        .on_hover_text("Clear filter")
+                        .on_hover_text(i18n.t("table.clear_filter"))
                         .clicked()
                 {
                     self.search_query.clear();
                 }
 
+                let vis_str = visible_rows.to_string();
+                let tot_str = total_rows.to_string();
                 ui.label(
-                    RichText::new(format!("{visible_rows} / {total_rows} rows"))
-                        .size(scaled_font(zoom, 11.5))
-                        .color(palette.ui.text_muted.to_color32()),
+                    RichText::new(i18n.tf(
+                        "table.rows_count",
+                        &[("visible", &vis_str), ("total", &tot_str)],
+                    ))
+                    .size(scaled_font(zoom, 11.5))
+                    .color(palette.ui.text_muted.to_color32()),
                 );
             });
         });
@@ -698,6 +710,7 @@ fn render_table_header(
     menu_ctx: StructuredMenuContext,
     palette: &ThemePalette,
     zoom: ZoomState,
+    i18n: &I18n,
     clicked_sort_col: &mut Option<usize>,
     table_cmd: &mut Option<TableUiCmd>,
     actions: &mut Vec<StructuredPreviewAction>,
@@ -745,38 +758,38 @@ fn render_table_header(
         }
         resp.context_menu(|ui| {
             ui.set_min_width(195.0);
-            if ui.button("Sort Ascending").clicked() {
+            if ui.button(i18n.t("table.sort_asc")).clicked() {
                 *table_cmd = Some(TableUiCmd::SetSort(Some((col_idx, SortDir::Asc))));
                 ui.close();
             }
-            if ui.button("Sort Descending").clicked() {
+            if ui.button(i18n.t("table.sort_desc")).clicked() {
                 *table_cmd = Some(TableUiCmd::SetSort(Some((col_idx, SortDir::Desc))));
                 ui.close();
             }
-            if sort_col.is_some() && ui.button("Clear Sort").clicked() {
+            if sort_col.is_some() && ui.button(i18n.t("table.clear_sort")).clicked() {
                 *table_cmd = Some(TableUiCmd::SetSort(None));
                 ui.close();
             }
             ui.separator();
-            if ui.button("Copy Column Name").clicked() {
+            if ui.button(i18n.t("table.copy_col_name")).clicked() {
                 actions.push(StructuredPreviewAction::CopyText {
-                    label: "column name".to_owned(),
+                    label: i18n.t("table.label_col_name").to_owned(),
                     text: col.name.clone(),
                 });
                 ui.close();
             }
-            if ui.button("Copy Column Values").clicked() {
+            if ui.button(i18n.t("table.copy_col_values")).clicked() {
                 actions.push(StructuredPreviewAction::CopyText {
-                    label: format!("column \"{}\"", col.name),
+                    label: i18n.tf("table.label_col_values", &[("name", &col.name)]),
                     text: format_column_values(dataset, visible_indices, col_idx),
                 });
                 ui.close();
             }
-            if ui.button("Jump to Column in Editor").clicked() {
+            if ui.button(i18n.t("table.jump_to_col")).clicked() {
                 actions.push(StructuredPreviewAction::JumpToByte(col.byte_offset));
                 ui.close();
             }
-            render_structured_common_menu_items(ui, menu_ctx, true, actions);
+            render_structured_common_menu_items(ui, menu_ctx, true, i18n, actions);
         });
 
         let sort_indicator = match sort_col {
@@ -864,6 +877,7 @@ fn render_table_data_row(
     menu_ctx: StructuredMenuContext,
     palette: &ThemePalette,
     zoom: ZoomState,
+    i18n: &I18n,
     table_cmd: &mut Option<TableUiCmd>,
     new_highlight: &mut Option<(usize, usize, Option<usize>)>,
     actions: &mut Vec<StructuredPreviewAction>,
@@ -934,26 +948,26 @@ fn render_table_data_row(
     gutter_resp.context_menu(|ui| {
         ui.set_min_width(195.0);
         if let Some(byte_offset) = row_byte_offset
-            && ui.button("Jump to Row in Editor").clicked()
+            && ui.button(i18n.t("table.jump_to_row")).clicked()
         {
             actions.push(StructuredPreviewAction::JumpToByte(byte_offset));
             ui.close();
         }
-        if ui.button("Copy Row (TSV)").clicked() {
+        if ui.button(i18n.t("table.copy_row_tsv")).clicked() {
             actions.push(StructuredPreviewAction::CopyText {
-                label: "row (TSV)".to_owned(),
+                label: i18n.t("table.label_row_tsv").to_owned(),
                 text: format_row_tsv(row),
             });
             ui.close();
         }
-        if ui.button("Copy Row as JSON").clicked() {
+        if ui.button(i18n.t("table.copy_row_json")).clicked() {
             actions.push(StructuredPreviewAction::CopyText {
-                label: "row (JSON)".to_owned(),
+                label: i18n.t("table.label_row_json").to_owned(),
                 text: format_row_json(&dataset.columns, row),
             });
             ui.close();
         }
-        render_structured_common_menu_items(ui, menu_ctx, true, actions);
+        render_structured_common_menu_items(ui, menu_ctx, true, i18n, actions);
     });
 
     let mut x = row_rect.left() + gutter_w;
@@ -1041,7 +1055,7 @@ fn render_table_data_row(
         if cell_resp.clicked() {
             *new_highlight = Some((dataset_idx, src_row_idx, Some(col_idx)));
             actions.push(StructuredPreviewAction::CopyText {
-                label: "cell".to_owned(),
+                label: i18n.t("table.label_cell").to_owned(),
                 text: cell_text.to_owned(),
             });
         }
@@ -1050,38 +1064,38 @@ fn render_table_data_row(
         }
         cell_resp.context_menu(|ui| {
             ui.set_min_width(195.0);
-            if ui.button("Copy Cell").clicked() {
+            if ui.button(i18n.t("table.copy_cell")).clicked() {
                 actions.push(StructuredPreviewAction::CopyText {
-                    label: "cell".to_owned(),
+                    label: i18n.t("table.label_cell").to_owned(),
                     text: cell_text.to_owned(),
                 });
                 ui.close();
             }
-            if ui.button("Copy Row (TSV)").clicked() {
+            if ui.button(i18n.t("table.copy_row_tsv")).clicked() {
                 actions.push(StructuredPreviewAction::CopyText {
-                    label: "row (TSV)".to_owned(),
+                    label: i18n.t("table.label_row_tsv").to_owned(),
                     text: format_row_tsv(row),
                 });
                 ui.close();
             }
-            if ui.button("Copy Row as JSON").clicked() {
+            if ui.button(i18n.t("table.copy_row_json")).clicked() {
                 actions.push(StructuredPreviewAction::CopyText {
-                    label: "row (JSON)".to_owned(),
+                    label: i18n.t("table.label_row_json").to_owned(),
                     text: format_row_json(&dataset.columns, row),
                 });
                 ui.close();
             }
-            if !cell_text.is_empty() && ui.button("Filter by Value").clicked() {
+            if !cell_text.is_empty() && ui.button(i18n.t("table.filter_by_value")).clicked() {
                 *table_cmd = Some(TableUiCmd::SetFilter(cell_text.to_owned()));
                 ui.close();
             }
             if let Some(byte_offset) = cell_byte_offset
-                && ui.button("Jump to Source").clicked()
+                && ui.button(i18n.t("table.jump_to_source")).clicked()
             {
                 actions.push(StructuredPreviewAction::JumpToByte(byte_offset));
                 ui.close();
             }
-            render_structured_common_menu_items(ui, menu_ctx, true, actions);
+            render_structured_common_menu_items(ui, menu_ctx, true, i18n, actions);
         });
         if !cell_text.is_empty() {
             cell_resp.on_hover_text(cell_text);
@@ -1192,10 +1206,11 @@ mod tests {
             csv_delimiter: crate::model::CsvDelimiter::Auto,
             csv_has_header: true,
         };
+        let i18n = I18n::default();
         let mut state = TableViewState::default();
         let ctx = egui::Context::default();
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, menu_ctx, &dark, ZoomState::default());
+            state.show(ui, &datasets, 1, menu_ctx, &dark, ZoomState::default(), &i18n);
         });
         out1.textures_delta.clear();
         let widths_v1 = state.base_col_widths.clone();
@@ -1207,14 +1222,14 @@ mod tests {
 
         // Zoom change should NOT recompute base_widths_key.
         let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, menu_ctx, &dark, ZoomState::new(1.5));
+            state.show(ui, &datasets, 1, menu_ctx, &dark, ZoomState::new(1.5), &i18n);
         });
         out2.textures_delta.clear();
         assert_eq!(state.base_col_widths, widths_v1);
 
         // Theme change updates key.
         let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, menu_ctx, &light, ZoomState::default());
+            state.show(ui, &datasets, 1, menu_ctx, &light, ZoomState::default(), &i18n);
         });
         out3.textures_delta.clear();
         assert_eq!(
@@ -1236,9 +1251,10 @@ mod tests {
         let mut state = TableViewState::default();
         let registry = ThemeRegistry::new_with_builtins();
         let palette = registry.get("one-dark").clone();
+        let i18n = I18n::default();
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, &datasets, 1, menu_ctx, &palette, ZoomState::default());
+            let actions = state.show(ui, &datasets, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
             assert!(actions.is_empty());
         });
         assert!(!output.shapes.is_empty());

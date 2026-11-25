@@ -8,6 +8,7 @@ use egui::{
     Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
+use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{DiagramBadgeKind, DiagramGraph, DiagramNode, StructuredMenuContext};
 use crate::structured::{
@@ -197,6 +198,7 @@ impl DiagramViewState {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -205,6 +207,7 @@ impl DiagramViewState {
         menu_ctx: StructuredMenuContext,
         palette: &ThemePalette,
         zoom: ZoomState,
+        i18n: &I18n,
     ) -> Vec<StructuredPreviewAction> {
         let mut actions = Vec::new();
 
@@ -220,7 +223,7 @@ impl DiagramViewState {
         }
 
         if graph.truncated {
-            render_truncated_notice(ui, graph, palette, zoom);
+            render_truncated_notice(ui, graph, palette, zoom, i18n);
             ui.add_space(zoom.scaled(4.0).round());
         }
 
@@ -228,7 +231,7 @@ impl DiagramViewState {
             let resp = ui
                 .centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("No diagram nodes to display.")
+                        RichText::new(i18n.t("diagram.empty"))
                             .size(scaled_font(zoom, 13.0))
                             .color(palette.ui.text_muted.to_color32()),
                     );
@@ -236,7 +239,7 @@ impl DiagramViewState {
                 .response;
             resp.container_context_menu(|ui| {
                 ui.set_min_width(195.0);
-                render_structured_common_menu_items(ui, menu_ctx, false, &mut actions);
+                render_structured_common_menu_items(ui, menu_ctx, false, i18n, &mut actions);
             });
             return actions;
         }
@@ -277,7 +280,7 @@ impl DiagramViewState {
             self.center_card_in_rect(center_id, canvas_rect, zoom.factor);
         }
 
-        let hud_rect = compute_hud_rect(canvas_rect, zoom);
+        let hud_rect = compute_hud_rect(ui, canvas_rect, zoom, i18n);
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let pointer_over_hud = pointer_pos.is_some_and(|p| hud_rect.contains(p));
 
@@ -427,6 +430,7 @@ impl DiagramViewState {
                 },
                 card_hovered,
                 palette,
+                i18n,
             );
 
             let card_border_w = if is_selected { 2.0 } else { 1.0 };
@@ -503,7 +507,7 @@ impl DiagramViewState {
             if is_selected || card_hovered {
                 let copy_galley = layout_diagram_text(
                     cards_ui.painter(),
-                    "Path",
+                    i18n.t("diagram.btn_path"),
                     BASE_BTN_FONT,
                     FontFamily::Proportional,
                     Color32::WHITE,
@@ -560,7 +564,7 @@ impl DiagramViewState {
                     );
                     if copy_resp.clicked() {
                         actions.push(StructuredPreviewAction::CopyText {
-                            label: "path".to_owned(),
+                            label: i18n.t("diagram.label_path").to_owned(),
                             text: node.path.clone(),
                         });
                         copy_clicked = true;
@@ -573,7 +577,7 @@ impl DiagramViewState {
                     self.selected_node = Some(node.id);
                     self.selected_prop_idx = None;
                     actions.push(StructuredPreviewAction::CopyText {
-                        label: "path".to_owned(),
+                        label: i18n.t("diagram.label_path").to_owned(),
                         text: node.path.clone(),
                     });
                 } else if card_resp.clicked() {
@@ -602,30 +606,30 @@ impl DiagramViewState {
             let ctx_prop = self.context_prop_idx.and_then(|idx| node.props.get(idx));
             card_resp.context_menu(|ui| {
                 ui.set_min_width(205.0);
-                if ui.button("Copy Path").clicked() {
+                if ui.button(i18n.t("diagram.copy_path")).clicked() {
                     actions.push(StructuredPreviewAction::CopyText {
-                        label: "path".to_owned(),
+                        label: i18n.t("diagram.label_path").to_owned(),
                         text: node.path.clone(),
                     });
                     ui.close();
                 }
                 if let Some(prop) = ctx_prop {
                     if ui
-                        .button(format!("Copy Value ({})", prop.key))
+                        .button(i18n.tf("diagram.copy_value_key", &[("key", &prop.key)]))
                         .clicked()
                     {
                         actions.push(StructuredPreviewAction::CopyText {
-                            label: format!("\"{}\" value", prop.key),
+                            label: i18n.tf("diagram.label_prop_value", &[("key", &prop.key)]),
                             text: prop.value.clone(),
                         });
                         ui.close();
                     }
                     if ui
-                        .button(format!("Copy \"{}: {}\"", prop.key, "…"))
+                        .button(i18n.tf("diagram.copy_prop_key", &[("key", &prop.key)]))
                         .clicked()
                     {
                         actions.push(StructuredPreviewAction::CopyText {
-                            label: "property".to_owned(),
+                            label: i18n.t("diagram.label_property").to_owned(),
                             text: format!("{}: {}", prop.key, prop.value),
                         });
                         ui.close();
@@ -635,27 +639,27 @@ impl DiagramViewState {
                     .filter(|p| p.byte_end > p.byte_offset)
                     .map(|p| p.byte_offset)
                     .unwrap_or(node.byte_offset);
-                if ui.button("Jump to Source").clicked() {
+                if ui.button(i18n.t("diagram.jump_to_source")).clicked() {
                     actions.push(StructuredPreviewAction::JumpToByte(jump_off));
                     ui.close();
                 }
                 ui.separator();
                 if !node.children.is_empty() {
                     let toggle_label = if is_collapsed {
-                        "Expand Children"
+                        i18n.t("diagram.expand_children")
                     } else {
-                        "Collapse Children"
+                        i18n.t("diagram.collapse_children")
                     };
                     if ui.button(toggle_label).clicked() {
                         toggle_collapse = Some(node.id);
                         ui.close();
                     }
                 }
-                if ui.button("Center Card in View").clicked() {
+                if ui.button(i18n.t("diagram.center_card")).clicked() {
                     center_card_req = Some(node.id);
                     ui.close();
                 }
-                render_structured_common_menu_items(ui, menu_ctx, true, &mut actions);
+                render_structured_common_menu_items(ui, menu_ctx, true, i18n, &mut actions);
             });
         }
 
@@ -676,26 +680,26 @@ impl DiagramViewState {
         let has_collapsible = graph.nodes.iter().any(|n| !n.children.is_empty());
         canvas_resp.context_menu(|ui| {
             ui.set_min_width(195.0);
-            if ui.button("Fit to View").clicked() {
+            if ui.button(i18n.t("diagram.fit_to_view")).clicked() {
                 do_fit = true;
                 ui.close();
             }
-            if ui.button("Reset Canvas Zoom (100%)").clicked() {
+            if ui.button(i18n.t("diagram.reset_canvas_zoom")).clicked() {
                 do_reset_zoom = true;
                 ui.close();
             }
             if has_collapsible {
                 ui.separator();
-                if ui.button("Expand All Cards").clicked() {
+                if ui.button(i18n.t("diagram.expand_all_cards")).clicked() {
                     do_expand_all = true;
                     ui.close();
                 }
-                if ui.button("Collapse All Cards").clicked() {
+                if ui.button(i18n.t("diagram.collapse_all_cards")).clicked() {
                     do_collapse_all = true;
                     ui.close();
                 }
             }
-            render_structured_common_menu_items(ui, menu_ctx, true, &mut actions);
+            render_structured_common_menu_items(ui, menu_ctx, true, i18n, &mut actions);
         });
         if do_fit {
             self.fit_to_rect(canvas_rect, zoom.factor);
@@ -726,7 +730,7 @@ impl DiagramViewState {
         }
 
         // Floating bottom-right HUD pill (- | 100% | + | Fit)
-        self.render_hud(ui, canvas_rect, hud_rect, palette, zoom);
+        self.render_hud(ui, canvas_rect, hud_rect, palette, zoom, i18n);
 
         actions
     }
@@ -783,6 +787,7 @@ impl DiagramViewState {
         hud_rect: Rect,
         palette: &ThemePalette,
         zoom: ZoomState,
+        i18n: &I18n,
     ) {
         let mut hud_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -847,10 +852,14 @@ impl DiagramViewState {
 
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Fit").size(font_sz).color(fg))
-                            .fill(btn_bg)
-                            .stroke(border)
-                            .corner_radius(CornerRadius::same(4)),
+                        egui::Button::new(
+                            RichText::new(i18n.t("diagram.btn_fit"))
+                                .size(font_sz)
+                                .color(fg),
+                        )
+                        .fill(btn_bg)
+                        .stroke(border)
+                        .corner_radius(CornerRadius::same(4)),
                     )
                     .clicked()
                 {
@@ -891,8 +900,20 @@ fn paint_scaled_galley(
     painter.add(egui::Shape::Text(shape));
 }
 
-fn compute_hud_rect(canvas_rect: Rect, zoom: ZoomState) -> Rect {
-    let w = zoom.scaled(168.0).round().min(canvas_rect.width() - 16.0).max(120.0);
+fn compute_hud_rect(ui: &mut egui::Ui, canvas_rect: Rect, zoom: ZoomState, i18n: &I18n) -> Rect {
+    let font_sz = scaled_font(zoom, 11.5);
+    let fit_w = ui
+        .fonts_mut(|f| {
+            f.layout_no_wrap(
+                i18n.t("diagram.btn_fit").to_owned(),
+                FontId::new(font_sz, FontFamily::Proportional),
+                Color32::WHITE,
+            )
+        })
+        .size()
+        .x;
+    let base_w = zoom.scaled(144.0) + fit_w + zoom.scaled(16.0);
+    let w = base_w.round().min(canvas_rect.width() - 16.0).max(120.0);
     let h = zoom.scaled(30.0).round().max(26.0);
     let margin = 12.0;
     Rect::from_min_size(
@@ -906,6 +927,7 @@ fn render_truncated_notice(
     graph: &DiagramGraph,
     palette: &ThemePalette,
     zoom: ZoomState,
+    i18n: &I18n,
 ) {
     let warn = palette.ui.warning.to_color32();
     let bg = blend_color(palette.ui.bg_toolbar.to_color32(), warn, 0.14);
@@ -914,13 +936,14 @@ fn render_truncated_notice(
         .stroke(Stroke::new(1.0, blend_color(palette.ui.border.to_color32(), warn, 0.5)))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(8, 4));
+    let shown = graph.nodes.len().to_string();
+    let total = graph.total_source_nodes.to_string();
     frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(
-            RichText::new(format!(
-                "Showing {} of {} nodes",
-                graph.nodes.len(),
-                graph.total_source_nodes
+            RichText::new(i18n.tf(
+                "diagram.truncated_notice",
+                &[("shown", &shown), ("total", &total)],
             ))
             .size(scaled_font(zoom, 11.5))
             .color(palette.ui.text_primary.to_color32()),
@@ -990,6 +1013,7 @@ fn paint_diagram_card(
     selected_prop_idx: Option<usize>,
     is_hovered: bool,
     palette: &ThemePalette,
+    i18n: &I18n,
 ) {
     let glyph_scale = scale / TEXT_RASTER_SCALE;
     let rounding = CornerRadius::same((6.0 * scale).round().clamp(3.0, 12.0) as u8);
@@ -1118,9 +1142,10 @@ fn paint_diagram_card(
             Vec2::new(screen_rect.width(), prop_h),
         );
         let footer_color = palette.ui.text_muted.to_color32();
+        let overflow_str = card.overflow_props.to_string();
         let footer_galley = layout_diagram_text(
             painter,
-            format!("+{} more", card.overflow_props),
+            i18n.tf("diagram.more_props", &[("count", &overflow_str)]),
             BASE_FOOTER_FONT,
             FontFamily::Proportional,
             footer_color,
@@ -1706,11 +1731,13 @@ mod tests {
             csv_delimiter: crate::model::CsvDelimiter::Auto,
             csv_has_header: true,
         };
+        let i18n = I18n::default();
         // Standard JSON-like tree
         let json_graph = sample_diagram();
         let mut state = DiagramViewState::default();
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, &json_graph, 1, menu_ctx, &palette, ZoomState::default());
+            let actions =
+                state.show(ui, &json_graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
             assert!(actions.is_empty());
         });
         assert!(!out1.shapes.is_empty());
@@ -1774,7 +1801,8 @@ mod tests {
             total_source_nodes: 50,
         };
         let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, &csv_graph, 2, menu_ctx, &palette, ZoomState::default());
+            let actions =
+                state.show(ui, &csv_graph, 2, menu_ctx, &palette, ZoomState::default(), &i18n);
             assert!(actions.is_empty());
         });
         assert!(!out2.shapes.is_empty());
@@ -1785,6 +1813,7 @@ mod tests {
     fn diagram_zoom_scales_text_smoothly_and_draws_card_border_last() {
         let registry = ThemeRegistry::new_with_builtins();
         let palette = registry.get("github-light").clone();
+        let i18n = I18n::default();
         let ctx = egui::Context::default();
         let graph = sample_diagram();
         let menu_ctx = StructuredMenuContext {
@@ -1802,7 +1831,7 @@ mod tests {
 
         state.canvas_zoom = 1.0;
         let mut out_100 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default());
+            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
         });
         let text_scales_100: Vec<f32> = out_100
             .shapes
@@ -1816,7 +1845,7 @@ mod tests {
 
         state.canvas_zoom = 1.07;
         let mut out_107 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default());
+            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
         });
         let text_scales_107: Vec<f32> = out_107
             .shapes
@@ -1848,6 +1877,7 @@ mod tests {
                 None,
                 false,
                 &palette,
+                &i18n,
             );
         });
         let last_rect = out_card
