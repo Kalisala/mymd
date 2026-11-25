@@ -6,14 +6,15 @@ pub mod table_view;
 pub mod tree_view;
 pub mod xml;
 
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{Button, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::model::{
-    CsvDelimiter, FileType, StructuredPreviewAction, StructuredViewMode, ThemePalette, ZoomState,
+    CsvDelimiter, DataToolAction, FileType, StructuredPreviewAction, StructuredViewMode,
+    ThemePalette, ViewMode, ZoomState,
 };
 use crate::structured::diagram_view::DiagramViewState;
 use crate::structured::model::{
-    ParseDiagnostic, StructuredDocument, StructuredParseOutcome, ValueKind,
+    ParseDiagnostic, StructuredDocument, StructuredMenuContext, StructuredParseOutcome, ValueKind,
 };
 use crate::structured::table_view::TableViewState;
 use crate::structured::tree_view::TreeViewState;
@@ -36,18 +37,15 @@ impl StructuredPreviewCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    pub fn ensure_parsed_for_mode(
         &mut self,
-        ui: &mut egui::Ui,
         text: &str,
         revision: u64,
         file_type: FileType,
         mode: StructuredViewMode,
         csv_delimiter: CsvDelimiter,
         csv_has_header: bool,
-        palette: &ThemePalette,
-        zoom: ZoomState,
-    ) -> Vec<StructuredPreviewAction> {
+    ) {
         if self.last_file_type != Some(file_type) {
             if self.last_file_type.is_some() {
                 self.last_valid_doc = None;
@@ -68,8 +66,42 @@ impl StructuredPreviewCache {
             };
             self.apply_outcome(outcome);
         }
+    }
 
-        self.render_cached(ui, file_type, mode, palette, zoom)
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &str,
+        revision: u64,
+        file_type: FileType,
+        mode: StructuredViewMode,
+        view_mode: ViewMode,
+        csv_delimiter: CsvDelimiter,
+        csv_has_header: bool,
+        palette: &ThemePalette,
+        zoom: ZoomState,
+    ) -> Vec<StructuredPreviewAction> {
+        self.ensure_parsed_for_mode(text, revision, file_type, mode, csv_delimiter, csv_has_header);
+        let menu_ctx = StructuredMenuContext {
+            file_type,
+            structured_mode: mode,
+            view_mode,
+            csv_delimiter,
+            csv_has_header,
+        };
+        self.render_cached(ui, menu_ctx, palette, zoom)
+    }
+
+    pub fn reveal_byte_offset(&mut self, mode: StructuredViewMode, byte_offset: usize) -> bool {
+        let Some(doc) = self.last_valid_doc.as_ref() else {
+            return false;
+        };
+        match mode {
+            StructuredViewMode::Tree => self.tree_view.reveal_byte_offset(doc.tree.as_ref(), byte_offset),
+            StructuredViewMode::Diagram => self.diagram_view.reveal_byte_offset(&doc.diagram, byte_offset),
+            StructuredViewMode::Table => self.table_view.reveal_byte_offset(&doc.tables, byte_offset),
+        }
     }
 
     fn apply_outcome(&mut self, outcome: StructuredParseOutcome) {
@@ -84,8 +116,7 @@ impl StructuredPreviewCache {
     fn render_cached(
         &mut self,
         ui: &mut egui::Ui,
-        file_type: FileType,
-        mode: StructuredViewMode,
+        menu_ctx: StructuredMenuContext,
         palette: &ThemePalette,
         zoom: ZoomState,
     ) -> Vec<StructuredPreviewAction> {
@@ -97,16 +128,17 @@ impl StructuredPreviewCache {
         }
 
         let Some(doc) = self.last_valid_doc.as_ref() else {
-            render_empty_state(ui, file_type, !self.diagnostics.is_empty(), palette, zoom);
+            render_empty_state(ui, menu_ctx, !self.diagnostics.is_empty(), palette, zoom, &mut actions);
             return actions;
         };
 
         let doc_version = self.doc_version;
-        match mode {
+        match menu_ctx.structured_mode {
             StructuredViewMode::Tree => actions.extend(self.tree_view.show(
                 ui,
                 doc.tree.as_ref(),
                 doc_version,
+                menu_ctx,
                 palette,
                 zoom,
             )),
@@ -114,6 +146,7 @@ impl StructuredPreviewCache {
                 ui,
                 &doc.diagram,
                 doc_version,
+                menu_ctx,
                 palette,
                 zoom,
             )),
@@ -121,6 +154,7 @@ impl StructuredPreviewCache {
                 ui,
                 &doc.tables,
                 doc_version,
+                menu_ctx,
                 palette,
                 zoom,
             )),
@@ -198,50 +232,238 @@ fn render_diagnostic_banner(
 
 fn render_empty_state(
     ui: &mut egui::Ui,
-    file_type: FileType,
+    menu_ctx: StructuredMenuContext,
     has_error: bool,
     palette: &ThemePalette,
     zoom: ZoomState,
+    actions: &mut Vec<StructuredPreviewAction>,
 ) {
     let avail = ui.available_size().max(Vec2::new(120.0, 80.0));
-    ui.allocate_ui(avail, |ui| {
-        ui.centered_and_justified(|ui| {
-            let pad = zoom.scaled(16.0).round() as i8;
-            let frame = egui::Frame::NONE
-                .fill(palette.ui.bg_panel.to_color32())
-                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
-                .corner_radius(CornerRadius::same(zoom.scaled(8.0).round() as u8))
-                .inner_margin(Margin::same(pad));
-            frame.show(ui, |ui| {
-                let title = if has_error {
-                    format!(
-                        "Unable to parse {} yet",
-                        file_type.display_name()
-                    )
-                } else {
-                    format!("No {} data to preview", file_type.display_name())
-                };
-                let subtitle = if has_error {
-                    "Fix the syntax error above to render the structured preview."
-                } else {
-                    "Enter or open a structured document in the editor to inspect it."
-                };
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(title)
-                            .size(scaled_font(zoom, 14.0))
-                            .strong()
-                            .color(palette.ui.text_primary.to_color32()),
-                    );
-                    ui.add_space(zoom.scaled(4.0));
-                    ui.label(
-                        RichText::new(subtitle)
-                            .size(scaled_font(zoom, 12.0))
-                            .color(palette.ui.text_muted.to_color32()),
-                    );
+    let resp = ui
+        .allocate_ui(avail, |ui| {
+            ui.centered_and_justified(|ui| {
+                let pad = zoom.scaled(16.0).round() as i8;
+                let frame = egui::Frame::NONE
+                    .fill(palette.ui.bg_panel.to_color32())
+                    .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                    .corner_radius(CornerRadius::same(zoom.scaled(8.0).round() as u8))
+                    .inner_margin(Margin::same(pad));
+                frame.show(ui, |ui| {
+                    let title = if has_error {
+                        format!(
+                            "Unable to parse {} yet",
+                            menu_ctx.file_type.display_name()
+                        )
+                    } else {
+                        format!("No {} data to preview", menu_ctx.file_type.display_name())
+                    };
+                    let subtitle = if has_error {
+                        "Fix the syntax error above to render the structured preview."
+                    } else {
+                        "Enter or open a structured document in the editor to inspect it."
+                    };
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(title)
+                                .size(scaled_font(zoom, 14.0))
+                                .strong()
+                                .color(palette.ui.text_primary.to_color32()),
+                        );
+                        ui.add_space(zoom.scaled(4.0));
+                        ui.label(
+                            RichText::new(subtitle)
+                                .size(scaled_font(zoom, 12.0))
+                                .color(palette.ui.text_muted.to_color32()),
+                        );
+                    });
                 });
             });
+        })
+        .response;
+    resp.container_context_menu(|ui| {
+        ui.set_min_width(195.0);
+        render_structured_common_menu_items(ui, menu_ctx, false, actions);
+    });
+}
+
+/// Shared bottom section for Structured Preview context menus (Tree, Table, Diagram, Empty).
+pub(crate) fn render_structured_common_menu_items(
+    ui: &mut egui::Ui,
+    menu_ctx: StructuredMenuContext,
+    leading_separator: bool,
+    actions: &mut Vec<StructuredPreviewAction>,
+) {
+    if leading_separator {
+        ui.separator();
+    }
+
+    let modes = menu_ctx.file_type.structured_modes();
+    if !modes.is_empty() {
+        ui.menu_button("Structured View", |ui| {
+            ui.set_min_width(150.0);
+            for &mode in modes {
+                let label = if mode == menu_ctx.structured_mode {
+                    format!("✓ {}", mode.label())
+                } else {
+                    format!("   {}", mode.label())
+                };
+                if ui.button(label).clicked() {
+                    actions.push(StructuredPreviewAction::SetStructuredViewMode(mode));
+                    ui.close();
+                }
+            }
         });
+    }
+
+    ui.menu_button("Data Tools", |ui| {
+        ui.set_min_width(210.0);
+        match menu_ctx.file_type {
+            FileType::Json | FileType::Xml => {
+                if ui
+                    .add(Button::new("Format / Pretty-Print").shortcut_text("Ctrl+Shift+F"))
+                    .clicked()
+                {
+                    actions.push(StructuredPreviewAction::DataTool(DataToolAction::PrettyPrint));
+                    ui.close();
+                }
+                if ui.button("Minify").clicked() {
+                    actions.push(StructuredPreviewAction::DataTool(DataToolAction::Minify));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Validate").clicked() {
+                    actions.push(StructuredPreviewAction::DataTool(DataToolAction::Validate));
+                    ui.close();
+                }
+            }
+            FileType::Csv => {
+                let header_label = if menu_ctx.csv_has_header {
+                    "✓ First Row as Header"
+                } else {
+                    "   First Row as Header"
+                };
+                if ui.button(header_label).clicked() {
+                    actions.push(StructuredPreviewAction::ToggleCsvHeader);
+                    ui.close();
+                }
+                ui.menu_button("Delimiter", |ui| {
+                    ui.set_min_width(150.0);
+                    for delim in [
+                        CsvDelimiter::Auto,
+                        CsvDelimiter::Comma,
+                        CsvDelimiter::Semicolon,
+                        CsvDelimiter::Tab,
+                        CsvDelimiter::Pipe,
+                    ] {
+                        let label = if delim == menu_ctx.csv_delimiter {
+                            format!("✓ {}", delim.label())
+                        } else {
+                            format!("   {}", delim.label())
+                        };
+                        if ui.button(label).clicked() {
+                            actions.push(StructuredPreviewAction::SetCsvDelimiter(delim));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.button("Validate CSV").clicked() {
+                    actions.push(StructuredPreviewAction::DataTool(DataToolAction::Validate));
+                    ui.close();
+                }
+            }
+            _ => {}
+        }
+    });
+
+    ui.menu_button("Layout", |ui| {
+        ui.set_min_width(150.0);
+        for (mode, name) in [
+            (ViewMode::Split, "Split View"),
+            (ViewMode::EditorOnly, "Editor Only"),
+            (ViewMode::PreviewOnly, "Preview Only"),
+        ] {
+            let label = if mode == menu_ctx.view_mode {
+                format!("✓ {name}")
+            } else {
+                format!("   {name}")
+            };
+            if ui.button(label).clicked() {
+                actions.push(StructuredPreviewAction::SetViewMode(mode));
+                ui.close();
+            }
+        }
+    });
+
+    ui.menu_button("Zoom", |ui| {
+        ui.set_min_width(175.0);
+        if ui.add(Button::new("Zoom In").shortcut_text("Ctrl++")).clicked() {
+            actions.push(StructuredPreviewAction::ZoomIn);
+            ui.close();
+        }
+        if ui.add(Button::new("Zoom Out").shortcut_text("Ctrl+-")).clicked() {
+            actions.push(StructuredPreviewAction::ZoomOut);
+            ui.close();
+        }
+        if ui
+            .add(Button::new("Reset Zoom (100%)").shortcut_text("Ctrl+0"))
+            .clicked()
+        {
+            actions.push(StructuredPreviewAction::ZoomReset);
+            ui.close();
+        }
+    });
+}
+
+/// Compact context menu for single-line filter TextEdits in Tree and Table views.
+pub(crate) fn render_filter_text_edit_context_menu(
+    response: &egui::Response,
+    text: &mut String,
+) {
+    let ctx = response.ctx.clone();
+    let id = response.id;
+    response.context_menu(|ui| {
+        ui.set_min_width(155.0);
+        let has_text = !text.is_empty();
+        if ui
+            .add_enabled(has_text, Button::new("Cut").shortcut_text("Ctrl+X"))
+            .clicked()
+        {
+            ctx.copy_text(text.clone());
+            text.clear();
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_text, Button::new("Copy").shortcut_text("Ctrl+C"))
+            .clicked()
+        {
+            ctx.copy_text(text.clone());
+            ui.close();
+        }
+        if ui.add(Button::new("Paste").shortcut_text("Ctrl+V")).clicked() {
+            ctx.memory_mut(|m| m.request_focus(id));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(has_text, Button::new("Select All").shortcut_text("Ctrl+A"))
+            .clicked()
+        {
+            let chars = text.chars().count();
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(chars),
+            )));
+            state.store(&ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+            ui.close();
+        }
+        if ui.add_enabled(has_text, Button::new("Clear")).clicked() {
+            text.clear();
+            ui.close();
+        }
     });
 }
 
@@ -302,6 +524,7 @@ mod tests {
                 path: "$".to_owned(),
                 copy_value: "{\"a\":1}".to_owned(),
                 byte_offset: 0,
+                byte_end: 7,
                 badge: Some("{1}".to_owned()),
                 children: vec![TreeNode {
                     id: 2,
@@ -312,6 +535,7 @@ mod tests {
                     path: "$.a".to_owned(),
                     copy_value: "1".to_owned(),
                     byte_offset: 5,
+                    byte_end: 6,
                     badge: None,
                     children: Vec::new(),
                 }],
@@ -326,11 +550,14 @@ mod tests {
                         badge_kind: DiagramBadgeKind::Object,
                         path: "$".to_owned(),
                         byte_offset: 0,
+                        byte_end: 7,
                         props: vec![DiagramProp {
                             key: "a".to_owned(),
                             value: "1".to_owned(),
                             kind: ValueKind::Number,
                             child_node_id: Some(2),
+                            byte_offset: 1,
+                            byte_end: 6,
                         }],
                         children: vec![2],
                     },
@@ -341,6 +568,7 @@ mod tests {
                         badge_kind: DiagramBadgeKind::Primitive,
                         path: "$.a".to_owned(),
                         byte_offset: 5,
+                        byte_end: 6,
                         props: Vec::new(),
                         children: Vec::new(),
                     },
@@ -371,6 +599,8 @@ mod tests {
                 ],
                 rows: vec![vec!["a".to_owned(), "1".to_owned()]],
                 row_byte_offsets: vec![5],
+                row_byte_ends: vec![6],
+                cell_byte_ranges: vec![vec![(1, 4), (5, 6)]],
             }],
         }
     }
@@ -413,6 +643,7 @@ mod tests {
                 1,
                 FileType::Xml,
                 StructuredViewMode::Tree,
+                ViewMode::Split,
                 CsvDelimiter::Auto,
                 true,
                 &palette,
@@ -455,6 +686,7 @@ mod tests {
                     1,
                     FileType::Csv,
                     mode,
+                    ViewMode::Split,
                     CsvDelimiter::Auto,
                     true,
                     &palette,
@@ -465,5 +697,66 @@ mod tests {
             output.textures_delta.clear();
         }
         assert_eq!(cache.detected_csv_delimiter(), Some(b','));
+    }
+
+    #[test]
+    fn bidirectional_reveal_works_for_json_xml_and_csv_across_views() {
+        let json_src = "{\n  \"server\": {\n    \"port\": 8080\n  },\n  \"users\": [\n    {\"id\": 1, \"name\": \"Ada\"}\n  ]\n}";
+        let port_off = json_src.find("8080").unwrap();
+        let ada_off = json_src.find("Ada").unwrap();
+
+        let mut cache = StructuredPreviewCache::new();
+        for mode in [
+            StructuredViewMode::Tree,
+            StructuredViewMode::Diagram,
+            StructuredViewMode::Table,
+        ] {
+            cache.ensure_parsed_for_mode(
+                json_src,
+                1,
+                FileType::Json,
+                mode,
+                CsvDelimiter::Auto,
+                true,
+            );
+            assert!(cache.reveal_byte_offset(mode, port_off));
+            assert!(cache.reveal_byte_offset(mode, ada_off));
+        }
+
+        let xml_src = "<catalog><book id=\"1\"><title>Rust</title></book><book id=\"2\"><title>XML</title></book></catalog>";
+        let rust_off = xml_src.find("Rust").unwrap();
+        for mode in [
+            StructuredViewMode::Tree,
+            StructuredViewMode::Diagram,
+            StructuredViewMode::Table,
+        ] {
+            cache.ensure_parsed_for_mode(
+                xml_src,
+                2,
+                FileType::Xml,
+                mode,
+                CsvDelimiter::Auto,
+                true,
+            );
+            assert!(cache.reveal_byte_offset(mode, rust_off));
+        }
+
+        let csv_src = "id,name,score\n1,Ada,95\n2,Linus,99\n";
+        let linus_off = csv_src.find("Linus").unwrap();
+        for mode in [
+            StructuredViewMode::Table,
+            StructuredViewMode::Tree,
+            StructuredViewMode::Diagram,
+        ] {
+            cache.ensure_parsed_for_mode(
+                csv_src,
+                3,
+                FileType::Csv,
+                mode,
+                CsvDelimiter::Auto,
+                true,
+            );
+            assert!(cache.reveal_byte_offset(mode, linus_off));
+        }
     }
 }

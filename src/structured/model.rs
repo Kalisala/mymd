@@ -1,4 +1,13 @@
-use crate::model::FileType;
+use crate::model::{CsvDelimiter, FileType, StructuredViewMode, ViewMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructuredMenuContext {
+    pub file_type: FileType,
+    pub structured_mode: StructuredViewMode,
+    pub view_mode: ViewMode,
+    pub csv_delimiter: CsvDelimiter,
+    pub csv_has_header: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseDiagnostic {
@@ -35,6 +44,7 @@ pub struct TreeNode {
     pub path: String,
     pub copy_value: String,
     pub byte_offset: usize,
+    pub byte_end: usize,
     pub badge: Option<String>,
     pub children: Vec<TreeNode>,
 }
@@ -55,6 +65,8 @@ pub struct DiagramProp {
     pub value: String,
     pub kind: ValueKind,
     pub child_node_id: Option<usize>,
+    pub byte_offset: usize,
+    pub byte_end: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +77,7 @@ pub struct DiagramNode {
     pub badge_kind: DiagramBadgeKind,
     pub path: String,
     pub byte_offset: usize,
+    pub byte_end: usize,
     pub props: Vec<DiagramProp>,
     pub children: Vec<usize>,
 }
@@ -100,6 +113,8 @@ pub struct TableDataset {
     pub columns: Vec<TableColumn>,
     pub rows: Vec<Vec<String>>,
     pub row_byte_offsets: Vec<usize>,
+    pub row_byte_ends: Vec<usize>,
+    pub cell_byte_ranges: Vec<Vec<(usize, usize)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

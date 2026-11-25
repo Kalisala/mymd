@@ -1,6 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::path::Path;
 
 use egui::text::{LayoutJob, TextFormat};
@@ -9,6 +10,7 @@ use egui::{Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin,
 use crate::model::{path_to_file_uri, PreviewAction, ThemeMode, ThemePalette, ZoomState};
 use crate::preview::ast::{Alignment, Block, CalloutKind, Inline, ListItem};
 use crate::preview::syntax::SyntaxHighlighter;
+use crate::preview::PreviewContextTarget;
 
 #[inline]
 fn scaled_font(zoom: ZoomState, base: f32) -> f32 {
@@ -74,20 +76,30 @@ pub(crate) struct RenderContext<'a> {
     pub syntax: &'a mut SyntaxHighlighter,
     pub heading_offsets: &'a mut HashMap<String, f32>,
     pub heading_byte_offsets: &'a HashMap<String, usize>,
+    pub block_ranges: &'a [Range<usize>],
     pub origin_top: f32,
     pub actions: &'a mut Vec<PreviewAction>,
     pub block_heights: &'a mut Vec<Option<f32>>,
+    pub block_y_offsets: &'a mut Vec<Option<f32>>,
     pub block_jobs: &'a mut HashMap<u64, LayoutJob>,
     pub table_base_metrics: &'a mut HashMap<usize, (Vec<f32>, Vec<f32>)>,
+    pub highlighted_block: Option<usize>,
+    pub force_measure_through: Option<usize>,
+    pub active_block_byte_offset: Option<usize>,
+    pub hovered_target: &'a mut PreviewContextTarget,
 }
 
 pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut RenderContext<'_>) {
     let avail_w = ui.available_width().max(1.0);
+    let left_x = ui.cursor().left();
     ui.set_min_width(avail_w);
     let clip = ui.clip_rect();
     let cull_top = clip.top() - 250.0;
     let cull_bottom = clip.bottom() + 250.0;
     let inter_block_space = ctx.zoom.scaled(8.0).round();
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+
+    let mut nearest_block_offset: Option<usize> = None;
 
     for (block_idx, block) in blocks.iter().enumerate() {
         if block_idx > 0 {
@@ -95,6 +107,16 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
         }
 
         let block_top = ui.cursor().top();
+        if let Some(y_slot) = ctx.block_y_offsets.get_mut(block_idx) {
+            *y_slot = Some((block_top - ctx.origin_top).max(0.0));
+        }
+        let block_byte_offset = ctx.block_ranges.get(block_idx).map(|r| r.start);
+        if let (Some(pos), Some(off)) = (pointer_pos, block_byte_offset)
+            && block_top <= pos.y
+        {
+            nearest_block_offset = Some(off);
+        }
+
         if let Block::Heading { level, slug, .. } = block {
             let extra_pad = if block_top > ctx.origin_top + 1.0 {
                 ctx.zoom.scaled(match level {
@@ -110,19 +132,56 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
                 .or_insert((block_top + extra_pad - ctx.origin_top).max(0.0));
         }
 
-        if let Some(Some(cached_h)) = ctx.block_heights.get(block_idx).copied() {
+        let must_measure = ctx
+            .force_measure_through
+            .is_some_and(|target_idx| block_idx <= target_idx);
+        if !must_measure
+            && let Some(Some(cached_h)) = ctx.block_heights.get(block_idx).copied()
+        {
             if block_top + cached_h < cull_top || block_top > cull_bottom {
                 ui.add_space(cached_h);
                 continue;
             }
         }
 
+        ctx.active_block_byte_offset = block_byte_offset;
         render_block(ui, block, block_idx, ctx, 0);
-        let measured_h = (ui.cursor().top() - block_top).max(0.0);
+        let block_bottom = ui.cursor().top();
+        let measured_h = (block_bottom - block_top).max(0.0);
         if let Some(slot) = ctx.block_heights.get_mut(block_idx) {
             *slot = Some(measured_h);
         }
+
+        let block_rect = egui::Rect::from_min_max(
+            egui::pos2(left_x, block_top),
+            egui::pos2(left_x + avail_w, block_bottom.max(block_top + 1.0)),
+        );
+        if ctx.highlighted_block == Some(block_idx) {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(left_x - 10.0, block_top),
+                egui::pos2(left_x - 6.0, block_bottom.max(block_top + 4.0)),
+            );
+            ui.painter().rect_filled(
+                bar,
+                CornerRadius::same(2),
+                ctx.palette.ui.accent.to_color32(),
+            );
+        }
+
+        if let Some(pos) = pointer_pos
+            && block_rect.contains(pos)
+            && matches!(*ctx.hovered_target, PreviewContextTarget::General)
+            && let Some(off) = block_byte_offset
+        {
+            *ctx.hovered_target = PreviewContextTarget::Block { byte_offset: off };
+        }
     }
+    if matches!(*ctx.hovered_target, PreviewContextTarget::General)
+        && let Some(off) = nearest_block_offset.or_else(|| ctx.block_ranges.first().map(|r| r.start))
+    {
+        *ctx.hovered_target = PreviewContextTarget::Block { byte_offset: off };
+    }
+    ctx.active_block_byte_offset = None;
 }
 
 fn render_block(
@@ -405,7 +464,7 @@ fn render_code_block(
     let pad = ctx.zoom.scaled(10.0).round() as i8;
     let code_font = FontId::monospace(scaled_font(ctx.zoom, 14.0));
 
-    egui::Frame::NONE
+    let frame_resp = egui::Frame::NONE
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(radius))
@@ -498,6 +557,14 @@ fn render_code_block(
                     ui.add(egui::Label::new(egui::WidgetText::Galley(galley)).selectable(true));
                 });
         });
+
+    if ui.rect_contains_pointer(frame_resp.response.rect) {
+        *ctx.hovered_target = PreviewContextTarget::CodeBlock {
+            lang: lang.map(str::to_owned),
+            code: code.to_owned(),
+            block_byte_offset: ctx.active_block_byte_offset,
+        };
+    }
 }
 
 fn render_table(
@@ -924,6 +991,13 @@ fn render_image(
         .max_width(max_w)
         .corner_radius(CornerRadius::same(ctx.zoom.scaled(4.0).round() as u8));
     let resp = ui.add(img);
+    if ui.rect_contains_pointer(resp.rect) {
+        *ctx.hovered_target = PreviewContextTarget::Image {
+            url: url.to_owned(),
+            alt: alt.to_owned(),
+            block_byte_offset: ctx.active_block_byte_offset,
+        };
+    }
     if !title.is_empty() {
         resp.on_hover_text(title);
     } else if !alt.is_empty() {
@@ -1082,6 +1156,10 @@ fn render_inline_line_wrapped(
                     let hovered = resp.hovered();
                     if hovered {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        *ctx.hovered_target = PreviewContextTarget::Link {
+                            url: url.clone(),
+                            block_byte_offset: ctx.active_block_byte_offset,
+                        };
                     }
                     let resp = if !run.link_title.is_empty() {
                         resp.on_hover_text(&run.link_title)
@@ -1092,7 +1170,7 @@ fn render_inline_line_wrapped(
                         emit_link_action(url, ctx);
                     }
                 } else {
-                    ui.label(job);
+                    ui.add(egui::Label::new(job).selectable(true));
                 }
             }
         }

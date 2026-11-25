@@ -10,9 +10,11 @@ use egui::{
 };
 
 use crate::document::Document;
+use crate::editor::reveal_in_preview_label;
 use crate::model::{
-    AppConfig, CsvDelimiter, DataToolAction, FileType, FormatAction, HeadingAnchor, MAX_ZOOM,
-    MIN_ZOOM, StructuredViewMode, ThemeMode, ThemePalette, ViewMode, ZoomState,
+    AppConfig, CsvDelimiter, DataToolAction, EditAction, EditCapabilities, FileType, FormatAction,
+    HeadingAnchor, MAX_ZOOM, MIN_ZOOM, StructuredViewMode, ThemeMode, ThemePalette, ViewMode,
+    ZoomState,
 };
 use crate::theme::ThemeRegistry;
 
@@ -23,6 +25,7 @@ const TOOLBAR_BTN_H: f32 = 32.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarIcon {
     File,
+    Edit,
     Bold,
     Italic,
     Strike,
@@ -58,6 +61,7 @@ pub enum ToolbarIcon {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarItem {
     FileMenu,
+    EditMenu,
     FormatButton {
         icon: ToolbarIcon,
         tooltip: &'static str,
@@ -95,7 +99,7 @@ pub struct ToolbarProfile {
 
 const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
-        items: &[ToolbarItem::FileMenu],
+        items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
@@ -232,7 +236,7 @@ const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
 
 const JSON_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
-        items: &[ToolbarItem::FileMenu],
+        items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
@@ -284,7 +288,7 @@ const JSON_GROUPS: &[ToolbarGroup] = &[
 
 const XML_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
-        items: &[ToolbarItem::FileMenu],
+        items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
@@ -336,7 +340,7 @@ const XML_GROUPS: &[ToolbarGroup] = &[
 
 const CSV_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
-        items: &[ToolbarItem::FileMenu],
+        items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
@@ -378,7 +382,7 @@ const CSV_GROUPS: &[ToolbarGroup] = &[
 
 const PLAIN_TEXT_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
-        items: &[ToolbarItem::FileMenu],
+        items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
@@ -432,6 +436,7 @@ pub enum ToolbarAction {
     SaveAs,
     RegisterFileAssociations,
     UnregisterFileAssociations,
+    Edit(EditAction),
     Format(FormatAction),
     DataTool(DataToolAction),
     SetStructuredViewMode(StructuredViewMode),
@@ -539,6 +544,7 @@ pub fn render_top_toolbar(
     active_palette: &ThemePalette,
     is_dirty: bool,
     file_assoc_registered: bool,
+    edit_caps: EditCapabilities,
     structured_mode: StructuredViewMode,
     csv_delimiter: CsvDelimiter,
     detected_csv_delimiter: Option<u8>,
@@ -571,6 +577,16 @@ pub fn render_top_toolbar(
                             config,
                             is_dirty,
                             file_assoc_registered,
+                            active_palette,
+                            &mut actions,
+                        );
+                    }
+                    ToolbarItem::EditMenu => {
+                        render_edit_menu(
+                            ui,
+                            file_type,
+                            structured_mode,
+                            edit_caps,
                             active_palette,
                             &mut actions,
                         );
@@ -922,6 +938,206 @@ fn render_file_menu(
         }
         #[cfg(not(windows))]
         let _ = file_assoc_registered;
+    });
+    ui.spacing_mut().button_padding = prev_pad;
+}
+
+fn render_edit_menu(
+    ui: &mut Ui,
+    file_type: FileType,
+    structured_mode: StructuredViewMode,
+    caps: EditCapabilities,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let icon = icon_atom(
+        ToolbarIcon::Edit,
+        15.0,
+        palette.ui.text_primary.to_color32(),
+    );
+    let text = RichText::new("Edit")
+        .strong()
+        .size(13.5)
+        .color(palette.ui.text_primary.to_color32());
+    let chevron = icon_atom(
+        ToolbarIcon::ChevronDown,
+        11.0,
+        palette.ui.text_muted.to_color32(),
+    );
+
+    let btn = Button::new((icon, text, chevron))
+        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .fill(palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(6));
+
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    MenuButton::from_button(btn).ui(ui, |ui| {
+        ui.spacing_mut().button_padding = prev_pad;
+        ui.set_min_width(220.0);
+
+        if ui
+            .add_enabled(caps.can_undo, Button::new("Undo").shortcut_text("Ctrl+Z"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::Edit(EditAction::Undo));
+            ui.close();
+        }
+        if ui
+            .add_enabled(caps.can_redo, Button::new("Redo").shortcut_text("Ctrl+Y"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::Edit(EditAction::Redo));
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui
+            .add_enabled(caps.can_cut, Button::new("Cut").shortcut_text("Ctrl+X"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::Edit(EditAction::Cut));
+            ui.close();
+        }
+        if ui
+            .add_enabled(caps.can_copy, Button::new("Copy").shortcut_text("Ctrl+C"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::Edit(EditAction::Copy));
+            ui.close();
+        }
+        if ui
+            .add_enabled(caps.can_paste, Button::new("Paste").shortcut_text("Ctrl+V"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::Edit(EditAction::Paste));
+            ui.close();
+        }
+        if ui
+            .add_enabled(caps.can_delete, Button::new("Delete").shortcut_text("Del"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::Edit(EditAction::Delete));
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui
+            .add_enabled(
+                caps.can_select_all,
+                Button::new("Select All").shortcut_text("Ctrl+A"),
+            )
+            .clicked()
+        {
+            actions.push(ToolbarAction::Edit(EditAction::SelectAll));
+            ui.close();
+        }
+
+        if file_type.supports_preview() {
+            ui.separator();
+            let reveal_label = reveal_in_preview_label(file_type, structured_mode);
+            if ui
+                .add_enabled(
+                    caps.can_reveal_in_preview,
+                    Button::new(reveal_label).shortcut_text("Ctrl+Shift+R"),
+                )
+                .clicked()
+            {
+                actions.push(ToolbarAction::Edit(EditAction::RevealInPreview));
+                ui.close();
+            }
+        }
+
+        match file_type {
+            FileType::Markdown => {
+                ui.separator();
+                ui.menu_button("Format", |ui| {
+                    ui.set_min_width(185.0);
+                    for (label, shortcut, act) in [
+                        ("Bold", Some("Ctrl+B"), FormatAction::Bold),
+                        ("Italic", Some("Ctrl+I"), FormatAction::Italic),
+                        ("Strikethrough", None, FormatAction::Strikethrough),
+                        ("Inline Code", None, FormatAction::InlineCode),
+                        ("Heading 1", None, FormatAction::Heading(1)),
+                        ("Heading 2", None, FormatAction::Heading(2)),
+                        ("Heading 3", None, FormatAction::Heading(3)),
+                        ("Blockquote", None, FormatAction::Blockquote),
+                        ("Code Block", None, FormatAction::CodeBlock),
+                    ] {
+                        let b = if let Some(sc) = shortcut {
+                            Button::new(label).shortcut_text(sc)
+                        } else {
+                            Button::new(label)
+                        };
+                        if ui.add(b).clicked() {
+                            actions.push(ToolbarAction::Format(act));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.menu_button("Insert", |ui| {
+                    ui.set_min_width(185.0);
+                    for (label, shortcut, act) in [
+                        ("Link", Some("Ctrl+K"), FormatAction::Link),
+                        ("Image", None, FormatAction::Image),
+                        ("Bullet List", None, FormatAction::BulletList),
+                        ("Numbered List", None, FormatAction::NumberedList),
+                        ("Task List", None, FormatAction::TaskList),
+                        ("Table", None, FormatAction::Table),
+                        ("Horizontal Rule", None, FormatAction::HorizontalRule),
+                    ] {
+                        let b = if let Some(sc) = shortcut {
+                            Button::new(label).shortcut_text(sc)
+                        } else {
+                            Button::new(label)
+                        };
+                        if ui.add(b).clicked() {
+                            actions.push(ToolbarAction::Format(act));
+                            ui.close();
+                        }
+                    }
+                });
+                if ui
+                    .add_enabled(
+                        caps.can_paste,
+                        Button::new("Trigger Completions").shortcut_text("Ctrl+Space"),
+                    )
+                    .clicked()
+                {
+                    actions.push(ToolbarAction::Edit(EditAction::TriggerCompletions));
+                    ui.close();
+                }
+            }
+            FileType::Json | FileType::Xml => {
+                ui.separator();
+                if ui
+                    .add(Button::new("Format / Pretty-Print").shortcut_text("Ctrl+Shift+F"))
+                    .clicked()
+                {
+                    actions.push(ToolbarAction::DataTool(DataToolAction::PrettyPrint));
+                    ui.close();
+                }
+                if ui.button("Minify").clicked() {
+                    actions.push(ToolbarAction::DataTool(DataToolAction::Minify));
+                    ui.close();
+                }
+                if ui.button("Validate").clicked() {
+                    actions.push(ToolbarAction::DataTool(DataToolAction::Validate));
+                    ui.close();
+                }
+            }
+            FileType::Csv => {
+                ui.separator();
+                if ui.button("Validate CSV").clicked() {
+                    actions.push(ToolbarAction::DataTool(DataToolAction::Validate));
+                    ui.close();
+                }
+            }
+            FileType::PlainText => {}
+        }
     });
     ui.spacing_mut().button_padding = prev_pad;
 }
@@ -1471,6 +1687,22 @@ fn paint_toolbar_icon(
             painter.line(vec![p(0.60, 0.10), p(0.60, 0.32), p(0.82, 0.32)], thin_stroke);
             painter.line_segment([p(0.34, 0.52), p(0.68, 0.52)], thin_stroke);
             painter.line_segment([p(0.34, 0.70), p(0.60, 0.70)], thin_stroke);
+        }
+        ToolbarIcon::Edit => {
+            // Diagonal pencil body + tip
+            painter.line(
+                vec![
+                    p(0.16, 0.84),
+                    p(0.22, 0.62),
+                    p(0.68, 0.16),
+                    p(0.84, 0.32),
+                    p(0.38, 0.78),
+                    p(0.16, 0.84),
+                ],
+                stroke,
+            );
+            painter.line_segment([p(0.57, 0.27), p(0.73, 0.43)], thin_stroke);
+            painter.line_segment([p(0.22, 0.62), p(0.38, 0.78)], thin_stroke);
         }
         ToolbarIcon::Bold => {
             painter.line_segment([p(0.28, 0.18), p(0.28, 0.82)], bold_stroke);
@@ -2250,6 +2482,7 @@ mod tests {
 
     const ALL_TOOLBAR_ICONS: &[ToolbarIcon] = &[
         ToolbarIcon::File,
+        ToolbarIcon::Edit,
         ToolbarIcon::Bold,
         ToolbarIcon::Italic,
         ToolbarIcon::Strike,
@@ -2384,8 +2617,23 @@ mod tests {
                 | ToolbarItem::ScrollSyncToggle
         )));
         assert!(profile_contains(txt, |item| matches!(item, ToolbarItem::FileMenu)));
+        assert!(profile_contains(txt, |item| matches!(item, ToolbarItem::EditMenu)));
         assert!(profile_contains(txt, |item| matches!(item, ToolbarItem::LineNumbersToggle)));
         assert!(profile_contains(txt, |item| matches!(item, ToolbarItem::ThemePicker)));
+
+        for ft in [
+            FileType::Markdown,
+            FileType::Json,
+            FileType::Xml,
+            FileType::Csv,
+            FileType::PlainText,
+        ] {
+            let prof = toolbar_profile_for(ft);
+            assert!(
+                profile_contains(prof, |item| matches!(item, ToolbarItem::EditMenu)),
+                "EditMenu should be present for {ft:?}"
+            );
+        }
     }
 
     #[test]
@@ -2414,6 +2662,7 @@ mod tests {
                     &palette,
                     false,
                     false,
+                    EditCapabilities::default(),
                     ft.default_structured_mode(),
                     CsvDelimiter::Auto,
                     Some(b','),

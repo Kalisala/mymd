@@ -9,8 +9,10 @@ use egui::{
 };
 
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
-use crate::structured::model::{DiagramBadgeKind, DiagramGraph, DiagramNode};
-use crate::structured::{blend_color, scaled_font, value_kind_color};
+use crate::structured::model::{DiagramBadgeKind, DiagramGraph, DiagramNode, StructuredMenuContext};
+use crate::structured::{
+    blend_color, render_structured_common_menu_items, scaled_font, value_kind_color,
+};
 
 const COL_GAP: f32 = 64.0;
 const ROW_GAP: f32 = 16.0;
@@ -76,7 +78,10 @@ pub struct DiagramViewState {
     canvas_zoom: f32,
     collapsed_nodes: HashSet<usize>,
     selected_node: Option<usize>,
+    selected_prop_idx: Option<usize>,
+    context_prop_idx: Option<usize>,
     pending_fit: bool,
+    pending_center_node: Option<usize>,
     cached_doc_version: Option<u64>,
     cached_layout_key: Option<(u64, u64)>,
     layout: DiagramLayout,
@@ -89,7 +94,10 @@ impl Default for DiagramViewState {
             canvas_zoom: 1.0,
             collapsed_nodes: HashSet::new(),
             selected_node: None,
+            selected_prop_idx: None,
+            context_prop_idx: None,
             pending_fit: true,
+            pending_center_node: None,
             cached_doc_version: None,
             cached_layout_key: None,
             layout: DiagramLayout::default(),
@@ -98,11 +106,103 @@ impl Default for DiagramViewState {
 }
 
 impl DiagramViewState {
+    pub fn reveal_byte_offset(&mut self, graph: &DiagramGraph, byte_offset: usize) -> bool {
+        if graph.nodes.is_empty() {
+            return false;
+        }
+        let mut parent_of: HashMap<usize, usize> = HashMap::new();
+        for edge in &graph.edges {
+            parent_of.insert(edge.to_node, edge.from_node);
+        }
+
+        // Compute depth of each node from root for tie-breaking deepest match.
+        let depth_of = |mut id: usize| -> usize {
+            let mut d = 0usize;
+            while let Some(&p) = parent_of.get(&id) {
+                d += 1;
+                id = p;
+                if d > 256 {
+                    break;
+                }
+            }
+            d
+        };
+
+        let mut best_contain: Option<(usize, usize, usize)> = None; // (depth, span, node_id)
+        let mut best_prec: Option<(usize, usize, usize)> = None; // (byte_offset, depth, node_id)
+
+        for node in &graph.nodes {
+            let end = node.byte_end.max(node.byte_offset);
+            let d = depth_of(node.id);
+            if byte_offset >= node.byte_offset && byte_offset <= end && end > node.byte_offset {
+                let span = end - node.byte_offset;
+                let better = match best_contain {
+                    None => true,
+                    Some((bd, bs, _)) => d > bd || (d == bd && span < bs),
+                };
+                if better {
+                    best_contain = Some((d, span, node.id));
+                }
+            }
+            if node.byte_offset <= byte_offset {
+                let better = match best_prec {
+                    None => true,
+                    Some((bo, bd, _)) => node.byte_offset > bo || (node.byte_offset == bo && d > bd),
+                };
+                if better {
+                    best_prec = Some((node.byte_offset, d, node.id));
+                }
+            }
+        }
+
+        let Some(target_id) = best_contain.map(|t| t.2).or_else(|| best_prec.map(|t| t.2)) else {
+            return false;
+        };
+
+        // Expand any collapsed ancestors so target card is rendered.
+        let mut cur = target_id;
+        let mut uncollapsed = false;
+        while let Some(&parent_id) = parent_of.get(&cur) {
+            if self.collapsed_nodes.remove(&parent_id) {
+                uncollapsed = true;
+            }
+            cur = parent_id;
+        }
+        if uncollapsed {
+            self.cached_layout_key = None;
+        }
+
+        // Check if cursor also lands on a specific property row inside the matched card.
+        let matched_prop = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == target_id)
+            .and_then(|node| {
+                node.props
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        p.byte_end > p.byte_offset
+                            && byte_offset >= p.byte_offset
+                            && byte_offset <= p.byte_end
+                    })
+                    .min_by_key(|(_, p)| p.byte_end - p.byte_offset)
+                    .map(|(idx, _)| idx)
+            });
+
+        self.selected_node = Some(target_id);
+        self.selected_prop_idx = matched_prop;
+        self.pending_center_node = Some(target_id);
+        self.pending_fit = false;
+        true
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         graph: &DiagramGraph,
         doc_version: u64,
+        menu_ctx: StructuredMenuContext,
         palette: &ThemePalette,
         zoom: ZoomState,
     ) -> Vec<StructuredPreviewAction> {
@@ -112,7 +212,10 @@ impl DiagramViewState {
             self.cached_doc_version = Some(doc_version);
             self.collapsed_nodes.clear();
             self.selected_node = None;
+            self.selected_prop_idx = None;
+            self.context_prop_idx = None;
             self.pending_fit = true;
+            self.pending_center_node = None;
             self.cached_layout_key = None;
         }
 
@@ -122,12 +225,18 @@ impl DiagramViewState {
         }
 
         if graph.root.is_none() || graph.nodes.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("No diagram nodes to display.")
-                        .size(scaled_font(zoom, 13.0))
-                        .color(palette.ui.text_muted.to_color32()),
-                );
+            let resp = ui
+                .centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("No diagram nodes to display.")
+                            .size(scaled_font(zoom, 13.0))
+                            .color(palette.ui.text_muted.to_color32()),
+                    );
+                })
+                .response;
+            resp.container_context_menu(|ui| {
+                ui.set_min_width(195.0);
+                render_structured_common_menu_items(ui, menu_ctx, false, &mut actions);
             });
             return actions;
         }
@@ -163,6 +272,9 @@ impl DiagramViewState {
         if self.pending_fit {
             self.fit_to_rect(canvas_rect, zoom.factor);
             self.pending_fit = false;
+        }
+        if let Some(center_id) = self.pending_center_node.take() {
+            self.center_card_in_rect(center_id, canvas_rect, zoom.factor);
         }
 
         let hud_rect = compute_hud_rect(canvas_rect, zoom);
@@ -266,6 +378,7 @@ impl DiagramViewState {
         // Interactive cards (rendered in canvas clip)
         let cull_rect = canvas_rect.expand(40.0);
         let mut toggle_collapse: Option<usize> = None;
+        let mut center_card_req: Option<usize> = None;
         let mut pointer_over_collapse_btn = false;
         let mut pointer_over_copy_btn = false;
 
@@ -307,6 +420,11 @@ impl DiagramViewState {
                 screen_rect,
                 eff_scale,
                 is_selected,
+                if is_selected {
+                    self.selected_prop_idx
+                } else {
+                    None
+                },
                 card_hovered,
                 palette,
             );
@@ -453,21 +571,149 @@ impl DiagramViewState {
             if !pointer_over_hud && !collapse_clicked && !copy_clicked {
                 if card_resp.double_clicked() {
                     self.selected_node = Some(node.id);
+                    self.selected_prop_idx = None;
                     actions.push(StructuredPreviewAction::CopyText {
                         label: "path".to_owned(),
                         text: node.path.clone(),
                     });
                 } else if card_resp.clicked() {
                     self.selected_node = Some(node.id);
-                    actions.push(StructuredPreviewAction::JumpToByte(node.byte_offset));
+                    let clicked_prop = pointer_pos.and_then(|p| {
+                        prop_index_at_screen_y(card, screen_rect, eff_scale, p.y)
+                    });
+                    self.selected_prop_idx = clicked_prop;
+                    let jump_off = clicked_prop
+                        .and_then(|idx| node.props.get(idx))
+                        .filter(|p| p.byte_end > p.byte_offset)
+                        .map(|p| p.byte_offset)
+                        .unwrap_or(node.byte_offset);
+                    actions.push(StructuredPreviewAction::JumpToByte(jump_off));
                 }
             }
+
+            if !pointer_over_hud && card_resp.secondary_clicked() {
+                self.selected_node = Some(node.id);
+                let prop_idx = pointer_pos
+                    .and_then(|p| prop_index_at_screen_y(card, screen_rect, eff_scale, p.y));
+                self.selected_prop_idx = prop_idx;
+                self.context_prop_idx = prop_idx;
+            }
+
+            let ctx_prop = self.context_prop_idx.and_then(|idx| node.props.get(idx));
+            card_resp.context_menu(|ui| {
+                ui.set_min_width(205.0);
+                if ui.button("Copy Path").clicked() {
+                    actions.push(StructuredPreviewAction::CopyText {
+                        label: "path".to_owned(),
+                        text: node.path.clone(),
+                    });
+                    ui.close();
+                }
+                if let Some(prop) = ctx_prop {
+                    if ui
+                        .button(format!("Copy Value ({})", prop.key))
+                        .clicked()
+                    {
+                        actions.push(StructuredPreviewAction::CopyText {
+                            label: format!("\"{}\" value", prop.key),
+                            text: prop.value.clone(),
+                        });
+                        ui.close();
+                    }
+                    if ui
+                        .button(format!("Copy \"{}: {}\"", prop.key, "…"))
+                        .clicked()
+                    {
+                        actions.push(StructuredPreviewAction::CopyText {
+                            label: "property".to_owned(),
+                            text: format!("{}: {}", prop.key, prop.value),
+                        });
+                        ui.close();
+                    }
+                }
+                let jump_off = ctx_prop
+                    .filter(|p| p.byte_end > p.byte_offset)
+                    .map(|p| p.byte_offset)
+                    .unwrap_or(node.byte_offset);
+                if ui.button("Jump to Source").clicked() {
+                    actions.push(StructuredPreviewAction::JumpToByte(jump_off));
+                    ui.close();
+                }
+                ui.separator();
+                if !node.children.is_empty() {
+                    let toggle_label = if is_collapsed {
+                        "Expand Children"
+                    } else {
+                        "Collapse Children"
+                    };
+                    if ui.button(toggle_label).clicked() {
+                        toggle_collapse = Some(node.id);
+                        ui.close();
+                    }
+                }
+                if ui.button("Center Card in View").clicked() {
+                    center_card_req = Some(node.id);
+                    ui.close();
+                }
+                render_structured_common_menu_items(ui, menu_ctx, true, &mut actions);
+            });
         }
 
         if let Some(node_id) = toggle_collapse {
             if !self.collapsed_nodes.remove(&node_id) {
                 self.collapsed_nodes.insert(node_id);
             }
+        }
+        if let Some(node_id) = center_card_req {
+            self.center_card_in_rect(node_id, canvas_rect, zoom.factor);
+        }
+
+        // Canvas background context menu (fires when right-click is not on a card).
+        let mut do_fit = false;
+        let mut do_reset_zoom = false;
+        let mut do_expand_all = false;
+        let mut do_collapse_all = false;
+        let has_collapsible = graph.nodes.iter().any(|n| !n.children.is_empty());
+        canvas_resp.context_menu(|ui| {
+            ui.set_min_width(195.0);
+            if ui.button("Fit to View").clicked() {
+                do_fit = true;
+                ui.close();
+            }
+            if ui.button("Reset Canvas Zoom (100%)").clicked() {
+                do_reset_zoom = true;
+                ui.close();
+            }
+            if has_collapsible {
+                ui.separator();
+                if ui.button("Expand All Cards").clicked() {
+                    do_expand_all = true;
+                    ui.close();
+                }
+                if ui.button("Collapse All Cards").clicked() {
+                    do_collapse_all = true;
+                    ui.close();
+                }
+            }
+            render_structured_common_menu_items(ui, menu_ctx, true, &mut actions);
+        });
+        if do_fit {
+            self.fit_to_rect(canvas_rect, zoom.factor);
+        }
+        if do_reset_zoom {
+            self.zoom_around_point(canvas_rect.left_top(), canvas_rect.center(), 1.0, zoom.factor);
+        }
+        if do_expand_all {
+            self.collapsed_nodes.clear();
+            self.cached_layout_key = None;
+        }
+        if do_collapse_all {
+            for node in &graph.nodes {
+                if !node.children.is_empty() && Some(node.id) != graph.root {
+                    self.collapsed_nodes.insert(node.id);
+                }
+            }
+            self.cached_layout_key = None;
         }
 
         // Pan on canvas drag when not over interactive buttons / HUD.
@@ -498,6 +744,18 @@ impl DiagramViewState {
         let mouse_world = (cursor - origin - self.pan) / old_scale;
         self.canvas_zoom = new_canvas_zoom;
         self.pan = cursor - origin - mouse_world * new_scale;
+    }
+
+    fn center_card_in_rect(&mut self, node_id: usize, canvas_rect: Rect, zoom_factor: f32) {
+        let Some(card) = self.layout.cards.get(&node_id) else {
+            return;
+        };
+        if self.canvas_zoom < 0.8 {
+            self.canvas_zoom = 0.9;
+        }
+        let eff_scale = self.canvas_zoom * zoom_factor.max(0.1);
+        self.pan = (canvas_rect.center() - canvas_rect.left_top())
+            - card.rect.center().to_vec2() * eff_scale;
     }
 
     fn fit_to_rect(&mut self, canvas_rect: Rect, zoom_factor: f32) {
@@ -706,6 +964,21 @@ fn paint_dot_grid(
     }
 }
 
+fn prop_index_at_screen_y(
+    card: &CardLayout,
+    screen_rect: Rect,
+    scale: f32,
+    screen_y: f32,
+) -> Option<usize> {
+    let props_top = screen_rect.top() + card.header_h * scale;
+    if screen_y < props_top || card.visible_props == 0 {
+        return None;
+    }
+    let row_h = (card.prop_row_h * scale).max(1.0);
+    let idx = ((screen_y - props_top) / row_h).floor() as usize;
+    (idx < card.visible_props).then_some(idx)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_diagram_card(
     painter: &egui::Painter,
@@ -714,6 +987,7 @@ fn paint_diagram_card(
     screen_rect: Rect,
     scale: f32,
     is_selected: bool,
+    selected_prop_idx: Option<usize>,
     is_hovered: bool,
     palette: &ThemePalette,
 ) {
@@ -762,7 +1036,8 @@ fn paint_diagram_card(
             Pos2::new(screen_rect.left(), y),
             Vec2::new(screen_rect.width(), prop_h),
         );
-        if idx % 2 == 1 {
+        let is_prop_selected = selected_prop_idx == Some(idx);
+        if is_prop_selected || idx % 2 == 1 {
             let is_bottom_row = idx + 1 == card.visible_props && card.overflow_props == 0;
             let row_rounding = CornerRadius {
                 nw: 0,
@@ -770,11 +1045,16 @@ fn paint_diagram_card(
                 sw: if is_bottom_row { rounding.sw } else { 0 },
                 se: if is_bottom_row { rounding.se } else { 0 },
             };
-            painter.rect_filled(
-                row_rect,
-                row_rounding,
-                palette.preview.table_stripe_bg.to_color32(),
-            );
+            let fill = if is_prop_selected {
+                blend_color(
+                    palette.ui.bg_elevated.to_color32(),
+                    palette.ui.accent.to_color32(),
+                    0.28,
+                )
+            } else {
+                palette.preview.table_stripe_bg.to_color32()
+            };
+            painter.rect_filled(row_rect, row_rounding, fill);
         }
 
         let key_color = palette.editor.heading.to_color32();
@@ -1257,24 +1537,31 @@ mod tests {
                     badge_kind: DiagramBadgeKind::Object,
                     path: "$".to_owned(),
                     byte_offset: 0,
+                    byte_end: 80,
                     props: vec![
                         DiagramProp {
                             key: "name".to_owned(),
                             value: "\"mymd\"".to_owned(),
                             kind: ValueKind::String,
                             child_node_id: None,
+                            byte_offset: 2,
+                            byte_end: 18,
                         },
                         DiagramProp {
                             key: "server".to_owned(),
                             value: "{1}".to_owned(),
                             kind: ValueKind::Object,
                             child_node_id: Some(2),
+                            byte_offset: 20,
+                            byte_end: 42,
                         },
                         DiagramProp {
                             key: "items".to_owned(),
                             value: "[2]".to_owned(),
                             kind: ValueKind::Array,
                             child_node_id: Some(3),
+                            byte_offset: 45,
+                            byte_end: 78,
                         },
                     ],
                     children: vec![2, 3],
@@ -1286,11 +1573,14 @@ mod tests {
                     badge_kind: DiagramBadgeKind::Object,
                     path: "$.server".to_owned(),
                     byte_offset: 20,
+                    byte_end: 42,
                     props: vec![DiagramProp {
                         key: "port".to_owned(),
                         value: "8080".to_owned(),
                         kind: ValueKind::Number,
                         child_node_id: None,
+                        byte_offset: 24,
+                        byte_end: 38,
                     }],
                     children: Vec::new(),
                 },
@@ -1301,18 +1591,23 @@ mod tests {
                     badge_kind: DiagramBadgeKind::Array,
                     path: "$.items".to_owned(),
                     byte_offset: 45,
+                    byte_end: 78,
                     props: vec![
                         DiagramProp {
                             key: "[0]".to_owned(),
                             value: "alpha".to_owned(),
                             kind: ValueKind::String,
                             child_node_id: None,
+                            byte_offset: 50,
+                            byte_end: 57,
                         },
                         DiagramProp {
                             key: "[1]".to_owned(),
                             value: "beta".to_owned(),
                             kind: ValueKind::String,
                             child_node_id: None,
+                            byte_offset: 60,
+                            byte_end: 66,
                         },
                     ],
                     children: Vec::new(),
@@ -1382,6 +1677,8 @@ mod tests {
                 value: format!("{i}"),
                 kind: ValueKind::Number,
                 child_node_id: None,
+                byte_offset: 0,
+                byte_end: 0,
             })
             .collect();
 
@@ -1402,15 +1699,29 @@ mod tests {
         let palette = registry.get("one-dark").clone();
         let ctx = egui::Context::default();
 
+        let menu_ctx = StructuredMenuContext {
+            file_type: crate::model::FileType::Json,
+            structured_mode: crate::model::StructuredViewMode::Diagram,
+            view_mode: crate::model::ViewMode::Split,
+            csv_delimiter: crate::model::CsvDelimiter::Auto,
+            csv_has_header: true,
+        };
         // Standard JSON-like tree
         let json_graph = sample_diagram();
         let mut state = DiagramViewState::default();
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, &json_graph, 1, &palette, ZoomState::default());
+            let actions = state.show(ui, &json_graph, 1, menu_ctx, &palette, ZoomState::default());
             assert!(actions.is_empty());
         });
         assert!(!out1.shapes.is_empty());
         out1.textures_delta.clear();
+
+        // Editor -> Diagram reveal uncollapses ancestor, selects card & matched property row.
+        state.collapsed_nodes.insert(1);
+        assert!(state.reveal_byte_offset(&json_graph, 30));
+        assert_eq!(state.selected_node, Some(2));
+        assert_eq!(state.selected_prop_idx, Some(0));
+        assert!(!state.collapsed_nodes.contains(&1));
 
         // CSV Schema diagram
         let csv_graph = DiagramGraph {
@@ -1423,11 +1734,14 @@ mod tests {
                     badge_kind: DiagramBadgeKind::CsvDataset,
                     path: "$".to_owned(),
                     byte_offset: 0,
+                    byte_end: 20,
                     props: vec![DiagramProp {
                         key: "id".to_owned(),
                         value: "number".to_owned(),
                         kind: ValueKind::Number,
                         child_node_id: Some(11),
+                        byte_offset: 0,
+                        byte_end: 2,
                     }],
                     children: vec![11],
                 },
@@ -1438,11 +1752,14 @@ mod tests {
                     badge_kind: DiagramBadgeKind::CsvColumn,
                     path: "$[*].id".to_owned(),
                     byte_offset: 0,
+                    byte_end: 2,
                     props: vec![DiagramProp {
                         key: "sample".to_owned(),
                         value: "42".to_owned(),
                         kind: ValueKind::Number,
                         child_node_id: None,
+                        byte_offset: 0,
+                        byte_end: 2,
                     }],
                     children: Vec::new(),
                 },
@@ -1457,7 +1774,7 @@ mod tests {
             total_source_nodes: 50,
         };
         let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, &csv_graph, 2, &palette, ZoomState::default());
+            let actions = state.show(ui, &csv_graph, 2, menu_ctx, &palette, ZoomState::default());
             assert!(actions.is_empty());
         });
         assert!(!out2.shapes.is_empty());
@@ -1470,6 +1787,13 @@ mod tests {
         let palette = registry.get("github-light").clone();
         let ctx = egui::Context::default();
         let graph = sample_diagram();
+        let menu_ctx = StructuredMenuContext {
+            file_type: crate::model::FileType::Json,
+            structured_mode: crate::model::StructuredViewMode::Diagram,
+            view_mode: crate::model::ViewMode::Split,
+            csv_delimiter: crate::model::CsvDelimiter::Auto,
+            csv_has_header: true,
+        };
 
         // Render across two close canvas zoom levels and ensure text meshes scale smoothly
         // using fixed supersampled rasterization without breaking card borders.
@@ -1478,7 +1802,7 @@ mod tests {
 
         state.canvas_zoom = 1.0;
         let mut out_100 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &graph, 1, &palette, ZoomState::default());
+            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default());
         });
         let text_scales_100: Vec<f32> = out_100
             .shapes
@@ -1492,7 +1816,7 @@ mod tests {
 
         state.canvas_zoom = 1.07;
         let mut out_107 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &graph, 1, &palette, ZoomState::default());
+            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default());
         });
         let text_scales_107: Vec<f32> = out_107
             .shapes
@@ -1521,6 +1845,7 @@ mod tests {
                 card.rect,
                 1.07,
                 false,
+                None,
                 false,
                 &palette,
             );

@@ -14,12 +14,14 @@ const MAX_PREVIEW_CHARS: usize = 80;
 struct CsvField {
     value: String,
     byte_offset: usize,
+    byte_end: usize,
 }
 
 #[derive(Debug, Clone)]
 struct CsvRowData {
     fields: Vec<CsvField>,
     byte_offset: usize,
+    byte_end: usize,
 }
 
 pub fn detect_csv_delimiter(text: &str) -> u8 {
@@ -328,6 +330,7 @@ fn scan_csv(text: &str, delim: u8) -> Result<Vec<CsvRowData>, ParseDiagnostic> {
                 fields.push(CsvField {
                     value,
                     byte_offset: field_byte_offset,
+                    byte_end: base_offset + pos,
                 });
             } else {
                 let start = pos;
@@ -341,6 +344,7 @@ fn scan_csv(text: &str, delim: u8) -> Result<Vec<CsvRowData>, ParseDiagnostic> {
                 fields.push(CsvField {
                     value: body[start..pos].to_owned(),
                     byte_offset: field_byte_offset,
+                    byte_end: base_offset + pos,
                 });
             }
 
@@ -348,6 +352,7 @@ fn scan_csv(text: &str, delim: u8) -> Result<Vec<CsvRowData>, ParseDiagnostic> {
                 pos += 1;
                 continue;
             }
+            let row_byte_end = base_offset + pos;
             if pos < bytes.len() && bytes[pos] == b'\r' {
                 pos += 1;
                 if pos < bytes.len() && bytes[pos] == b'\n' {
@@ -356,13 +361,13 @@ fn scan_csv(text: &str, delim: u8) -> Result<Vec<CsvRowData>, ParseDiagnostic> {
             } else if pos < bytes.len() && bytes[pos] == b'\n' {
                 pos += 1;
             }
+            rows.push(CsvRowData {
+                fields,
+                byte_offset: row_byte_offset,
+                byte_end: row_byte_end,
+            });
             break;
         }
-
-        rows.push(CsvRowData {
-            fields,
-            byte_offset: row_byte_offset,
-        });
     }
 
     Ok(rows)
@@ -573,6 +578,7 @@ fn build_document(
                 path: "$".to_owned(),
                 copy_value: String::new(),
                 byte_offset: 0,
+                byte_end: 0,
                 badge: Some("0 rows".to_owned()),
                 children: Vec::new(),
             })
@@ -589,30 +595,39 @@ fn build_document(
                     badge_kind: DiagramBadgeKind::CsvDataset,
                     path: "$".to_owned(),
                     byte_offset: 0,
+                    byte_end: 0,
                     props: vec![
                         DiagramProp {
                             key: "rows".to_owned(),
                             value: "0".to_owned(),
                             kind: ValueKind::Number,
                             child_node_id: None,
+                            byte_offset: 0,
+                            byte_end: 0,
                         },
                         DiagramProp {
                             key: "columns".to_owned(),
                             value: "0".to_owned(),
                             kind: ValueKind::Number,
                             child_node_id: None,
+                            byte_offset: 0,
+                            byte_end: 0,
                         },
                         DiagramProp {
                             key: "delimiter".to_owned(),
                             value: delim_name.to_owned(),
                             kind: ValueKind::String,
                             child_node_id: None,
+                            byte_offset: 0,
+                            byte_end: 0,
                         },
                         DiagramProp {
                             key: "header".to_owned(),
                             value: if has_header { "row 1" } else { "synthetic" }.to_owned(),
                             kind: ValueKind::String,
                             child_node_id: None,
+                            byte_offset: 0,
+                            byte_end: 0,
                         },
                     ],
                     children: Vec::new(),
@@ -631,6 +646,8 @@ fn build_document(
                 columns: Vec::new(),
                 rows: Vec::new(),
                 row_byte_offsets: Vec::new(),
+                row_byte_ends: Vec::new(),
+                cell_byte_ranges: Vec::new(),
             }]
         } else {
             Vec::new()
@@ -645,11 +662,13 @@ fn build_document(
         };
     }
 
+    let doc_end = rows.last().map_or(0, |r| r.byte_end);
     let max_cols = rows.iter().map(|r| r.fields.len()).max().unwrap_or(0);
     let data_slice = if has_header { &rows[1..] } else { rows };
 
     let mut col_names = Vec::with_capacity(max_cols);
     let mut col_offsets = Vec::with_capacity(max_cols);
+    let mut col_ends = Vec::with_capacity(max_cols);
     for c in 0..max_cols {
         let name = if has_header {
             rows[0]
@@ -662,13 +681,14 @@ fn build_document(
         } else {
             format!("Col {}", c + 1)
         };
-        let offset = rows[0]
+        let (offset, end) = rows[0]
             .fields
             .get(c)
-            .map(|f| f.byte_offset)
-            .unwrap_or(rows[0].byte_offset);
+            .map(|f| (f.byte_offset, f.byte_end))
+            .unwrap_or((rows[0].byte_offset, rows[0].byte_end));
         col_names.push(name);
         col_offsets.push(offset);
+        col_ends.push(end);
     }
 
     let need_table_rows = want_table || want_diagram;
@@ -682,10 +702,26 @@ fn build_document(
     } else {
         Vec::new()
     };
+    let mut row_byte_ends = if want_table {
+        Vec::with_capacity(data_slice.len())
+    } else {
+        Vec::new()
+    };
+    let mut cell_byte_ranges = if want_table {
+        Vec::with_capacity(data_slice.len())
+    } else {
+        Vec::new()
+    };
     if need_table_rows {
         for r in data_slice {
             if want_table {
                 row_byte_offsets.push(r.byte_offset);
+                row_byte_ends.push(r.byte_end);
+                let mut ranges = vec![(r.byte_offset, r.byte_offset); max_cols];
+                for (c, field) in r.fields.iter().enumerate() {
+                    ranges[c] = (field.byte_offset, field.byte_end);
+                }
+                cell_byte_ranges.push(ranges);
             }
             let mut vals = vec![String::new(); max_cols];
             for (c, field) in r.fields.iter().enumerate() {
@@ -716,7 +752,11 @@ fn build_document(
                     row_copy.push(',');
                 }
                 row_copy.push_str(cell_val);
-                let cell_offset = r.fields.get(c).map(|f| f.byte_offset).unwrap_or(r.byte_offset);
+                let (cell_offset, cell_end) = r
+                    .fields
+                    .get(c)
+                    .map(|f| (f.byte_offset, f.byte_end))
+                    .unwrap_or((r.byte_offset, r.byte_offset));
                 cell_nodes.push(TreeNode {
                     id: cell_id,
                     key: Some(col_name.clone()),
@@ -726,6 +766,7 @@ fn build_document(
                     path: format!("row[{row_num}].{col_name}"),
                     copy_value: cell_val.to_owned(),
                     byte_offset: cell_offset,
+                    byte_end: cell_end,
                     badge: None,
                     children: Vec::new(),
                 });
@@ -740,6 +781,7 @@ fn build_document(
                 path: format!("row[{row_num}]"),
                 copy_value: row_copy,
                 byte_offset: r.byte_offset,
+                byte_end: r.byte_end,
                 badge: Some(format!("{max_cols} cols")),
                 children: cell_nodes,
             });
@@ -762,6 +804,7 @@ fn build_document(
             path: "$".to_owned(),
             copy_value: String::new(),
             byte_offset: 0,
+            byte_end: doc_end,
             badge: Some(format!("{} rows", data_slice.len())),
             children: row_nodes,
         })
@@ -777,24 +820,32 @@ fn build_document(
                 value: data_slice.len().to_string(),
                 kind: ValueKind::Number,
                 child_node_id: None,
+                byte_offset: 0,
+                byte_end: 0,
             },
             DiagramProp {
                 key: "columns".to_owned(),
                 value: max_cols.to_string(),
                 kind: ValueKind::Number,
                 child_node_id: None,
+                byte_offset: 0,
+                byte_end: 0,
             },
             DiagramProp {
                 key: "delimiter".to_owned(),
                 value: delim_name.to_owned(),
                 kind: ValueKind::String,
                 child_node_id: None,
+                byte_offset: 0,
+                byte_end: 0,
             },
             DiagramProp {
                 key: "header".to_owned(),
                 value: if has_header { "row 1" } else { "synthetic" }.to_owned(),
                 kind: ValueKind::String,
                 child_node_id: None,
+                byte_offset: 0,
+                byte_end: 0,
             },
         ];
 
@@ -809,6 +860,7 @@ fn build_document(
             badge_kind: DiagramBadgeKind::CsvDataset,
             path: "$".to_owned(),
             byte_offset: 0,
+            byte_end: doc_end,
             props: Vec::new(),
             children: Vec::new(),
         });
@@ -822,6 +874,8 @@ fn build_document(
                 value: stats.inferred_type.to_owned(),
                 kind: value_kind_for_csv_type(stats.inferred_type),
                 child_node_id: Some(col_node_id),
+                byte_offset: col_offsets[c],
+                byte_end: col_ends[c],
             });
             root_children.push(col_node_id);
             diagram_edges.push(DiagramEdge {
@@ -848,18 +902,24 @@ fn build_document(
                     value: stats.inferred_type.to_owned(),
                     kind: value_kind_for_csv_type(stats.inferred_type),
                     child_node_id: None,
+                    byte_offset: col_offsets[c],
+                    byte_end: col_ends[c],
                 },
                 DiagramProp {
                     key: "non-empty".to_owned(),
                     value: format!("{}/{} ({pct}%)", stats.non_empty, stats.total),
                     kind: ValueKind::String,
                     child_node_id: None,
+                    byte_offset: col_offsets[c],
+                    byte_end: col_ends[c],
                 },
                 DiagramProp {
                     key: "distinct".to_owned(),
                     value: distinct_val,
                     kind: ValueKind::String,
                     child_node_id: None,
+                    byte_offset: col_offsets[c],
+                    byte_end: col_ends[c],
                 },
             ];
             if let Some(range) = stats.range {
@@ -868,6 +928,8 @@ fn build_document(
                     value: range,
                     kind: ValueKind::Number,
                     child_node_id: None,
+                    byte_offset: col_offsets[c],
+                    byte_end: col_ends[c],
                 });
             }
             if let Some(sample) = stats.sample {
@@ -876,6 +938,8 @@ fn build_document(
                     value: sample,
                     kind: ValueKind::String,
                     child_node_id: None,
+                    byte_offset: col_offsets[c],
+                    byte_end: col_ends[c],
                 });
             }
 
@@ -886,6 +950,7 @@ fn build_document(
                 badge_kind: DiagramBadgeKind::CsvColumn,
                 path: format!("$.{}", col_names[c]),
                 byte_offset: col_offsets[c],
+                byte_end: col_ends[c],
                 props: col_props,
                 children: Vec::new(),
             });
@@ -923,6 +988,8 @@ fn build_document(
             columns: table_columns,
             rows: table_rows,
             row_byte_offsets,
+            row_byte_ends,
+            cell_byte_ranges,
         }]
     } else {
         Vec::new()

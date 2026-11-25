@@ -558,12 +558,45 @@ pub struct CompletionRequest<'a> {
     pub explicit: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+    TriggerCompletions,
+    RevealInPreview,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EditCapabilities {
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub can_cut: bool,
+    pub can_copy: bool,
+    pub can_paste: bool,
+    pub can_delete: bool,
+    pub can_select_all: bool,
+    pub can_reveal_in_preview: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewAction {
     ToggleTask { byte_offset: usize },
     JumpToHeading { slug: String, byte_offset: usize },
+    JumpToByte(usize),
     OpenUrl(String),
     CopyCode(String),
+    CopyText { label: String, text: String },
+    SetViewMode(ViewMode),
+    ToggleOutline,
+    ToggleScrollSync,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,6 +610,14 @@ pub enum DataToolAction {
 pub enum StructuredPreviewAction {
     JumpToByte(usize),
     CopyText { label: String, text: String },
+    SetStructuredViewMode(StructuredViewMode),
+    DataTool(DataToolAction),
+    ToggleCsvHeader,
+    SetCsvDelimiter(CsvDelimiter),
+    SetViewMode(ViewMode),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

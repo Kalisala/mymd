@@ -3,36 +3,145 @@ pub mod renderer;
 pub mod syntax;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 
 use egui::text::LayoutJob;
+use egui::Button;
 
-use crate::model::{PreviewAction, ThemePalette, ZoomState};
+use crate::model::{PreviewAction, ThemePalette, ViewMode, ZoomState};
 use crate::preview::ast::{parse_markdown_with_offsets, Block};
-use crate::preview::renderer::{render_blocks, RenderContext};
+use crate::preview::renderer::{render_blocks, resolve_image_uri, RenderContext};
 use crate::preview::syntax::SyntaxHighlighter;
 
 pub fn parse_markdown(markdown: &str) -> Vec<Block> {
     ast::parse_markdown(markdown)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PreviewContextTarget {
+    #[default]
+    General,
+    Block {
+        byte_offset: usize,
+    },
+    Link {
+        url: String,
+        block_byte_offset: Option<usize>,
+    },
+    CodeBlock {
+        lang: Option<String>,
+        code: String,
+        block_byte_offset: Option<usize>,
+    },
+    Image {
+        url: String,
+        alt: String,
+        block_byte_offset: Option<usize>,
+    },
+}
+
+impl PreviewContextTarget {
+    pub fn block_byte_offset(&self) -> Option<usize> {
+        match self {
+            Self::General => None,
+            Self::Block { byte_offset } => Some(*byte_offset),
+            Self::Link {
+                block_byte_offset, ..
+            }
+            | Self::CodeBlock {
+                block_byte_offset, ..
+            }
+            | Self::Image {
+                block_byte_offset, ..
+            } => *block_byte_offset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewMenuContext {
+    pub view_mode: ViewMode,
+    pub show_outline: bool,
+    pub scroll_sync: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct PreviewCache {
     blocks: Vec<Block>,
+    block_ranges: Vec<Range<usize>>,
     heading_byte_offsets: HashMap<String, usize>,
     cached_revision: Option<u64>,
     heading_offsets: HashMap<String, f32>,
     syntax: SyntaxHighlighter,
     layout_key: Option<(u64, u32, u32, String)>,
     block_heights: Vec<Option<f32>>,
+    block_y_offsets: Vec<Option<f32>>,
     block_jobs: HashMap<u64, LayoutJob>,
     table_metrics_key: Option<(u64, String)>,
     table_base_metrics: HashMap<usize, (Vec<f32>, Vec<f32>)>,
+    highlighted_block: Option<usize>,
+    pending_reveal_block: Option<usize>,
+    last_hovered_target: PreviewContextTarget,
+    context_target: PreviewContextTarget,
+    context_selected_text: Option<String>,
 }
 
 impl PreviewCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn ensure_parsed(&mut self, markdown: &str, revision: u64) {
+        if self.cached_revision != Some(revision) {
+            let parsed = parse_markdown_with_offsets(markdown);
+            self.blocks = parsed.blocks;
+            self.block_ranges = parsed.block_ranges;
+            self.heading_byte_offsets = parsed.heading_byte_offsets;
+            self.cached_revision = Some(revision);
+            self.layout_key = None;
+            self.table_metrics_key = None;
+            self.highlighted_block = None;
+        }
+    }
+
+    /// Map a source byte offset in the Markdown editor to the matching preview block,
+    /// highlight it, and return its Y offset if already measured (or schedule scroll on next render).
+    pub fn reveal_byte_offset(&mut self, byte_offset: usize) -> Option<f32> {
+        if self.block_ranges.is_empty() {
+            return None;
+        }
+
+        let target_idx = self
+            .block_ranges
+            .iter()
+            .position(|r| byte_offset >= r.start && byte_offset <= r.end)
+            .or_else(|| {
+                self.block_ranges
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, r)| r.start <= byte_offset)
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or(0);
+
+        self.highlighted_block = Some(target_idx);
+        if let Some(Some(y)) = self.block_y_offsets.get(target_idx).copied() {
+            self.pending_reveal_block = None;
+            Some(y)
+        } else {
+            self.pending_reveal_block = Some(target_idx);
+            None
+        }
+    }
+
+    /// Take the resolved Y offset for a deferred reveal once its block was measured during render.
+    pub fn take_revealed_scroll_y(&mut self) -> Option<f32> {
+        let idx = self.pending_reveal_block?;
+        let y = self.block_y_offsets.get(idx).copied().flatten()?;
+        self.pending_reveal_block = None;
+        Some(y)
     }
 
     pub fn render(
@@ -44,14 +153,7 @@ impl PreviewCache {
         palette: &ThemePalette,
         zoom: ZoomState,
     ) -> Vec<PreviewAction> {
-        if self.cached_revision != Some(revision) {
-            let parsed = parse_markdown_with_offsets(markdown);
-            self.blocks = parsed.blocks;
-            self.heading_byte_offsets = parsed.heading_byte_offsets;
-            self.cached_revision = Some(revision);
-            self.layout_key = None;
-            self.table_metrics_key = None;
-        }
+        self.ensure_parsed(markdown, revision);
 
         let avail_w_px = ui.available_width().max(1.0).round() as u32;
         let zoom_pct = zoom.percent();
@@ -61,9 +163,15 @@ impl PreviewCache {
         if needs_layout_reset {
             self.layout_key = Some((revision, avail_w_px, zoom_pct, palette.id.clone()));
             self.block_heights = vec![None; self.blocks.len()];
+            self.block_y_offsets = vec![None; self.blocks.len()];
             self.block_jobs.clear();
-        } else if self.block_heights.len() != self.blocks.len() {
-            self.block_heights.resize(self.blocks.len(), None);
+        } else {
+            if self.block_heights.len() != self.blocks.len() {
+                self.block_heights.resize(self.blocks.len(), None);
+            }
+            if self.block_y_offsets.len() != self.blocks.len() {
+                self.block_y_offsets.resize(self.blocks.len(), None);
+            }
         }
 
         let needs_table_reset = self
@@ -78,6 +186,7 @@ impl PreviewCache {
         let origin_top = ui.cursor().top();
         self.heading_offsets.clear();
         let mut actions = Vec::new();
+        let mut hovered_target = PreviewContextTarget::General;
 
         let mut ctx = RenderContext {
             base_dir,
@@ -86,15 +195,204 @@ impl PreviewCache {
             syntax: &mut self.syntax,
             heading_offsets: &mut self.heading_offsets,
             heading_byte_offsets: &self.heading_byte_offsets,
+            block_ranges: &self.block_ranges,
             origin_top,
             actions: &mut actions,
             block_heights: &mut self.block_heights,
+            block_y_offsets: &mut self.block_y_offsets,
             block_jobs: &mut self.block_jobs,
             table_base_metrics: &mut self.table_base_metrics,
+            highlighted_block: self.highlighted_block,
+            force_measure_through: self.pending_reveal_block,
+            active_block_byte_offset: None,
+            hovered_target: &mut hovered_target,
         };
 
         render_blocks(ui, &self.blocks, &mut ctx);
+        self.last_hovered_target = hovered_target;
         actions
+    }
+
+    pub fn show_context_menu(
+        &mut self,
+        resp: &egui::Response,
+        menu_ctx: PreviewMenuContext,
+        base_dir: Option<&Path>,
+        full_markdown: &str,
+        live_selected_text: Option<&str>,
+        actions: &mut Vec<PreviewAction>,
+    ) {
+        if resp.container_secondary_clicked() {
+            self.context_target = self.last_hovered_target.clone();
+            self.context_selected_text = live_selected_text
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+
+        let target = self.context_target.clone();
+        let selected_text = self.context_selected_text.clone();
+
+        resp.container_context_menu(|ui| {
+            ui.set_min_width(215.0);
+
+            let mut had_target_items = false;
+            match &target {
+                PreviewContextTarget::Link { url, .. } => {
+                    had_target_items = true;
+                    if let Some(slug) = url.strip_prefix('#') {
+                        if ui.button("Jump to Heading").clicked() {
+                            let byte_offset = self
+                                .heading_byte_offsets
+                                .get(slug)
+                                .copied()
+                                .unwrap_or(0);
+                            actions.push(PreviewAction::JumpToHeading {
+                                slug: slug.to_owned(),
+                                byte_offset,
+                            });
+                            ui.close();
+                        }
+                    } else if ui.button("Open Link").clicked() {
+                        actions.push(PreviewAction::OpenUrl(url.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Copy Link Address").clicked() {
+                        actions.push(PreviewAction::CopyText {
+                            label: "link address".to_owned(),
+                            text: url.clone(),
+                        });
+                        ui.close();
+                    }
+                }
+                PreviewContextTarget::CodeBlock { code, .. } => {
+                    had_target_items = true;
+                    if ui.button("Copy Code Block").clicked() {
+                        actions.push(PreviewAction::CopyCode(code.clone()));
+                        ui.close();
+                    }
+                }
+                PreviewContextTarget::Image { url, .. } => {
+                    had_target_items = true;
+                    let resolved = resolve_image_uri(url, base_dir);
+                    if !resolved.starts_with("data:") && ui.button("Open Image").clicked() {
+                        actions.push(PreviewAction::OpenUrl(resolved));
+                        ui.close();
+                    }
+                    if ui.button("Copy Image Path / URL").clicked() {
+                        actions.push(PreviewAction::CopyText {
+                            label: "image URL".to_owned(),
+                            text: url.clone(),
+                        });
+                        ui.close();
+                    }
+                }
+                PreviewContextTarget::Block { .. } | PreviewContextTarget::General => {}
+            }
+
+            if had_target_items {
+                ui.separator();
+            }
+
+            if ui
+                .add_enabled(
+                    selected_text.is_some(),
+                    Button::new("Copy").shortcut_text("Ctrl+C"),
+                )
+                .clicked()
+            {
+                if let Some(sel) = selected_text.clone() {
+                    actions.push(PreviewAction::CopyText {
+                        label: "selection".to_owned(),
+                        text: sel,
+                    });
+                }
+                ui.close();
+            }
+
+            if let Some(byte_offset) = target.block_byte_offset()
+                && ui.button("Jump to Source").clicked()
+            {
+                actions.push(PreviewAction::JumpToByte(byte_offset));
+                ui.close();
+            }
+
+            if ui
+                .add_enabled(!full_markdown.is_empty(), Button::new("Copy Source Markdown"))
+                .clicked()
+            {
+                actions.push(PreviewAction::CopyText {
+                    label: "Markdown source".to_owned(),
+                    text: full_markdown.to_owned(),
+                });
+                ui.close();
+            }
+
+            ui.separator();
+
+            ui.menu_button("Layout", |ui| {
+                ui.set_min_width(150.0);
+                for (mode, name) in [
+                    (ViewMode::Split, "Split View"),
+                    (ViewMode::EditorOnly, "Editor Only"),
+                    (ViewMode::PreviewOnly, "Preview Only"),
+                ] {
+                    let label = if mode == menu_ctx.view_mode {
+                        format!("✓ {name}")
+                    } else {
+                        format!("   {name}")
+                    };
+                    if ui.button(label).clicked() {
+                        actions.push(PreviewAction::SetViewMode(mode));
+                        ui.close();
+                    }
+                }
+            });
+
+            ui.menu_button("Zoom", |ui| {
+                ui.set_min_width(175.0);
+                if ui
+                    .add(Button::new("Zoom In").shortcut_text("Ctrl++"))
+                    .clicked()
+                {
+                    actions.push(PreviewAction::ZoomIn);
+                    ui.close();
+                }
+                if ui
+                    .add(Button::new("Zoom Out").shortcut_text("Ctrl+-"))
+                    .clicked()
+                {
+                    actions.push(PreviewAction::ZoomOut);
+                    ui.close();
+                }
+                if ui
+                    .add(Button::new("Reset Zoom (100%)").shortcut_text("Ctrl+0"))
+                    .clicked()
+                {
+                    actions.push(PreviewAction::ZoomReset);
+                    ui.close();
+                }
+            });
+
+            let outline_label = if menu_ctx.show_outline {
+                "✓ Show Outline"
+            } else {
+                "   Show Outline"
+            };
+            if ui.button(outline_label).clicked() {
+                actions.push(PreviewAction::ToggleOutline);
+                ui.close();
+            }
+
+            let sync_label = if menu_ctx.scroll_sync {
+                "✓ Synchronized Scrolling"
+            } else {
+                "   Synchronized Scrolling"
+            };
+            if ui.button(sync_label).clicked() {
+                actions.push(PreviewAction::ToggleScrollSync);
+                ui.close();
+            }
+        });
     }
 
     pub fn heading_offset(&self, slug: &str) -> Option<f32> {
@@ -141,5 +439,22 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert!(matches!(blocks[0], Block::Heading { level: 1, .. }));
         assert!(matches!(blocks[1], Block::Paragraph(_)));
+    }
+
+    #[test]
+    fn reveal_byte_offset_highlights_matching_markdown_block() {
+        let md = "# Title\n\nParagraph text here.\n\n```rust\nlet x = 1;\n```\n";
+        let mut cache = PreviewCache::new();
+        cache.ensure_parsed(md, 1);
+        assert_eq!(cache.blocks.len(), 3);
+        assert_eq!(cache.block_ranges.len(), 3);
+
+        let para_off = md.find("Paragraph").unwrap() + 4;
+        cache.reveal_byte_offset(para_off);
+        assert_eq!(cache.highlighted_block, Some(1));
+
+        let code_off = md.find("let x").unwrap();
+        cache.reveal_byte_offset(code_off);
+        assert_eq!(cache.highlighted_block, Some(2));
     }
 }

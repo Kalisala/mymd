@@ -3,13 +3,23 @@ use std::cmp::Ordering;
 use egui::{Align2, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
-use crate::structured::model::{TableColumn, TableDataset};
-use crate::structured::scaled_font;
+use crate::structured::model::{StructuredMenuContext, TableColumn, TableDataset};
+use crate::structured::{
+    blend_color, render_filter_text_edit_context_menu, render_structured_common_menu_items,
+    scaled_font,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SortDir {
     Asc,
     Desc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TableUiCmd {
+    SetSort(Option<(usize, SortDir)>),
+    SetFilter(String),
+    ClearFilter,
 }
 
 #[derive(Debug, Default)]
@@ -22,14 +32,98 @@ pub struct TableViewState {
     base_col_widths: Vec<f32>,
     filter_sort_key: Option<(u64, usize, String, Option<(usize, SortDir)>)>,
     filtered_sorted_indices: Vec<usize>,
+    highlighted_cell: Option<(usize, usize, Option<usize>)>,
+    pending_scroll_row: Option<usize>,
+    pending_scroll_col: Option<usize>,
 }
 
 impl TableViewState {
+    pub fn reveal_byte_offset(&mut self, tables: &[TableDataset], byte_offset: usize) -> bool {
+        if tables.is_empty() {
+            return false;
+        }
+        // Score candidates: prefer exact cell hit in specialized dataset > exact row hit > closest preceding row.
+        let mut best: Option<(u8, usize, usize, usize, Option<usize>)> = None;
+        for (ds_idx, ds) in tables.iter().enumerate() {
+            let is_fallback_ds = matches!(ds.id.as_str(), "properties" | "all_elements");
+            let spec_bonus: u8 = if is_fallback_ds { 0 } else { 1 };
+
+            for r in 0..ds.rows.len() {
+                let row_start = ds.row_byte_offsets.get(r).copied().unwrap_or(0);
+                let row_end = ds.row_byte_ends.get(r).copied().unwrap_or(row_start).max(row_start);
+
+                // Check exact cell match first.
+                let mut matched_col: Option<usize> = None;
+                let mut cell_span = usize::MAX;
+                if let Some(cell_ranges) = ds.cell_byte_ranges.get(r) {
+                    for (c, &(cs, ce)) in cell_ranges.iter().enumerate() {
+                        if ce > cs && byte_offset >= cs && byte_offset <= ce {
+                            let span = ce - cs;
+                            if span < cell_span {
+                                cell_span = span;
+                                matched_col = Some(c);
+                            }
+                        }
+                    }
+                }
+
+                let (rank, span_or_dist) = if matched_col.is_some() {
+                    (4 + spec_bonus, cell_span)
+                } else if byte_offset >= row_start && byte_offset <= row_end && row_end > row_start {
+                    (2 + spec_bonus, row_end - row_start)
+                } else if row_start <= byte_offset {
+                    (spec_bonus, byte_offset - row_start)
+                } else {
+                    continue;
+                };
+
+                let is_better = match best {
+                    None => true,
+                    Some((b_rank, b_dist, _, _, _)) => {
+                        rank > b_rank || (rank == b_rank && span_or_dist < b_dist)
+                    }
+                };
+                if is_better {
+                    best = Some((rank, span_or_dist, ds_idx, r, matched_col));
+                }
+            }
+        }
+
+        let Some((_, _, ds_idx, src_row_idx, col_opt)) = best else {
+            return false;
+        };
+
+        if self.selected_dataset_idx != ds_idx {
+            self.selected_dataset_idx = ds_idx;
+            self.sort_col = None;
+            self.base_widths_key = None;
+        }
+
+        // Clear filter if it would hide the target row.
+        if !self.search_query.trim().is_empty() {
+            let q = self.search_query.trim().to_lowercase();
+            let row_matches = tables[ds_idx]
+                .rows
+                .get(src_row_idx)
+                .is_some_and(|row| row.iter().any(|c| c.to_lowercase().contains(&q)));
+            if !row_matches {
+                self.search_query.clear();
+            }
+        }
+
+        self.filter_sort_key = None;
+        self.highlighted_cell = Some((ds_idx, src_row_idx, col_opt));
+        self.pending_scroll_row = Some(src_row_idx);
+        self.pending_scroll_col = col_opt;
+        true
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         tables: &[TableDataset],
         doc_version: u64,
+        menu_ctx: StructuredMenuContext,
         palette: &ThemePalette,
         zoom: ZoomState,
     ) -> Vec<StructuredPreviewAction> {
@@ -52,15 +146,22 @@ impl TableViewState {
             }
             self.base_widths_key = None;
             self.filter_sort_key = None;
+            self.highlighted_cell = None;
         }
 
         if tables.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("No tabular datasets in this document.")
-                        .size(scaled_font(zoom, 13.0))
-                        .color(palette.ui.text_muted.to_color32()),
-                );
+            let resp = ui
+                .centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("No tabular datasets in this document.")
+                            .size(scaled_font(zoom, 13.0))
+                            .color(palette.ui.text_muted.to_color32()),
+                    );
+                })
+                .response;
+            resp.container_context_menu(|ui| {
+                ui.set_min_width(195.0);
+                render_structured_common_menu_items(ui, menu_ctx, false, &mut actions);
             });
             return actions;
         }
@@ -91,12 +192,18 @@ impl TableViewState {
         ui.add_space(zoom.scaled(4.0).round());
 
         if dataset.columns.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Selected dataset has no columns.")
-                        .size(scaled_font(zoom, 13.0))
-                        .color(palette.ui.text_muted.to_color32()),
-                );
+            let resp = ui
+                .centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Selected dataset has no columns.")
+                            .size(scaled_font(zoom, 13.0))
+                            .color(palette.ui.text_muted.to_color32()),
+                    );
+                })
+                .response;
+            resp.container_context_menu(|ui| {
+                ui.set_min_width(195.0);
+                render_structured_common_menu_items(ui, menu_ctx, false, &mut actions);
             });
             return actions;
         }
@@ -119,64 +226,137 @@ impl TableViewState {
         let table_w = gutter_w + col_widths.iter().sum::<f32>();
 
         let mut clicked_sort_col: Option<usize> = None;
+        let mut table_cmd: Option<TableUiCmd> = None;
+        let mut new_highlight: Option<(usize, usize, Option<usize>)> = None;
+        let has_filter = !self.search_query.is_empty();
+        let has_sort = self.sort_col.is_some();
 
-        egui::ScrollArea::horizontal()
+        let pending_h_scroll = self.pending_scroll_col.take().map(|col_idx| {
+            let x: f32 = col_widths.iter().take(col_idx).sum();
+            (x - ui.available_width() * 0.25).max(0.0)
+        });
+        let pending_v_scroll = self.pending_scroll_row.take().and_then(|src_row| {
+            self.filtered_sorted_indices
+                .iter()
+                .position(|&idx| idx == src_row)
+                .map(|vis_idx| {
+                    let y = (vis_idx as f32) * row_h;
+                    (y - ui.available_height() * 0.35).max(0.0)
+                })
+        });
+
+        let active_highlight = self
+            .highlighted_cell
+            .filter(|&(ds, _, _)| ds == dataset_idx)
+            .map(|(_, r, c)| (r, c));
+
+        let mut hscroll = egui::ScrollArea::horizontal()
             .id_salt(("mymd_structured_table_hscroll", dataset_idx))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                ui.set_min_width(table_w);
+            .auto_shrink([false, false]);
+        if let Some(hx) = pending_h_scroll {
+            hscroll = hscroll.horizontal_scroll_offset(hx);
+        }
 
-                render_table_header(
-                    ui,
-                    dataset,
-                    gutter_w,
-                    &col_widths,
-                    header_h,
-                    cell_pad_x,
-                    self.sort_col,
-                    palette,
-                    zoom,
-                    &mut clicked_sort_col,
-                );
+        let visible_indices = &self.filtered_sorted_indices;
 
-                // Sticky 1.5px header bottom divider.
-                let (div_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(table_w, 2.0), Sense::hover());
-                ui.painter().hline(
-                    div_rect.left()..=div_rect.right(),
-                    div_rect.top() + 0.75,
-                    Stroke::new(1.5, palette.preview.table_border.to_color32()),
-                );
+        hscroll.show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.set_min_width(table_w);
 
-                let body_h = ui.available_height().max(40.0);
-                let visible_len = self.filtered_sorted_indices.len();
+            render_table_header(
+                ui,
+                dataset,
+                visible_indices,
+                gutter_w,
+                &col_widths,
+                header_h,
+                cell_pad_x,
+                self.sort_col,
+                menu_ctx,
+                palette,
+                zoom,
+                &mut clicked_sort_col,
+                &mut table_cmd,
+                &mut actions,
+            );
 
-                egui::ScrollArea::vertical()
-                    .id_salt(("mymd_structured_table_vscroll", dataset_idx))
-                    .max_height(body_h)
-                    .wheel_scroll_multiplier(Vec2::new(1.0, 1.6))
-                    .auto_shrink([false, false])
-                    .show_rows(ui, row_h, visible_len, |ui, range| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for vis_idx in range {
-                            let src_row_idx = self.filtered_sorted_indices[vis_idx];
-                            render_table_data_row(
-                                ui,
-                                vis_idx,
-                                src_row_idx,
-                                dataset,
-                                gutter_w,
-                                &col_widths,
-                                row_h,
-                                cell_pad_x,
-                                palette,
-                                zoom,
-                                &mut actions,
-                            );
+            // Sticky 1.5px header bottom divider.
+            let (div_rect, _) =
+                ui.allocate_exact_size(Vec2::new(table_w, 2.0), Sense::hover());
+            ui.painter().hline(
+                div_rect.left()..=div_rect.right(),
+                div_rect.top() + 0.75,
+                Stroke::new(1.5, palette.preview.table_border.to_color32()),
+            );
+
+            let body_h = ui.available_height().max(40.0);
+            let visible_len = visible_indices.len();
+
+            let mut vscroll = egui::ScrollArea::vertical()
+                .id_salt(("mymd_structured_table_vscroll", dataset_idx))
+                .max_height(body_h)
+                .wheel_scroll_multiplier(Vec2::new(1.0, 1.6))
+                .auto_shrink([false, false]);
+            if let Some(vy) = pending_v_scroll {
+                vscroll = vscroll.vertical_scroll_offset(vy);
+            }
+
+            vscroll.show_rows(ui, row_h, visible_len, |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for vis_idx in range {
+                    let src_row_idx = visible_indices[vis_idx];
+                    let row_hl = active_highlight
+                        .filter(|&(hr, _)| hr == src_row_idx)
+                        .map(|(_, hc)| hc);
+                    render_table_data_row(
+                        ui,
+                        dataset_idx,
+                        vis_idx,
+                        src_row_idx,
+                        dataset,
+                        gutter_w,
+                        &col_widths,
+                        row_h,
+                        cell_pad_x,
+                        row_hl,
+                        menu_ctx,
+                        palette,
+                        zoom,
+                        &mut table_cmd,
+                        &mut new_highlight,
+                        &mut actions,
+                    );
+                }
+                let rem_h = ui.available_height();
+                if rem_h > 4.0 {
+                    let (_, bg_resp) =
+                        ui.allocate_exact_size(Vec2::new(table_w, rem_h), Sense::click());
+                    bg_resp.context_menu(|ui| {
+                        ui.set_min_width(195.0);
+                        if ui.button("Copy Visible Table (TSV)").clicked() {
+                            actions.push(StructuredPreviewAction::CopyText {
+                                label: "table (TSV)".to_owned(),
+                                text: format_visible_table_tsv(dataset, visible_indices),
+                            });
+                            ui.close();
                         }
+                        if has_filter && ui.button("Clear Filter").clicked() {
+                            table_cmd = Some(TableUiCmd::ClearFilter);
+                            ui.close();
+                        }
+                        if has_sort && ui.button("Clear Sort").clicked() {
+                            table_cmd = Some(TableUiCmd::SetSort(None));
+                            ui.close();
+                        }
+                        render_structured_common_menu_items(ui, menu_ctx, true, &mut actions);
                     });
+                }
             });
+        });
+
+        if let Some(hl) = new_highlight {
+            self.highlighted_cell = Some(hl);
+        }
 
         if let Some(col_idx) = clicked_sort_col {
             self.sort_col = match self.sort_col {
@@ -185,6 +365,23 @@ impl TableViewState {
                 _ => Some((col_idx, SortDir::Asc)),
             };
             self.filter_sort_key = None;
+        }
+
+        if let Some(cmd) = table_cmd {
+            match cmd {
+                TableUiCmd::SetSort(sort) => {
+                    self.sort_col = sort;
+                    self.filter_sort_key = None;
+                }
+                TableUiCmd::SetFilter(val) => {
+                    self.search_query = val;
+                    self.filter_sort_key = None;
+                }
+                TableUiCmd::ClearFilter => {
+                    self.search_query.clear();
+                    self.filter_sort_key = None;
+                }
+            }
         }
 
         actions
@@ -243,12 +440,13 @@ impl TableViewState {
                 }
 
                 let search_w = (ui.available_width() * 0.35).clamp(100.0, zoom.scaled(200.0));
-                ui.add(
+                let search_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
                         .hint_text("Filter rows…")
                         .font(FontId::new(font_sz, FontFamily::Proportional))
                         .desired_width(search_w),
                 );
+                render_filter_text_edit_context_menu(&search_resp, &mut self.search_query);
                 if !self.search_query.is_empty()
                     && ui
                         .add(
@@ -441,18 +639,68 @@ fn compare_cells(a: &str, b: &str, col: &TableColumn, dir: SortDir) -> Ordering 
     }
 }
 
+fn format_row_tsv(row: &[String]) -> String {
+    row.iter()
+        .map(|s| s.replace(['\t', '\r', '\n'], " "))
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
+fn format_row_json(columns: &[TableColumn], row: &[String]) -> String {
+    let mut map = serde_json::Map::new();
+    for (idx, col) in columns.iter().enumerate() {
+        let val = row.get(idx).cloned().unwrap_or_default();
+        map.insert(col.name.clone(), serde_json::Value::String(val));
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(map))
+        .unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn format_visible_table_tsv(dataset: &TableDataset, visible_indices: &[usize]) -> String {
+    let mut lines = Vec::with_capacity(visible_indices.len() + 1);
+    let header: Vec<String> = dataset
+        .columns
+        .iter()
+        .map(|c| c.name.replace(['\t', '\r', '\n'], " "))
+        .collect();
+    lines.push(header.join("\t"));
+    for &idx in visible_indices {
+        if let Some(row) = dataset.rows.get(idx) {
+            lines.push(format_row_tsv(row));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_column_values(
+    dataset: &TableDataset,
+    visible_indices: &[usize],
+    col_idx: usize,
+) -> String {
+    visible_indices
+        .iter()
+        .filter_map(|&r| dataset.rows.get(r))
+        .map(|row| row.get(col_idx).map(String::as_str).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_table_header(
     ui: &mut egui::Ui,
     dataset: &TableDataset,
+    visible_indices: &[usize],
     gutter_w: f32,
     col_widths: &[f32],
     header_h: f32,
     cell_pad_x: f32,
     sort_col: Option<(usize, SortDir)>,
+    menu_ctx: StructuredMenuContext,
     palette: &ThemePalette,
     zoom: ZoomState,
     clicked_sort_col: &mut Option<usize>,
+    table_cmd: &mut Option<TableUiCmd>,
+    actions: &mut Vec<StructuredPreviewAction>,
 ) {
     let total_w = gutter_w + col_widths.iter().sum::<f32>();
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, header_h), Sense::hover());
@@ -495,6 +743,41 @@ fn render_table_header(
         if resp.clicked() {
             *clicked_sort_col = Some(col_idx);
         }
+        resp.context_menu(|ui| {
+            ui.set_min_width(195.0);
+            if ui.button("Sort Ascending").clicked() {
+                *table_cmd = Some(TableUiCmd::SetSort(Some((col_idx, SortDir::Asc))));
+                ui.close();
+            }
+            if ui.button("Sort Descending").clicked() {
+                *table_cmd = Some(TableUiCmd::SetSort(Some((col_idx, SortDir::Desc))));
+                ui.close();
+            }
+            if sort_col.is_some() && ui.button("Clear Sort").clicked() {
+                *table_cmd = Some(TableUiCmd::SetSort(None));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Copy Column Name").clicked() {
+                actions.push(StructuredPreviewAction::CopyText {
+                    label: "column name".to_owned(),
+                    text: col.name.clone(),
+                });
+                ui.close();
+            }
+            if ui.button("Copy Column Values").clicked() {
+                actions.push(StructuredPreviewAction::CopyText {
+                    label: format!("column \"{}\"", col.name),
+                    text: format_column_values(dataset, visible_indices, col_idx),
+                });
+                ui.close();
+            }
+            if ui.button("Jump to Column in Editor").clicked() {
+                actions.push(StructuredPreviewAction::JumpToByte(col.byte_offset));
+                ui.close();
+            }
+            render_structured_common_menu_items(ui, menu_ctx, true, actions);
+        });
 
         let sort_indicator = match sort_col {
             Some((c, SortDir::Asc)) if c == col_idx => " ▲",
@@ -569,6 +852,7 @@ fn render_table_header(
 #[allow(clippy::too_many_arguments)]
 fn render_table_data_row(
     ui: &mut egui::Ui,
+    dataset_idx: usize,
     vis_idx: usize,
     src_row_idx: usize,
     dataset: &TableDataset,
@@ -576,8 +860,12 @@ fn render_table_data_row(
     col_widths: &[f32],
     row_h: f32,
     cell_pad_x: f32,
+    row_highlight: Option<Option<usize>>,
+    menu_ctx: StructuredMenuContext,
     palette: &ThemePalette,
     zoom: ZoomState,
+    table_cmd: &mut Option<TableUiCmd>,
+    new_highlight: &mut Option<(usize, usize, Option<usize>)>,
     actions: &mut Vec<StructuredPreviewAction>,
 ) {
     let total_w = gutter_w + col_widths.iter().sum::<f32>();
@@ -586,8 +874,15 @@ fn render_table_data_row(
         return;
     }
 
+    let is_row_highlighted = row_highlight.is_some();
     let row_hovered = ui.rect_contains_pointer(row_rect);
-    let bg = if row_hovered {
+    let bg = if is_row_highlighted {
+        blend_color(
+            palette.preview.bg.to_color32(),
+            palette.ui.accent.to_color32(),
+            0.16,
+        )
+    } else if row_hovered {
         palette.ui.hover_bg.to_color32()
     } else if vis_idx % 2 == 1 {
         palette.preview.table_stripe_bg.to_color32()
@@ -599,6 +894,7 @@ fn render_table_data_row(
     let border_color = palette.preview.table_border.to_color32();
     let font_sz = scaled_font(zoom, 12.0);
     let row = &dataset.rows[src_row_idx];
+    let row_byte_offset = dataset.row_byte_offsets.get(src_row_idx).copied();
 
     // Row index gutter '#'
     let gutter_rect = Rect::from_min_size(row_rect.min, Vec2::new(gutter_w, row_h));
@@ -614,6 +910,11 @@ fn render_table_data_row(
             palette.ui.selection_bg.to_color32(),
         );
     }
+    if is_row_highlighted {
+        let bar = Rect::from_min_size(gutter_rect.min, Vec2::new(3.0, row_h));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::ZERO, palette.ui.accent.to_color32());
+    }
     ui.painter().text(
         Pos2::new(gutter_rect.right() - cell_pad_x, gutter_rect.center().y),
         Align2::RIGHT_CENTER,
@@ -622,10 +923,38 @@ fn render_table_data_row(
         palette.ui.text_muted.to_color32(),
     );
     if gutter_resp.clicked() {
-        if let Some(&byte_offset) = dataset.row_byte_offsets.get(src_row_idx) {
+        *new_highlight = Some((dataset_idx, src_row_idx, None));
+        if let Some(byte_offset) = row_byte_offset {
             actions.push(StructuredPreviewAction::JumpToByte(byte_offset));
         }
     }
+    if gutter_resp.secondary_clicked() {
+        *new_highlight = Some((dataset_idx, src_row_idx, None));
+    }
+    gutter_resp.context_menu(|ui| {
+        ui.set_min_width(195.0);
+        if let Some(byte_offset) = row_byte_offset
+            && ui.button("Jump to Row in Editor").clicked()
+        {
+            actions.push(StructuredPreviewAction::JumpToByte(byte_offset));
+            ui.close();
+        }
+        if ui.button("Copy Row (TSV)").clicked() {
+            actions.push(StructuredPreviewAction::CopyText {
+                label: "row (TSV)".to_owned(),
+                text: format_row_tsv(row),
+            });
+            ui.close();
+        }
+        if ui.button("Copy Row as JSON").clicked() {
+            actions.push(StructuredPreviewAction::CopyText {
+                label: "row (JSON)".to_owned(),
+                text: format_row_json(&dataset.columns, row),
+            });
+            ui.close();
+        }
+        render_structured_common_menu_items(ui, menu_ctx, true, actions);
+    });
 
     let mut x = row_rect.left() + gutter_w;
     for (col_idx, (col, &col_w)) in dataset.columns.iter().zip(col_widths.iter()).enumerate() {
@@ -642,7 +971,18 @@ fn render_table_data_row(
             ui.scope_id().with(("mymd_tbl_cell", vis_idx, col_idx)),
             Sense::click(),
         );
-        if cell_resp.hovered() {
+        let is_cell_highlighted = row_highlight == Some(Some(col_idx));
+        if is_cell_highlighted {
+            ui.painter().rect_filled(
+                cell_rect,
+                CornerRadius::ZERO,
+                blend_color(
+                    palette.preview.bg.to_color32(),
+                    palette.ui.accent.to_color32(),
+                    0.28,
+                ),
+            );
+        } else if cell_resp.hovered() {
             ui.painter().rect_filled(
                 cell_rect,
                 CornerRadius::ZERO,
@@ -681,12 +1021,68 @@ fn render_table_data_row(
             .with_clip_rect(ui.clip_rect().intersect(text_clip))
             .galley(text_pos, galley, text_color);
 
+        if is_cell_highlighted {
+            ui.painter().rect_stroke(
+                cell_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.5, palette.ui.accent.to_color32()),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let cell_byte_offset = dataset
+            .cell_byte_ranges
+            .get(src_row_idx)
+            .and_then(|r| r.get(col_idx))
+            .filter(|&&(s, e)| e > s)
+            .map(|&(s, _)| s)
+            .or(row_byte_offset);
+
         if cell_resp.clicked() {
+            *new_highlight = Some((dataset_idx, src_row_idx, Some(col_idx)));
             actions.push(StructuredPreviewAction::CopyText {
                 label: "cell".to_owned(),
                 text: cell_text.to_owned(),
             });
         }
+        if cell_resp.secondary_clicked() {
+            *new_highlight = Some((dataset_idx, src_row_idx, Some(col_idx)));
+        }
+        cell_resp.context_menu(|ui| {
+            ui.set_min_width(195.0);
+            if ui.button("Copy Cell").clicked() {
+                actions.push(StructuredPreviewAction::CopyText {
+                    label: "cell".to_owned(),
+                    text: cell_text.to_owned(),
+                });
+                ui.close();
+            }
+            if ui.button("Copy Row (TSV)").clicked() {
+                actions.push(StructuredPreviewAction::CopyText {
+                    label: "row (TSV)".to_owned(),
+                    text: format_row_tsv(row),
+                });
+                ui.close();
+            }
+            if ui.button("Copy Row as JSON").clicked() {
+                actions.push(StructuredPreviewAction::CopyText {
+                    label: "row (JSON)".to_owned(),
+                    text: format_row_json(&dataset.columns, row),
+                });
+                ui.close();
+            }
+            if !cell_text.is_empty() && ui.button("Filter by Value").clicked() {
+                *table_cmd = Some(TableUiCmd::SetFilter(cell_text.to_owned()));
+                ui.close();
+            }
+            if let Some(byte_offset) = cell_byte_offset
+                && ui.button("Jump to Source").clicked()
+            {
+                actions.push(StructuredPreviewAction::JumpToByte(byte_offset));
+                ui.close();
+            }
+            render_structured_common_menu_items(ui, menu_ctx, true, actions);
+        });
         if !cell_text.is_empty() {
             cell_resp.on_hover_text(cell_text);
         }
@@ -730,6 +1126,13 @@ mod tests {
                     vec!["delta".to_owned(), "-3.5".to_owned()],
                 ],
                 row_byte_offsets: vec![10, 30, 50, 70],
+                row_byte_ends: vec![28, 48, 68, 88],
+                cell_byte_ranges: vec![
+                    vec![(11, 20), (21, 27)],
+                    vec![(31, 40), (41, 47)],
+                    vec![(51, 60), (61, 67)],
+                    vec![(71, 80), (81, 87)],
+                ],
             },
             TableDataset {
                 id: "meta".to_owned(),
@@ -748,6 +1151,8 @@ mod tests {
                 ],
                 rows: vec![vec!["version".to_owned(), "1.0".to_owned()]],
                 row_byte_offsets: vec![0],
+                row_byte_ends: vec![9],
+                cell_byte_ranges: vec![vec![(0, 5), (6, 9)]],
             },
         ]
     }
@@ -780,10 +1185,17 @@ mod tests {
         let dark = registry.get("one-dark").clone();
         let light = registry.get("github-light").clone();
 
+        let menu_ctx = StructuredMenuContext {
+            file_type: crate::model::FileType::Json,
+            structured_mode: crate::model::StructuredViewMode::Table,
+            view_mode: crate::model::ViewMode::Split,
+            csv_delimiter: crate::model::CsvDelimiter::Auto,
+            csv_has_header: true,
+        };
         let mut state = TableViewState::default();
         let ctx = egui::Context::default();
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, &dark, ZoomState::default());
+            state.show(ui, &datasets, 1, menu_ctx, &dark, ZoomState::default());
         });
         out1.textures_delta.clear();
         let widths_v1 = state.base_col_widths.clone();
@@ -795,14 +1207,14 @@ mod tests {
 
         // Zoom change should NOT recompute base_widths_key.
         let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, &dark, ZoomState::new(1.5));
+            state.show(ui, &datasets, 1, menu_ctx, &dark, ZoomState::new(1.5));
         });
         out2.textures_delta.clear();
         assert_eq!(state.base_col_widths, widths_v1);
 
         // Theme change updates key.
         let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, &light, ZoomState::default());
+            state.show(ui, &datasets, 1, menu_ctx, &light, ZoomState::default());
         });
         out3.textures_delta.clear();
         assert_eq!(
@@ -812,17 +1224,28 @@ mod tests {
     }
 
     #[test]
-    fn headless_table_view_renders_cleanly() {
+    fn headless_table_view_renders_cleanly_and_reveals_cell_by_byte_offset() {
         let datasets = sample_datasets();
+        let menu_ctx = StructuredMenuContext {
+            file_type: crate::model::FileType::Json,
+            structured_mode: crate::model::StructuredViewMode::Table,
+            view_mode: crate::model::ViewMode::Split,
+            csv_delimiter: crate::model::CsvDelimiter::Auto,
+            csv_has_header: true,
+        };
         let mut state = TableViewState::default();
         let registry = ThemeRegistry::new_with_builtins();
         let palette = registry.get("one-dark").clone();
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, &datasets, 1, &palette, ZoomState::default());
+            let actions = state.show(ui, &datasets, 1, menu_ctx, &palette, ZoomState::default());
             assert!(actions.is_empty());
         });
         assert!(!output.shapes.is_empty());
         output.textures_delta.clear();
+
+        // Byte 44 lies inside row 1, col 1 of dataset 0 ("10").
+        assert!(state.reveal_byte_offset(&datasets, 44));
+        assert_eq!(state.highlighted_cell, Some((0, 1, Some(1))));
     }
 }

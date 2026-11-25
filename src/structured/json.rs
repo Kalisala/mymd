@@ -18,23 +18,34 @@ struct JsonKey {
 
 #[derive(Debug, Clone)]
 enum JsonValue<'a> {
-    Null { offset: usize },
-    Bool { value: bool, offset: usize },
-    Number { raw: &'a str, offset: usize },
-    String { value: String, offset: usize },
-    Array { items: Vec<JsonValue<'a>>, offset: usize },
-    Object { entries: Vec<(JsonKey, JsonValue<'a>)>, offset: usize },
+    Null { offset: usize, end: usize },
+    Bool { value: bool, offset: usize, end: usize },
+    Number { raw: &'a str, offset: usize, end: usize },
+    String { value: String, offset: usize, end: usize },
+    Array { items: Vec<JsonValue<'a>>, offset: usize, end: usize },
+    Object { entries: Vec<(JsonKey, JsonValue<'a>)>, offset: usize, end: usize },
 }
 
 impl<'a> JsonValue<'a> {
     fn offset(&self) -> usize {
         match self {
-            Self::Null { offset }
+            Self::Null { offset, .. }
             | Self::Bool { offset, .. }
             | Self::Number { offset, .. }
             | Self::String { offset, .. }
             | Self::Array { offset, .. }
             | Self::Object { offset, .. } => *offset,
+        }
+    }
+
+    fn end(&self) -> usize {
+        match self {
+            Self::Null { end, .. }
+            | Self::Bool { end, .. }
+            | Self::Number { end, .. }
+            | Self::String { end, .. }
+            | Self::Array { end, .. }
+            | Self::Object { end, .. } => *end,
         }
     }
 
@@ -168,7 +179,11 @@ impl<'a> JsonParser<'a> {
             b'"' => {
                 let offset = self.pos;
                 let value = self.parse_string()?;
-                Ok(JsonValue::String { value, offset })
+                Ok(JsonValue::String {
+                    value,
+                    offset,
+                    end: self.pos,
+                })
             }
             b't' => self.parse_literal(b"true", true),
             b'f' => self.parse_literal(b"false", false),
@@ -182,7 +197,11 @@ impl<'a> JsonParser<'a> {
         let offset = self.pos;
         if self.bytes[self.pos..].starts_with(lit) {
             self.pos += lit.len();
-            Ok(JsonValue::Bool { value, offset })
+            Ok(JsonValue::Bool {
+                value,
+                offset,
+                end: self.pos,
+            })
         } else {
             Err(self.err(offset, format!("Expected '{}'", std::str::from_utf8(lit).unwrap_or(""))))
         }
@@ -192,7 +211,10 @@ impl<'a> JsonParser<'a> {
         let offset = self.pos;
         if self.bytes[self.pos..].starts_with(b"null") {
             self.pos += 4;
-            Ok(JsonValue::Null { offset })
+            Ok(JsonValue::Null {
+                offset,
+                end: self.pos,
+            })
         } else {
             Err(self.err(offset, "Expected 'null'"))
         }
@@ -209,7 +231,11 @@ impl<'a> JsonParser<'a> {
         let mut items = Vec::new();
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b']' {
             self.pos += 1;
-            return Ok(JsonValue::Array { items, offset });
+            return Ok(JsonValue::Array {
+                items,
+                offset,
+                end: self.pos,
+            });
         }
 
         loop {
@@ -234,7 +260,11 @@ impl<'a> JsonParser<'a> {
                 }
                 b']' => {
                     self.pos += 1;
-                    return Ok(JsonValue::Array { items, offset });
+                    return Ok(JsonValue::Array {
+                        items,
+                        offset,
+                        end: self.pos,
+                    });
                 }
                 _ => {
                     return Err(self.err(self.pos, "Expected ',' or ']' in JSON array"));
@@ -254,7 +284,11 @@ impl<'a> JsonParser<'a> {
         let mut entries = Vec::new();
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
             self.pos += 1;
-            return Ok(JsonValue::Object { entries, offset });
+            return Ok(JsonValue::Object {
+                entries,
+                offset,
+                end: self.pos,
+            });
         }
 
         loop {
@@ -296,7 +330,11 @@ impl<'a> JsonParser<'a> {
                 }
                 b'}' => {
                     self.pos += 1;
-                    return Ok(JsonValue::Object { entries, offset });
+                    return Ok(JsonValue::Object {
+                        entries,
+                        offset,
+                        end: self.pos,
+                    });
                 }
                 _ => {
                     return Err(self.err(self.pos, "Expected ',' or '}' in JSON object"));
@@ -491,6 +529,7 @@ impl<'a> JsonParser<'a> {
         Ok(JsonValue::Number {
             raw: &self.text[offset..self.pos],
             offset,
+            end: self.pos,
         })
     }
 }
@@ -760,6 +799,7 @@ fn build_tree_node(
         path: path.to_owned(),
         copy_value,
         byte_offset: val.offset(),
+        byte_end: val.end(),
         badge,
         children,
     }
@@ -811,11 +851,14 @@ fn build_diagram(root: &JsonValue<'_>) -> DiagramGraph {
             badge_kind: DiagramBadgeKind::Primitive,
             path: "$".to_owned(),
             byte_offset: root.offset(),
+            byte_end: root.end(),
             props: vec![DiagramProp {
                 key: "value".to_owned(),
                 value: scalar_preview(root),
                 kind: root.kind(),
                 child_node_id: None,
+                byte_offset: root.offset(),
+                byte_end: root.end(),
             }],
             children: Vec::new(),
         };
@@ -876,6 +919,8 @@ fn build_diagram(root: &JsonValue<'_>) -> DiagramGraph {
                         value: scalar_preview(v),
                         kind: v.kind(),
                         child_node_id: None,
+                        byte_offset: k.offset,
+                        byte_end: v.end(),
                     });
                     if v.is_container() {
                         children_to_queue.push(Pending {
@@ -904,6 +949,8 @@ fn build_diagram(root: &JsonValue<'_>) -> DiagramGraph {
                         value: scalar_preview(v),
                         kind: v.kind(),
                         child_node_id: None,
+                        byte_offset: v.offset(),
+                        byte_end: v.end(),
                     });
                     if v.is_container() {
                         children_to_queue.push(Pending {
@@ -931,6 +978,7 @@ fn build_diagram(root: &JsonValue<'_>) -> DiagramGraph {
             badge_kind,
             path: item.path,
             byte_offset: item.val.offset(),
+            byte_end: item.val.end(),
             props,
             children: Vec::new(),
         });
@@ -1006,25 +1054,32 @@ fn build_object_array_table(id: String, label: String, items: &[JsonValue<'_>]) 
 
     let mut rows = Vec::with_capacity(items.len());
     let mut row_byte_offsets = Vec::with_capacity(items.len());
+    let mut row_byte_ends = Vec::with_capacity(items.len());
+    let mut cell_byte_ranges = Vec::with_capacity(items.len());
 
     for item in items {
         row_byte_offsets.push(item.offset());
+        row_byte_ends.push(item.end());
         let mut row = vec![String::new(); col_names.len()];
+        let mut ranges = vec![(item.offset(), item.offset()); col_names.len()];
         match item {
             JsonValue::Object { entries, .. } => {
                 for (k, v) in entries {
                     if let Some(&idx) = col_index_map.get(k.value.as_str()) {
                         row[idx] = cell_text(v);
+                        ranges[idx] = (k.offset, v.end());
                     }
                 }
             }
             other => {
                 if let Some(&idx) = col_index_map.get("value") {
                     row[idx] = cell_text(other);
+                    ranges[idx] = (other.offset(), other.end());
                 }
             }
         }
         rows.push(row);
+        cell_byte_ranges.push(ranges);
     }
 
     let columns = col_names
@@ -1044,6 +1099,8 @@ fn build_object_array_table(id: String, label: String, items: &[JsonValue<'_>]) 
         columns,
         rows,
         row_byte_offsets,
+        row_byte_ends,
+        cell_byte_ranges,
     }
 }
 
@@ -1069,9 +1126,12 @@ fn build_properties_table(entries: &[(JsonKey, JsonValue<'_>)]) -> TableDataset 
 
     let mut rows = Vec::with_capacity(entries.len());
     let mut row_byte_offsets = Vec::with_capacity(entries.len());
+    let mut row_byte_ends = Vec::with_capacity(entries.len());
+    let mut cell_byte_ranges = Vec::with_capacity(entries.len());
 
     for (k, v) in entries {
         row_byte_offsets.push(k.offset);
+        row_byte_ends.push(v.end());
         let type_name = match v {
             JsonValue::Object { .. } => "object",
             JsonValue::Array { .. } => "array",
@@ -1085,6 +1145,11 @@ fn build_properties_table(entries: &[(JsonKey, JsonValue<'_>)]) -> TableDataset 
             type_name.to_owned(),
             cell_text(v),
         ]);
+        cell_byte_ranges.push(vec![
+            (k.offset, v.offset()),
+            (v.offset(), v.offset()),
+            (v.offset(), v.end()),
+        ]);
     }
 
     TableDataset {
@@ -1093,6 +1158,8 @@ fn build_properties_table(entries: &[(JsonKey, JsonValue<'_>)]) -> TableDataset 
         columns,
         rows,
         row_byte_offsets,
+        row_byte_ends,
+        cell_byte_ranges,
     }
 }
 
@@ -1124,21 +1191,28 @@ fn build_tables(root: &JsonValue<'_>) -> Vec<TableDataset> {
                     .unwrap_or(0);
                 let mut rows = Vec::with_capacity(items.len());
                 let mut row_byte_offsets = Vec::with_capacity(items.len());
+                let mut row_byte_ends = Vec::with_capacity(items.len());
+                let mut cell_byte_ranges = Vec::with_capacity(items.len());
                 for item in items {
                     row_byte_offsets.push(item.offset());
+                    row_byte_ends.push(item.end());
                     let mut row = vec![String::new(); max_cols];
+                    let mut ranges = vec![(item.offset(), item.offset()); max_cols];
                     match item {
                         JsonValue::Array { items: inner, .. } => {
                             for (i, v) in inner.iter().enumerate() {
                                 row[i] = cell_text(v);
+                                ranges[i] = (v.offset(), v.end());
                             }
                         }
                         other if max_cols > 0 => {
                             row[0] = cell_text(other);
+                            ranges[0] = (other.offset(), other.end());
                         }
                         _ => {}
                     }
                     rows.push(row);
+                    cell_byte_ranges.push(ranges);
                 }
                 let columns = (0..max_cols)
                     .map(|i| TableColumn {
@@ -1153,13 +1227,22 @@ fn build_tables(root: &JsonValue<'_>) -> Vec<TableDataset> {
                     columns,
                     rows,
                     row_byte_offsets,
+                    row_byte_ends,
+                    cell_byte_ranges,
                 });
             } else {
                 let mut rows = Vec::with_capacity(items.len());
                 let mut row_byte_offsets = Vec::with_capacity(items.len());
+                let mut row_byte_ends = Vec::with_capacity(items.len());
+                let mut cell_byte_ranges = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
                     row_byte_offsets.push(item.offset());
+                    row_byte_ends.push(item.end());
                     rows.push(vec![(i + 1).to_string(), cell_text(item)]);
+                    cell_byte_ranges.push(vec![
+                        (item.offset(), item.offset()),
+                        (item.offset(), item.end()),
+                    ]);
                 }
                 let val_numeric = is_numeric_column(&rows, 1);
                 tables.push(TableDataset {
@@ -1179,6 +1262,8 @@ fn build_tables(root: &JsonValue<'_>) -> Vec<TableDataset> {
                     ],
                     rows,
                     row_byte_offsets,
+                    row_byte_ends,
+                    cell_byte_ranges,
                 });
             }
         }
@@ -1247,6 +1332,12 @@ fn build_tables(root: &JsonValue<'_>) -> Vec<TableDataset> {
                     cell_text(scalar),
                 ]],
                 row_byte_offsets: vec![scalar.offset()],
+                row_byte_ends: vec![scalar.end()],
+                cell_byte_ranges: vec![vec![
+                    (scalar.offset(), scalar.offset()),
+                    (scalar.offset(), scalar.offset()),
+                    (scalar.offset(), scalar.end()),
+                ]],
             });
         }
     }

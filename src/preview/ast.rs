@@ -137,6 +137,7 @@ pub enum Block {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParsedDocument {
     pub blocks: Vec<Block>,
+    pub block_ranges: Vec<std::ops::Range<usize>>,
     pub heading_byte_offsets: HashMap<String, usize>,
 }
 
@@ -157,9 +158,11 @@ pub(crate) fn parse_markdown_with_offsets(markdown: &str) -> ParsedDocument {
         slug_counts: HashMap::new(),
         heading_byte_offsets: HashMap::new(),
     };
-    let blocks = state.parse_blocks(&mut iter, None);
+    let mut block_ranges = Vec::new();
+    let blocks = state.parse_blocks(&mut iter, None, Some(&mut block_ranges));
     ParsedDocument {
         blocks,
+        block_ranges,
         heading_byte_offsets: state.heading_byte_offsets,
     }
 }
@@ -182,26 +185,50 @@ impl<'a> ParserState<'a> {
         slug
     }
 
-    fn parse_blocks<'b, I>(&mut self, iter: &mut I, stop_at: Option<TagEnd>) -> Vec<Block>
+    fn parse_blocks<'b, I>(
+        &mut self,
+        iter: &mut I,
+        stop_at: Option<TagEnd>,
+        mut out_ranges: Option<&mut Vec<std::ops::Range<usize>>>,
+    ) -> Vec<Block>
     where
         I: Iterator<Item = (Event<'b>, std::ops::Range<usize>)>,
     {
         let mut blocks = Vec::new();
         let mut loose_inlines = Vec::new();
+        let mut loose_range: Option<std::ops::Range<usize>> = None;
+
+        let flush_with_range = |inlines: &mut Vec<Inline>,
+                                range: &mut Option<std::ops::Range<usize>>,
+                                blocks: &mut Vec<Block>,
+                                out_ranges: &mut Option<&mut Vec<std::ops::Range<usize>>>| {
+            let before = blocks.len();
+            flush_inlines(inlines, blocks);
+            if blocks.len() > before
+                && let Some(r_vec) = out_ranges.as_deref_mut()
+            {
+                r_vec.push(range.take().unwrap_or(0..0));
+            } else {
+                *range = None;
+            }
+        };
 
         while let Some((event, range)) = iter.next() {
             match event {
                 Event::End(tag_end) if Some(tag_end) == stop_at => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     break;
                 }
                 Event::Start(Tag::Paragraph) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let inlines = self.parse_inlines(iter, TagEnd::Paragraph, None);
                     blocks.push(Block::Paragraph(inlines));
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 Event::Start(Tag::Heading { level, id, .. }) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let inlines = self.parse_inlines(iter, TagEnd::Heading(level), None);
                     let base = id
                         .map(|s| s.into_string())
@@ -216,17 +243,23 @@ impl<'a> ParserState<'a> {
                         slug,
                         inlines,
                     });
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 Event::Start(Tag::BlockQuote(kind)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
-                    let inner = self.parse_blocks(iter, Some(TagEnd::BlockQuote(kind)));
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
+                    let inner = self.parse_blocks(iter, Some(TagEnd::BlockQuote(kind)), None);
                     blocks.push(build_blockquote_or_callout(
                         kind.map(CalloutKind::from),
                         inner,
                     ));
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 Event::Start(Tag::CodeBlock(kind)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let lang = match kind {
                         CodeBlockKind::Fenced(info) => {
                             let token = info.split_whitespace().next().unwrap_or("").trim();
@@ -240,19 +273,28 @@ impl<'a> ParserState<'a> {
                     };
                     let code = self.parse_code_block(iter);
                     blocks.push(Block::CodeBlock { lang, code });
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 Event::Start(Tag::HtmlBlock) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let html = self.parse_html_block(iter);
                     blocks.push(Block::HtmlBlock(html));
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 Event::Start(Tag::List(start)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let items = self.parse_list_items(iter, start.is_some());
                     blocks.push(Block::List { start, items });
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 Event::Start(Tag::Table(alignments)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let alignments = alignments.into_iter().map(Alignment::from).collect();
                     let (headers, rows) = self.parse_table(iter);
                     blocks.push(Block::Table {
@@ -260,27 +302,40 @@ impl<'a> ParserState<'a> {
                         headers,
                         rows,
                     });
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 Event::Start(Tag::FootnoteDefinition(label)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
-                    let inner = self.parse_blocks(iter, Some(TagEnd::FootnoteDefinition));
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
+                    let inner = self.parse_blocks(iter, Some(TagEnd::FootnoteDefinition), None);
                     blocks.push(Block::FootnoteDefinition {
                         label: label.into_string(),
                         blocks: inner,
                     });
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 Event::Rule => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     blocks.push(Block::HorizontalRule);
+                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                        r_vec.push(range);
+                    }
                 }
                 // Handle unexpected/loose inline events gracefully at block level.
                 other => {
+                    match &mut loose_range {
+                        Some(r) => r.end = r.end.max(range.end),
+                        None => loose_range = Some(range.clone()),
+                    }
                     self.push_inline_event(other, range, iter, &mut loose_inlines, None);
                 }
             }
         }
 
-        flush_inlines(&mut loose_inlines, &mut blocks);
+        flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
         blocks
     }
 
@@ -344,7 +399,7 @@ impl<'a> ParserState<'a> {
                 }
                 Event::Start(Tag::BlockQuote(kind)) => {
                     flush_inlines(&mut loose_inlines, &mut blocks);
-                    let inner = self.parse_blocks(iter, Some(TagEnd::BlockQuote(kind)));
+                    let inner = self.parse_blocks(iter, Some(TagEnd::BlockQuote(kind)), None);
                     blocks.push(build_blockquote_or_callout(
                         kind.map(CalloutKind::from),
                         inner,

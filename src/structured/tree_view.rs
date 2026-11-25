@@ -4,8 +4,21 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
-use crate::structured::model::{TreeNode, ValueKind};
-use crate::structured::{blend_color, scaled_font, value_kind_color};
+use crate::structured::model::{StructuredMenuContext, TreeNode, ValueKind};
+use crate::structured::{
+    blend_color, render_filter_text_edit_context_menu, render_structured_common_menu_items,
+    scaled_font, value_kind_color,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeUiCmd {
+    ToggleNode(usize),
+    ExpandSubtree(usize),
+    CollapseSubtree(usize),
+    ExpandAll,
+    CollapseAll,
+    ClearFilter,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FlatTreeRow {
@@ -33,14 +46,43 @@ pub struct TreeViewState {
     layout_dirty: bool,
     flat_rows: Vec<FlatTreeRow>,
     match_count: usize,
+    selected_node_id: Option<usize>,
+    pending_scroll_to_node: Option<usize>,
 }
 
 impl TreeViewState {
+    pub fn reveal_byte_offset(&mut self, root: Option<&TreeNode>, byte_offset: usize) -> bool {
+        let Some(root_node) = root else {
+            return false;
+        };
+        let mut best_path: Vec<usize> = Vec::new();
+        if !find_containing_path(root_node, byte_offset, &mut Vec::new(), &mut best_path) {
+            find_closest_preceding_path(root_node, byte_offset, &mut Vec::new(), &mut best_path, &mut None);
+        }
+        let Some(&target_id) = best_path.last() else {
+            return false;
+        };
+        for &anc in &best_path[..best_path.len().saturating_sub(1)] {
+            self.expanded_ids.insert(anc);
+        }
+        if !self.search_query.trim().is_empty() {
+            let q = self.search_query.trim().to_lowercase();
+            if !subtree_has_match(root_node, target_id, &q) {
+                self.search_query.clear();
+            }
+        }
+        self.selected_node_id = Some(target_id);
+        self.pending_scroll_to_node = Some(target_id);
+        self.layout_dirty = true;
+        true
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         root: Option<&TreeNode>,
         doc_version: u64,
+        menu_ctx: StructuredMenuContext,
         palette: &ThemePalette,
         zoom: ZoomState,
     ) -> Vec<StructuredPreviewAction> {
@@ -59,46 +101,141 @@ impl TreeViewState {
             } else {
                 "No matching nodes."
             };
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new(msg)
-                        .size(scaled_font(zoom, 13.0))
-                        .color(palette.ui.text_muted.to_color32()),
-                );
+            let has_filter = !self.search_query.is_empty();
+            let mut clear_filter = false;
+            let resp = ui
+                .centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new(msg)
+                            .size(scaled_font(zoom, 13.0))
+                            .color(palette.ui.text_muted.to_color32()),
+                    );
+                })
+                .response;
+            resp.container_context_menu(|ui| {
+                ui.set_min_width(195.0);
+                if has_filter && ui.button("Clear Filter").clicked() {
+                    clear_filter = true;
+                    ui.close();
+                }
+                render_structured_common_menu_items(ui, menu_ctx, has_filter, &mut actions);
             });
+            if clear_filter {
+                self.search_query.clear();
+            }
             return actions;
         }
 
         let row_h = zoom.scaled(24.0).round().max(18.0);
         let total_rows = self.flat_rows.len();
-        let mut toggle_expand: Option<usize> = None;
+        let mut tree_cmd: Option<TreeUiCmd> = None;
+        let has_filter = !self.search_query.is_empty();
 
-        egui::ScrollArea::vertical()
+        let mut scroll_area = egui::ScrollArea::vertical()
             .id_salt("mymd_structured_tree_scroll")
             .wheel_scroll_multiplier(Vec2::new(1.0, 1.6))
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, total_rows, |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for row_idx in range {
-                    let row = &self.flat_rows[row_idx];
-                    render_tree_row(
-                        ui,
-                        row_idx,
-                        row,
-                        row_h,
-                        palette,
-                        zoom,
-                        &mut toggle_expand,
-                        &mut actions,
-                    );
-                }
-            });
+            .auto_shrink([false, false]);
 
-        if let Some(node_id) = toggle_expand {
-            if !self.expanded_ids.remove(&node_id) {
-                self.expanded_ids.insert(node_id);
+        if let Some(target_id) = self.pending_scroll_to_node.take() {
+            if let Some(row_idx) = self.flat_rows.iter().position(|r| r.id == target_id) {
+                let target_y = (row_idx as f32) * row_h;
+                let viewport_h = ui.available_height().max(row_h);
+                scroll_area = scroll_area.vertical_scroll_offset((target_y - viewport_h * 0.4).max(0.0));
             }
-            self.layout_dirty = true;
+        }
+
+        let selected_id = self.selected_node_id;
+        let mut new_selected: Option<usize> = None;
+
+        scroll_area.show_rows(ui, row_h, total_rows, |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row_idx in range {
+                let row = &self.flat_rows[row_idx];
+                render_tree_row(
+                    ui,
+                    row_idx,
+                    row,
+                    row_h,
+                    selected_id == Some(row.id),
+                    has_filter,
+                    menu_ctx,
+                    palette,
+                    zoom,
+                    &mut tree_cmd,
+                    &mut new_selected,
+                    &mut actions,
+                );
+            }
+            let rem_h = ui.available_height();
+            if rem_h > 4.0 {
+                let (_, bg_resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), rem_h), Sense::click());
+                bg_resp.context_menu(|ui| {
+                    ui.set_min_width(195.0);
+                    if ui.button("Expand All").clicked() {
+                        tree_cmd = Some(TreeUiCmd::ExpandAll);
+                        ui.close();
+                    }
+                    if ui.button("Collapse All").clicked() {
+                        tree_cmd = Some(TreeUiCmd::CollapseAll);
+                        ui.close();
+                    }
+                    if has_filter && ui.button("Clear Filter").clicked() {
+                        tree_cmd = Some(TreeUiCmd::ClearFilter);
+                        ui.close();
+                    }
+                    render_structured_common_menu_items(ui, menu_ctx, true, &mut actions);
+                });
+            }
+        });
+
+        if let Some(id) = new_selected {
+            self.selected_node_id = Some(id);
+        }
+
+        if let Some(cmd) = tree_cmd {
+            match cmd {
+                TreeUiCmd::ToggleNode(node_id) => {
+                    if !self.expanded_ids.remove(&node_id) {
+                        self.expanded_ids.insert(node_id);
+                    }
+                    self.layout_dirty = true;
+                }
+                TreeUiCmd::ExpandSubtree(node_id) => {
+                    if let Some(root_node) = root
+                        && let Some(sub) = find_node_by_id(root_node, node_id)
+                    {
+                        let mut ids = Vec::new();
+                        collect_container_ids(sub, &mut ids);
+                        self.expanded_ids.extend(ids);
+                        self.layout_dirty = true;
+                    }
+                }
+                TreeUiCmd::CollapseSubtree(node_id) => {
+                    if let Some(root_node) = root
+                        && let Some(sub) = find_node_by_id(root_node, node_id)
+                    {
+                        let mut ids = Vec::new();
+                        collect_container_ids(sub, &mut ids);
+                        for id in ids {
+                            self.expanded_ids.remove(&id);
+                        }
+                        self.layout_dirty = true;
+                    }
+                }
+                TreeUiCmd::ExpandAll => {
+                    self.expanded_ids
+                        .extend(self.all_container_ids.iter().copied());
+                    self.layout_dirty = true;
+                }
+                TreeUiCmd::CollapseAll => {
+                    self.expanded_ids.clear();
+                    self.layout_dirty = true;
+                }
+                TreeUiCmd::ClearFilter => {
+                    self.search_query.clear();
+                }
+            }
         }
 
         actions
@@ -109,6 +246,7 @@ impl TreeViewState {
             self.cached_doc_version = Some(doc_version);
             self.expanded_ids.clear();
             self.all_container_ids.clear();
+            self.selected_node_id = None;
             if let Some(root_node) = root {
                 collect_container_ids(root_node, &mut self.all_container_ids);
                 if !root_node.children.is_empty() {
@@ -174,7 +312,8 @@ impl TreeViewState {
                     .hint_text("Filter nodes…")
                     .font(FontId::new(font_sz, FontFamily::Proportional))
                     .desired_width(search_w);
-                ui.add(search_edit);
+                let search_resp = ui.add(search_edit);
+                render_filter_text_edit_context_menu(&search_resp, &mut self.search_query);
 
                 if !self.search_query.is_empty() {
                     if ui
@@ -338,25 +477,107 @@ fn flatten_filtered(
     true
 }
 
+fn find_node_by_id<'a>(node: &'a TreeNode, id: usize) -> Option<&'a TreeNode> {
+    if node.id == id {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_node_by_id(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_containing_path(
+    node: &TreeNode,
+    byte_offset: usize,
+    cur: &mut Vec<usize>,
+    best: &mut Vec<usize>,
+) -> bool {
+    let end = node.byte_end.max(node.byte_offset);
+    let contains = byte_offset >= node.byte_offset && byte_offset <= end;
+    cur.push(node.id);
+    let mut child_matched = false;
+    for child in &node.children {
+        if find_containing_path(child, byte_offset, cur, best) {
+            child_matched = true;
+        }
+    }
+    if !child_matched && contains && cur.len() >= best.len() {
+        *best = cur.clone();
+    }
+    cur.pop();
+    contains || child_matched
+}
+
+fn find_closest_preceding_path(
+    node: &TreeNode,
+    byte_offset: usize,
+    cur: &mut Vec<usize>,
+    best_path: &mut Vec<usize>,
+    best_off: &mut Option<usize>,
+) {
+    cur.push(node.id);
+    if node.byte_offset <= byte_offset {
+        let is_better = best_off.is_none_or(|prev| {
+            node.byte_offset > prev || (node.byte_offset == prev && cur.len() >= best_path.len())
+        });
+        if is_better {
+            *best_off = Some(node.byte_offset);
+            *best_path = cur.clone();
+        }
+    }
+    for child in &node.children {
+        find_closest_preceding_path(child, byte_offset, cur, best_path, best_off);
+    }
+    cur.pop();
+}
+
+fn subtree_has_match(node: &TreeNode, target_id: usize, query: &str) -> bool {
+    let Some(target) = find_node_by_id(node, target_id) else {
+        return false;
+    };
+    fn any_match(n: &TreeNode, q: &str) -> bool {
+        node_matches_query(n, q) || n.children.iter().any(|c| any_match(c, q))
+    }
+    any_match(target, query)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tree_row(
     ui: &mut egui::Ui,
     row_idx: usize,
     row: &FlatTreeRow,
     row_h: f32,
+    is_selected: bool,
+    has_filter: bool,
+    menu_ctx: StructuredMenuContext,
     palette: &ThemePalette,
     zoom: ZoomState,
-    toggle_expand: &mut Option<usize>,
+    tree_cmd: &mut Option<TreeUiCmd>,
+    new_selected: &mut Option<usize>,
     actions: &mut Vec<StructuredPreviewAction>,
 ) {
     let avail_w = ui.available_width().max(1.0);
-    let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click());
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
     if !ui.is_rect_visible(row_rect) {
         return;
     }
+    let row_resp = ui.interact(
+        row_rect,
+        ui.scope_id().with(("mymd_tree_row", row.id)),
+        Sense::click(),
+    );
 
     let hovered = ui.rect_contains_pointer(row_rect);
-    let row_bg = if hovered {
+    let row_bg = if is_selected {
+        Some(blend_color(
+            palette.preview.bg.to_color32(),
+            palette.ui.accent.to_color32(),
+            0.22,
+        ))
+    } else if hovered {
         Some(palette.ui.hover_bg.to_color32())
     } else if row.is_match {
         Some(blend_color(
@@ -372,6 +593,11 @@ fn render_tree_row(
 
     if let Some(bg) = row_bg {
         ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
+    }
+    if is_selected {
+        let bar = Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::ZERO, palette.ui.accent.to_color32());
     }
 
     let left_pad = zoom.scaled(8.0).round();
@@ -409,7 +635,7 @@ fn render_tree_row(
             tri_color,
         );
         if tri_resp.clicked() {
-            *toggle_expand = Some(row.id);
+            *tree_cmd = Some(TreeUiCmd::ToggleNode(row.id));
             tri_clicked = true;
         }
     }
@@ -578,8 +804,76 @@ fn render_tree_row(
     }
 
     if row_resp.clicked() && !tri_clicked && !copy_btn_clicked {
+        *new_selected = Some(row.id);
         actions.push(StructuredPreviewAction::JumpToByte(row.byte_offset));
     }
+
+    if row_resp.secondary_clicked() {
+        *new_selected = Some(row.id);
+    }
+
+    row_resp.context_menu(|ui| {
+        ui.set_min_width(195.0);
+        if ui.button("Copy Value").clicked() {
+            actions.push(StructuredPreviewAction::CopyText {
+                label: "value".to_owned(),
+                text: row.copy_value.clone(),
+            });
+            ui.close();
+        }
+        if ui.button("Copy Path").clicked() {
+            actions.push(StructuredPreviewAction::CopyText {
+                label: "path".to_owned(),
+                text: row.path.clone(),
+            });
+            ui.close();
+        }
+        if ui.button("Copy Key / Label").clicked() {
+            actions.push(StructuredPreviewAction::CopyText {
+                label: "label".to_owned(),
+                text: row.display_label.clone(),
+            });
+            ui.close();
+        }
+        if ui.button("Jump to Source").clicked() {
+            actions.push(StructuredPreviewAction::JumpToByte(row.byte_offset));
+            ui.close();
+        }
+        if row.has_children {
+            ui.separator();
+            let toggle_label = if row.is_expanded {
+                "Collapse Node"
+            } else {
+                "Expand Node"
+            };
+            if ui.button(toggle_label).clicked() {
+                *tree_cmd = Some(TreeUiCmd::ToggleNode(row.id));
+                ui.close();
+            }
+            if ui.button("Expand Subtree").clicked() {
+                *tree_cmd = Some(TreeUiCmd::ExpandSubtree(row.id));
+                ui.close();
+            }
+            if ui.button("Collapse Subtree").clicked() {
+                *tree_cmd = Some(TreeUiCmd::CollapseSubtree(row.id));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Expand All").clicked() {
+            *tree_cmd = Some(TreeUiCmd::ExpandAll);
+            ui.close();
+        }
+        if ui.button("Collapse All").clicked() {
+            *tree_cmd = Some(TreeUiCmd::CollapseAll);
+            ui.close();
+        }
+        if has_filter && ui.button("Clear Filter").clicked() {
+            *tree_cmd = Some(TreeUiCmd::ClearFilter);
+            ui.close();
+        }
+        render_structured_common_menu_items(ui, menu_ctx, true, actions);
+    });
 }
 
 fn paint_disclosure_triangle(
@@ -656,6 +950,7 @@ mod tests {
             path: "$".to_owned(),
             copy_value: "{}".to_owned(),
             byte_offset: 0,
+            byte_end: 60,
             badge: Some("{2}".to_owned()),
             children: vec![
                 TreeNode {
@@ -667,6 +962,7 @@ mod tests {
                     path: "$.server".to_owned(),
                     copy_value: "{\"port\":8080}".to_owned(),
                     byte_offset: 10,
+                    byte_end: 30,
                     badge: Some("{1}".to_owned()),
                     children: vec![TreeNode {
                         id: 3,
@@ -677,6 +973,7 @@ mod tests {
                         path: "$.server.port".to_owned(),
                         copy_value: "8080".to_owned(),
                         byte_offset: 20,
+                        byte_end: 24,
                         badge: None,
                         children: Vec::new(),
                     }],
@@ -690,6 +987,7 @@ mod tests {
                     path: "$.tags".to_owned(),
                     copy_value: "[\"rust\"]".to_owned(),
                     byte_offset: 35,
+                    byte_end: 55,
                     badge: Some("[1]".to_owned()),
                     children: vec![TreeNode {
                         id: 5,
@@ -700,6 +998,7 @@ mod tests {
                         path: "$.tags[0]".to_owned(),
                         copy_value: "rust".to_owned(),
                         byte_offset: 45,
+                        byte_end: 51,
                         badge: None,
                         children: Vec::new(),
                     }],
@@ -745,11 +1044,25 @@ mod tests {
         let registry = ThemeRegistry::new_with_builtins();
         let palette = registry.get("one-dark").clone();
         let ctx = egui::Context::default();
+        let menu_ctx = StructuredMenuContext {
+            file_type: crate::model::FileType::Json,
+            structured_mode: crate::model::StructuredViewMode::Tree,
+            view_mode: crate::model::ViewMode::Split,
+            csv_delimiter: crate::model::CsvDelimiter::Auto,
+            csv_has_header: true,
+        };
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, Some(&root), 1, &palette, ZoomState::default());
+            let actions = state.show(ui, Some(&root), 1, menu_ctx, &palette, ZoomState::default());
             assert!(actions.is_empty());
         });
         assert!(!output.shapes.is_empty());
         output.textures_delta.clear();
+
+        // Editor -> Tree reveal expands collapsed ancestors and selects deepest node.
+        state.expanded_ids.clear();
+        assert!(state.reveal_byte_offset(Some(&root), 22));
+        assert_eq!(state.selected_node_id, Some(3));
+        assert!(state.expanded_ids.contains(&1));
+        assert!(state.expanded_ids.contains(&2));
     }
 }

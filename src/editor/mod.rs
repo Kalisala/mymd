@@ -5,17 +5,45 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob};
-use egui::{Align, CornerRadius, EventFilter, FontId, Rect, ScrollArea, SurrenderFocusOn, pos2, vec2};
+use egui::{
+    Button, CornerRadius, EventFilter, FontId, Rect, ScrollArea, SurrenderFocusOn, pos2, vec2,
+};
 
 use crate::intellisense::{apply_completion, compute_completions};
 use crate::model::{
-    CompletionItem, CompletionRequest, CompletionResult, CsvDelimiter, FileType, FormatAction,
-    HeadingAnchor, ThemePalette, ZoomState, byte_to_char, char_to_byte, cursor_line_col,
+    CompletionItem, CompletionRequest, CompletionResult, CsvDelimiter, DataToolAction, EditAction,
+    FileType, FormatAction, HeadingAnchor, StructuredViewMode, ThemePalette, ZoomState,
+    byte_to_char, char_to_byte, cursor_line_col,
 };
 
-#[derive(Debug, Clone, Copy, Default)]
+const EDITOR_WIDGET_ID: &str = "mymd_editor_text_edit";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorContextAction {
+    Edit(EditAction),
+    Format(FormatAction),
+    DataTool(DataToolAction),
+}
+
+pub fn reveal_in_preview_label(
+    file_type: FileType,
+    structured_mode: StructuredViewMode,
+) -> &'static str {
+    match file_type {
+        FileType::Markdown => "Reveal in Preview",
+        FileType::Json | FileType::Xml | FileType::Csv => match structured_mode {
+            StructuredViewMode::Tree => "Reveal in Tree",
+            StructuredViewMode::Diagram => "Reveal in Diagram",
+            StructuredViewMode::Table => "Reveal in Table",
+        },
+        FileType::PlainText => "Reveal in Preview",
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct EditorOutput {
     pub changed: bool,
     pub cursor_char: usize,
@@ -23,6 +51,8 @@ pub struct EditorOutput {
     pub scroll_offset_y: f32,
     pub content_height: f32,
     pub viewport_height: f32,
+    pub scroll_jumped: bool,
+    pub context_actions: Vec<EditorContextAction>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +131,10 @@ pub struct EditorState {
     last_text_len: usize,
     pending_focus: bool,
     pending_scroll_to_cursor: bool,
+    pending_explicit_completion: bool,
+    active_structured_mode: StructuredViewMode,
+    context_menu_open: bool,
+    jump_flash: Option<(usize, Instant)>,
     scroll_popup_to_selected: bool,
     cached_layout_job: Option<CachedEditorLayoutJob>,
     cached_text_meta: Option<CachedTextMeta>,
@@ -110,6 +144,210 @@ pub struct EditorState {
 impl EditorState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn editor_id() -> egui::Id {
+        egui::Id::unique(EDITOR_WIDGET_ID)
+    }
+
+    pub fn set_active_structured_mode(&mut self, mode: StructuredViewMode) {
+        self.active_structured_mode = mode;
+    }
+
+    pub fn clear_undo_history(&self, ctx: &egui::Context) {
+        let id = Self::editor_id();
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+            state.clear_undoer();
+            state.store(ctx, id);
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection_range.is_some_and(|(a, b)| a != b)
+    }
+
+    pub fn cursor_byte_offset(&self, text: &str) -> usize {
+        char_to_byte(text, self.cursor_char)
+    }
+
+    fn current_ccursor_range(&self, text: &str) -> CCursorRange {
+        let max_chars = text.chars().count();
+        if let Some((a, b)) = self.selection_range {
+            CCursorRange::two(
+                CCursor::new(a.min(max_chars)),
+                CCursor::new(b.min(max_chars)),
+            )
+        } else {
+            CCursorRange::one(CCursor::new(self.cursor_char.min(max_chars)))
+        }
+    }
+
+    pub fn can_undo(&self, ctx: &egui::Context, text: &str) -> bool {
+        let id = Self::editor_id();
+        egui::TextEdit::load_state(ctx, id).is_some_and(|state| {
+            let cur = (self.current_ccursor_range(text), text.to_owned());
+            state.undoer().has_undo(&cur)
+        })
+    }
+
+    pub fn can_redo(&self, ctx: &egui::Context, text: &str) -> bool {
+        let id = Self::editor_id();
+        egui::TextEdit::load_state(ctx, id).is_some_and(|state| {
+            let cur = (self.current_ccursor_range(text), text.to_owned());
+            state.undoer().has_redo(&cur)
+        })
+    }
+
+    pub fn record_undo_snapshot(&self, ctx: &egui::Context, text: &str) {
+        let id = Self::editor_id();
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(self.current_ccursor_range(text), text.to_owned()));
+        state.set_undoer(undoer);
+        state.store(ctx, id);
+    }
+
+    pub fn undo(&mut self, ctx: &egui::Context, text: &mut String) -> bool {
+        let id = Self::editor_id();
+        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+            return false;
+        };
+        let mut undoer = state.undoer();
+        let cur = (self.current_ccursor_range(text), text.clone());
+        let Some((prev_range, prev_text)) = undoer.undo(&cur).cloned() else {
+            return false;
+        };
+        state.set_undoer(undoer);
+        state.cursor.set_char_range(Some(prev_range));
+        state.store(ctx, id);
+
+        *text = prev_text;
+        let max_chars = text.chars().count();
+        let primary = prev_range.primary.index.0.min(max_chars);
+        let secondary = prev_range.secondary.index.0.min(max_chars);
+        self.cursor_char = primary;
+        self.selection_range = if primary != secondary {
+            Some((primary.min(secondary), primary.max(secondary)))
+        } else {
+            None
+        };
+        self.pending_cursor = Some((secondary, primary));
+        self.pending_focus = true;
+        self.popup_open = false;
+        true
+    }
+
+    pub fn redo(&mut self, ctx: &egui::Context, text: &mut String) -> bool {
+        let id = Self::editor_id();
+        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+            return false;
+        };
+        let mut undoer = state.undoer();
+        let cur = (self.current_ccursor_range(text), text.clone());
+        let Some((next_range, next_text)) = undoer.redo(&cur).cloned() else {
+            return false;
+        };
+        state.set_undoer(undoer);
+        state.cursor.set_char_range(Some(next_range));
+        state.store(ctx, id);
+
+        *text = next_text;
+        let max_chars = text.chars().count();
+        let primary = next_range.primary.index.0.min(max_chars);
+        let secondary = next_range.secondary.index.0.min(max_chars);
+        self.cursor_char = primary;
+        self.selection_range = if primary != secondary {
+            Some((primary.min(secondary), primary.max(secondary)))
+        } else {
+            None
+        };
+        self.pending_cursor = Some((secondary, primary));
+        self.pending_focus = true;
+        self.popup_open = false;
+        true
+    }
+
+    pub fn copy_selection(&self, ctx: &egui::Context, text: &str) -> bool {
+        let (start_char, end_char) = self.active_char_range(text);
+        if start_char >= end_char {
+            return false;
+        }
+        let start_byte = char_to_byte(text, start_char);
+        let end_byte = char_to_byte(text, end_char);
+        ctx.copy_text(text[start_byte..end_byte].to_owned());
+        true
+    }
+
+    pub fn cut_selection(&mut self, ctx: &egui::Context, text: &mut String) -> bool {
+        let (start_char, end_char) = self.active_char_range(text);
+        if start_char >= end_char {
+            return false;
+        }
+        self.record_undo_snapshot(ctx, text);
+        let start_byte = char_to_byte(text, start_char);
+        let end_byte = char_to_byte(text, end_char);
+        ctx.copy_text(text[start_byte..end_byte].to_owned());
+        text.replace_range(start_byte..end_byte, "");
+        self.cursor_char = start_char;
+        self.selection_range = None;
+        self.pending_cursor = Some((start_char, start_char));
+        self.pending_focus = true;
+        true
+    }
+
+    pub fn delete_selection(&mut self, ctx: &egui::Context, text: &mut String) -> bool {
+        let (start_char, end_char) = self.active_char_range(text);
+        if start_char >= end_char {
+            return false;
+        }
+        self.record_undo_snapshot(ctx, text);
+        let start_byte = char_to_byte(text, start_char);
+        let end_byte = char_to_byte(text, end_char);
+        text.replace_range(start_byte..end_byte, "");
+        self.cursor_char = start_char;
+        self.selection_range = None;
+        self.pending_cursor = Some((start_char, start_char));
+        self.pending_focus = true;
+        true
+    }
+
+    pub fn select_all(&mut self, ctx: &egui::Context, text: &str) {
+        let max_chars = text.chars().count();
+        self.cursor_char = max_chars;
+        self.selection_range = if max_chars > 0 {
+            Some((0, max_chars))
+        } else {
+            None
+        };
+        self.pending_cursor = Some((0, max_chars));
+        self.pending_focus = true;
+        let id = Self::editor_id();
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(max_chars),
+        )));
+        state.store(ctx, id);
+        ctx.memory_mut(|mem| mem.request_focus(id));
+    }
+
+    pub fn request_paste(&mut self, ctx: &egui::Context, text: &str) {
+        self.record_undo_snapshot(ctx, text);
+        let id = Self::editor_id();
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(self.current_ccursor_range(text)));
+        state.store(ctx, id);
+        self.pending_focus = true;
+        ctx.memory_mut(|mem| mem.request_focus(id));
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+
+    pub fn trigger_completions(&mut self) {
+        self.pending_explicit_completion = true;
+        self.pending_focus = true;
+        self.popup_dismissed_at_cursor = None;
     }
 
     fn resolve_text_meta(&mut self, text: &str, text_hash: u64) -> (usize, usize) {
@@ -193,7 +431,7 @@ impl EditorState {
         show_line_numbers: bool,
     ) -> EditorOutput {
         let mut changed = false;
-        let editor_id = ui.scope_id().with("mymd_editor_text_edit");
+        let editor_id = Self::editor_id();
         let popup_id = ui.scope_id().with("mymd_editor_completion_popup");
         let is_markdown = file_type == FileType::Markdown;
 
@@ -261,12 +499,48 @@ impl EditorState {
                 .set_char_range(Some(CCursorRange::two(start_c, end_c)));
             te_state.store(ui.ctx(), editor_id);
         }
-        if self.pending_focus {
+        if self.pending_focus || self.context_menu_open {
             self.pending_focus = false;
             ui.memory_mut(|mem| mem.request_focus(editor_id));
         }
 
-        // Avoid surrendering focus from TextEdit when clicking an item in the floating popup.
+        // Preserve any active text selection across right-clicks: egui 0.37's TextCursorState
+        // uses `pointer.any_pressed()`, which otherwise collapses selection on secondary click.
+        let secondary_only_input = ui.input(|i| {
+            (i.pointer.secondary_pressed()
+                || i.pointer.secondary_down()
+                || i.pointer.secondary_released())
+                && !i.pointer.primary_pressed()
+                && !i.pointer.primary_down()
+        });
+        let primary_on_editor = ui.input(|i| i.pointer.primary_pressed())
+            && ui
+                .ctx()
+                .pointer_interact_pos()
+                .and_then(|pos| ui.ctx().layer_id_at(pos))
+                == Some(ui.layer_id());
+        let preserved_selection_range: Option<CCursorRange> = if secondary_only_input
+            || (self.context_menu_open && !primary_on_editor)
+        {
+            egui::TextEdit::load_state(ui.ctx(), editor_id)
+                .and_then(|s| s.cursor.char_range())
+                .filter(|r| !r.is_empty())
+                .or_else(|| {
+                    self.selection_range
+                        .filter(|&(a, b)| a != b)
+                        .map(|(a, b)| {
+                            CCursorRange::two(
+                                CCursor::new(a.min(max_chars)),
+                                CCursor::new(b.min(max_chars)),
+                            )
+                        })
+                })
+        } else {
+            None
+        };
+
+        // Avoid surrendering focus from TextEdit when clicking an item in the floating popup
+        // or in an open editor context menu.
         let popup_layer = popup::popup_layer_id(popup_id);
         let pointer_on_popup = self.popup_open
             && ui
@@ -274,10 +548,11 @@ impl EditorState {
                 .pointer_interact_pos()
                 .and_then(|pos| ui.ctx().layer_id_at(pos))
                 == Some(popup_layer);
+        let ctx_menu_open = self.context_menu_open || egui::Popup::is_any_open(ui.ctx());
         let prev_surrender = ui
             .ctx()
             .options(|opts| opts.input_options.surrender_focus_on);
-        if pointer_on_popup {
+        if pointer_on_popup || ctx_menu_open || secondary_only_input {
             ui.ctx().options_mut(|opts| {
                 opts.input_options.surrender_focus_on = SurrenderFocusOn::Never;
             });
@@ -288,7 +563,7 @@ impl EditorState {
         ui.painter().rect_filled(avail_rect, CornerRadius::ZERO, editor_bg);
 
         let mut scroll_area = ScrollArea::vertical()
-            .id_salt(ui.scope_id().with("mymd_editor_scroll"))
+            .id_salt("mymd_editor_scroll")
             .wheel_scroll_multiplier(vec2(1.0, 1.6))
             .auto_shrink([false, false]);
         if let Some(y) = self.pending_scroll_y.take() {
@@ -308,8 +583,27 @@ impl EditorState {
         let cursor_char_snapshot = self.cursor_char;
         let popup_open = self.popup_open;
         let cached_job_slot = &mut self.cached_layout_job;
+        let mut did_scroll_jump = false;
+        let pending_scroll_to_cursor = std::mem::take(&mut self.pending_scroll_to_cursor);
+        let jump_flash_alpha = self.jump_flash.and_then(|(line, started)| {
+            let elapsed = started.elapsed().as_secs_f32();
+            const FLASH_SECS: f32 = 1.4;
+            if elapsed < FLASH_SECS {
+                Some((line, (1.0 - elapsed / FLASH_SECS).clamp(0.0, 1.0)))
+            } else {
+                None
+            }
+        });
+        if jump_flash_alpha.is_some() {
+            ui.ctx().request_repaint();
+        } else {
+            self.jump_flash = None;
+        }
+
+        let mut computed_jump_scroll_y: Option<f32> = None;
 
         let scroll_output = scroll_area.show(ui, |ui| {
+            let content_top = ui.cursor().top();
             let min_viewport_h = ui.available_height().max(120.0);
             let mut te_output_opt = None;
             let mut gutter_x_range: Option<(f32, f32)> = None;
@@ -387,6 +681,22 @@ impl EditorState {
 
             let te_output = te_output_opt.expect("TextEdit always runs inside horizontal_top");
 
+            // Compute exact scroll offset to center the jumped cursor target inside the ScrollArea.
+            if pending_scroll_to_cursor {
+                let caret_local = te_output
+                    .galley
+                    .pos_from_cursor(CCursor::new(cursor_char_snapshot.min(max_chars)));
+                let caret_content_y = (te_output.galley_pos.y - content_top) + caret_local.center().y;
+                computed_jump_scroll_y = Some((caret_content_y - min_viewport_h * 0.4).max(0.0));
+                ui.ctx().request_repaint();
+                did_scroll_jump = true;
+            }
+
+            // Draw subtle jump-to-source flash highlight over the target line.
+            if let Some((flash_line, alpha)) = jump_flash_alpha {
+                draw_jump_line_flash(ui, &te_output, flash_line, alpha, palette);
+            }
+
             if let Some((gutter_left, gutter_right)) = gutter_x_range {
                 let editor_rect = te_output.response.rect;
                 let gutter_rect = Rect::from_min_max(
@@ -407,6 +717,12 @@ impl EditorState {
             te_output
         });
 
+        if let Some(target_y) = computed_jump_scroll_y {
+            let max_scroll = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
+            self.pending_scroll_y = Some(target_y.clamp(0.0, max_scroll));
+            ui.ctx().request_repaint();
+        }
+
         ui.ctx().options_mut(|opts| {
             opts.input_options.surrender_focus_on = prev_surrender;
         });
@@ -425,29 +741,64 @@ impl EditorState {
         self.last_content_height = scroll_output.content_size.y;
         self.last_viewport_height = scroll_output.inner_rect.height();
 
-        // Update cursor & selection from TextEditOutput.
+        // Update cursor & selection from TextEditOutput, restoring selection if right-click clobbered it.
         let prev_cursor = self.cursor_char;
-        if let Some(range) = te_output.cursor_range {
-            let primary = range.primary.index.0.min(max_chars);
-            let secondary = range.secondary.index.0.min(max_chars);
+        if let Some(preserved) = preserved_selection_range {
+            let primary = preserved.primary.index.0.min(max_chars);
+            let secondary = preserved.secondary.index.0.min(max_chars);
+            let restored = CCursorRange::two(CCursor::new(secondary), CCursor::new(primary));
+            let mut te_state = egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+            if te_state.cursor.char_range() != Some(restored) {
+                te_state.cursor.set_char_range(Some(restored));
+                te_state.store(ui.ctx(), editor_id);
+                ui.ctx().request_repaint();
+            }
+            ui.memory_mut(|mem| mem.request_focus(editor_id));
             self.cursor_char = primary;
-            self.selection_range = if primary != secondary {
-                Some((primary.min(secondary), primary.max(secondary)))
-            } else {
-                None
-            };
+            self.selection_range = Some((primary.min(secondary), primary.max(secondary)));
+        } else if te_output.response.has_focus() {
+            if let Some(range) = te_output.cursor_range {
+                let primary = range.primary.index.0.min(max_chars);
+                let secondary = range.secondary.index.0.min(max_chars);
+                self.cursor_char = primary;
+                self.selection_range = if primary != secondary {
+                    Some((primary.min(secondary), primary.max(secondary)))
+                } else {
+                    None
+                };
+            } else if self.cursor_char > max_chars {
+                self.cursor_char = max_chars;
+            }
         } else if self.cursor_char > max_chars {
             self.cursor_char = max_chars;
+            self.selection_range = None;
         }
 
-        if self.pending_scroll_to_cursor {
-            self.pending_scroll_to_cursor = false;
-            let caret_local = te_output
-                .galley
-                .pos_from_cursor(CCursor::new(self.cursor_char));
-            let caret_screen = caret_local.translate(te_output.galley_pos.to_vec2());
-            ui.scroll_to_rect(caret_screen.expand(8.0), Some(Align::Center));
+        // Dismiss IntelliSense popup when right-clicking the editor.
+        if te_output.response.secondary_clicked() {
+            self.popup_open = false;
         }
+
+        // Editor right-click context menu.
+        let mut context_actions = Vec::new();
+        let can_undo = self.can_undo(ui.ctx(), text);
+        let can_redo = self.can_redo(ui.ctx(), text);
+        let has_sel = self.has_selection();
+        let has_text = !text.is_empty();
+        let structured_mode = self.active_structured_mode;
+        te_output.response.context_menu(|ui| {
+            render_editor_context_menu(
+                ui,
+                file_type,
+                structured_mode,
+                can_undo,
+                can_redo,
+                has_sel,
+                has_text,
+                &mut context_actions,
+            );
+        });
+        self.context_menu_open = te_output.response.context_menu_opened();
 
         // Reset dismissal if cursor moved away from dismissed position.
         if let Some(dismissed_at) = self.popup_dismissed_at_cursor {
@@ -459,9 +810,10 @@ impl EditorState {
         let text_len_changed = text.len() != self.last_text_len;
         self.last_text_len = text.len();
 
+        let explicit_trigger = keys.explicit_trigger || std::mem::take(&mut self.pending_explicit_completion);
         let has_focus = te_output.response.has_focus();
         let should_query = is_markdown
-            && (keys.explicit_trigger
+            && (explicit_trigger
                 || (has_focus
                     && (te_changed
                         || text_len_changed
@@ -472,7 +824,7 @@ impl EditorState {
             self.cached_completions = None;
         } else if should_query {
             let is_dismissed_here =
-                !keys.explicit_trigger && self.popup_dismissed_at_cursor == Some(self.cursor_char);
+                !explicit_trigger && self.popup_dismissed_at_cursor == Some(self.cursor_char);
             if is_dismissed_here {
                 self.popup_open = false;
             } else {
@@ -481,7 +833,7 @@ impl EditorState {
                     cursor_char: self.cursor_char,
                     base_dir,
                     headings,
-                    explicit: keys.explicit_trigger,
+                    explicit: explicit_trigger,
                 };
                 if let Some(result) = compute_completions(&req) {
                     if result.items.is_empty() {
@@ -552,6 +904,8 @@ impl EditorState {
             scroll_offset_y: self.last_scroll_y,
             content_height: self.last_content_height,
             viewport_height: self.last_viewport_height,
+            scroll_jumped: did_scroll_jump,
+            context_actions,
         }
     }
 
@@ -839,11 +1193,13 @@ impl EditorState {
 
     pub fn jump_to_byte(&mut self, text: &str, byte_offset: usize) {
         let char_idx = byte_to_char(text, byte_offset);
+        let (line, _) = cursor_line_col(text, char_idx);
         self.cursor_char = char_idx;
         self.selection_range = None;
         self.pending_cursor = Some((char_idx, char_idx));
         self.pending_focus = true;
         self.pending_scroll_to_cursor = true;
+        self.jump_flash = Some((line, Instant::now()));
     }
 
     pub fn cursor_char(&self) -> usize {
@@ -852,6 +1208,230 @@ impl EditorState {
 
     pub fn set_scroll_y(&mut self, y: f32) {
         self.pending_scroll_y = Some(y.max(0.0));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_editor_context_menu(
+    ui: &mut egui::Ui,
+    file_type: FileType,
+    structured_mode: StructuredViewMode,
+    can_undo: bool,
+    can_redo: bool,
+    has_sel: bool,
+    has_text: bool,
+    actions: &mut Vec<EditorContextAction>,
+) {
+    ui.set_min_width(215.0);
+
+    if ui
+        .add_enabled(can_undo, Button::new("Undo").shortcut_text("Ctrl+Z"))
+        .clicked()
+    {
+        actions.push(EditorContextAction::Edit(EditAction::Undo));
+        ui.close();
+    }
+    if ui
+        .add_enabled(can_redo, Button::new("Redo").shortcut_text("Ctrl+Y"))
+        .clicked()
+    {
+        actions.push(EditorContextAction::Edit(EditAction::Redo));
+        ui.close();
+    }
+
+    ui.separator();
+
+    if ui
+        .add_enabled(has_sel, Button::new("Cut").shortcut_text("Ctrl+X"))
+        .clicked()
+    {
+        actions.push(EditorContextAction::Edit(EditAction::Cut));
+        ui.close();
+    }
+    if ui
+        .add_enabled(has_sel, Button::new("Copy").shortcut_text("Ctrl+C"))
+        .clicked()
+    {
+        actions.push(EditorContextAction::Edit(EditAction::Copy));
+        ui.close();
+    }
+    if ui.add(Button::new("Paste").shortcut_text("Ctrl+V")).clicked() {
+        actions.push(EditorContextAction::Edit(EditAction::Paste));
+        ui.close();
+    }
+    if ui
+        .add_enabled(has_sel, Button::new("Delete").shortcut_text("Del"))
+        .clicked()
+    {
+        actions.push(EditorContextAction::Edit(EditAction::Delete));
+        ui.close();
+    }
+
+    ui.separator();
+
+    if ui
+        .add_enabled(has_text, Button::new("Select All").shortcut_text("Ctrl+A"))
+        .clicked()
+    {
+        actions.push(EditorContextAction::Edit(EditAction::SelectAll));
+        ui.close();
+    }
+
+    if file_type.supports_preview() {
+        ui.separator();
+        let label = reveal_in_preview_label(file_type, structured_mode);
+        if ui
+            .add(Button::new(label).shortcut_text("Ctrl+Shift+R"))
+            .clicked()
+        {
+            actions.push(EditorContextAction::Edit(EditAction::RevealInPreview));
+            ui.close();
+        }
+    }
+
+    match file_type {
+        FileType::Markdown => {
+            ui.separator();
+            ui.menu_button("Format", |ui| {
+                ui.set_min_width(185.0);
+                for (label, shortcut, act) in [
+                    ("Bold", Some("Ctrl+B"), FormatAction::Bold),
+                    ("Italic", Some("Ctrl+I"), FormatAction::Italic),
+                    ("Strikethrough", None, FormatAction::Strikethrough),
+                    ("Inline Code", None, FormatAction::InlineCode),
+                    ("Heading 1", None, FormatAction::Heading(1)),
+                    ("Heading 2", None, FormatAction::Heading(2)),
+                    ("Heading 3", None, FormatAction::Heading(3)),
+                    ("Blockquote", None, FormatAction::Blockquote),
+                    ("Code Block", None, FormatAction::CodeBlock),
+                ] {
+                    let btn = if let Some(sc) = shortcut {
+                        Button::new(label).shortcut_text(sc)
+                    } else {
+                        Button::new(label)
+                    };
+                    if ui.add(btn).clicked() {
+                        actions.push(EditorContextAction::Format(act));
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Insert", |ui| {
+                ui.set_min_width(185.0);
+                for (label, shortcut, act) in [
+                    ("Link", Some("Ctrl+K"), FormatAction::Link),
+                    ("Image", None, FormatAction::Image),
+                    ("Bullet List", None, FormatAction::BulletList),
+                    ("Numbered List", None, FormatAction::NumberedList),
+                    ("Task List", None, FormatAction::TaskList),
+                    ("Table", None, FormatAction::Table),
+                    ("Horizontal Rule", None, FormatAction::HorizontalRule),
+                ] {
+                    let btn = if let Some(sc) = shortcut {
+                        Button::new(label).shortcut_text(sc)
+                    } else {
+                        Button::new(label)
+                    };
+                    if ui.add(btn).clicked() {
+                        actions.push(EditorContextAction::Format(act));
+                        ui.close();
+                    }
+                }
+            });
+            if ui
+                .add(Button::new("Trigger Completions").shortcut_text("Ctrl+Space"))
+                .clicked()
+            {
+                actions.push(EditorContextAction::Edit(EditAction::TriggerCompletions));
+                ui.close();
+            }
+        }
+        FileType::Json | FileType::Xml => {
+            ui.separator();
+            if ui
+                .add(Button::new("Format / Pretty-Print").shortcut_text("Ctrl+Shift+F"))
+                .clicked()
+            {
+                actions.push(EditorContextAction::DataTool(DataToolAction::PrettyPrint));
+                ui.close();
+            }
+            if ui.button("Minify").clicked() {
+                actions.push(EditorContextAction::DataTool(DataToolAction::Minify));
+                ui.close();
+            }
+            if ui.button("Validate").clicked() {
+                actions.push(EditorContextAction::DataTool(DataToolAction::Validate));
+                ui.close();
+            }
+        }
+        FileType::Csv => {
+            ui.separator();
+            if ui.button("Validate CSV").clicked() {
+                actions.push(EditorContextAction::DataTool(DataToolAction::Validate));
+                ui.close();
+            }
+        }
+        FileType::PlainText => {}
+    }
+}
+
+fn draw_jump_line_flash(
+    ui: &egui::Ui,
+    te_output: &egui::text_edit::TextEditOutput,
+    target_line: usize,
+    alpha: f32,
+    palette: &ThemePalette,
+) {
+    let rows = &te_output.galley.rows;
+    if rows.is_empty() {
+        return;
+    }
+    let editor_rect = te_output.response.rect;
+    let accent = palette.ui.accent.to_color32();
+    let fill = egui::Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        (58.0 * alpha).round().clamp(0.0, 255.0) as u8,
+    );
+    let bar_color = egui::Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        (230.0 * alpha).round().clamp(0.0, 255.0) as u8,
+    );
+
+    let mut line_num = 1usize;
+    let mut top_y: Option<f32> = None;
+    let mut bot_y: Option<f32> = None;
+
+    for row in rows {
+        if line_num == target_line {
+            let r_top = te_output.galley_pos.y + row.pos.y;
+            let r_bot = r_top + row.size.y;
+            top_y = Some(top_y.map_or(r_top, |t| t.min(r_top)));
+            bot_y = Some(bot_y.map_or(r_bot, |b| b.max(r_bot)));
+        } else if line_num > target_line {
+            break;
+        }
+        if row.ends_with_newline {
+            line_num += 1;
+        }
+    }
+
+    if let (Some(y0), Some(y1)) = (top_y, bot_y) {
+        let highlight_rect = Rect::from_min_max(
+            pos2(editor_rect.left(), y0),
+            pos2(editor_rect.right(), y1),
+        );
+        ui.painter()
+            .rect_filled(highlight_rect, CornerRadius::ZERO, fill);
+        let bar_rect = Rect::from_min_max(
+            pos2(editor_rect.left(), y0),
+            pos2(editor_rect.left() + 3.0, y1),
+        );
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::ZERO, bar_color);
     }
 }
 
@@ -1326,5 +1906,253 @@ mod tests {
         out4.textures_delta.clear();
         let galley_frame4 = galley_frame4.expect("frame 4 galley");
         assert!(Arc::ptr_eq(&galley_frame3, &galley_frame4));
+    }
+
+    #[test]
+    fn edit_actions_cut_delete_select_all_and_undo_redo_with_utf8() {
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = String::from("Hello 🚀 世界");
+
+        ed.select_all(&ctx, &text);
+        assert!(ed.has_selection());
+        assert_eq!(ed.selection_range, Some((0, 10)));
+
+        ed.selection_range = Some((6, 8));
+        ed.cursor_char = 8;
+        assert!(ed.cut_selection(&ctx, &mut text));
+        assert_eq!(text, "Hello 世界");
+        assert_eq!(ed.cursor_char(), 6);
+        assert!(ed.can_undo(&ctx, &text));
+
+        assert!(ed.undo(&ctx, &mut text));
+        assert_eq!(text, "Hello 🚀 世界");
+        assert!(ed.can_redo(&ctx, &text));
+
+        assert!(ed.redo(&ctx, &mut text));
+        assert_eq!(text, "Hello 世界");
+
+        ed.selection_range = Some((6, 8));
+        ed.cursor_char = 8;
+        assert!(ed.delete_selection(&ctx, &mut text));
+        assert_eq!(text, "Hello ");
+        assert!(ed.undo(&ctx, &mut text));
+        assert_eq!(text, "Hello 世界");
+
+        assert_eq!(
+            reveal_in_preview_label(FileType::Markdown, StructuredViewMode::Tree),
+            "Reveal in Preview"
+        );
+        assert_eq!(
+            reveal_in_preview_label(FileType::Json, StructuredViewMode::Diagram),
+            "Reveal in Diagram"
+        );
+        assert_eq!(
+            reveal_in_preview_label(FileType::Csv, StructuredViewMode::Table),
+            "Reveal in Table"
+        );
+        assert_eq!(
+            reveal_in_preview_label(FileType::Xml, StructuredViewMode::Tree),
+            "Reveal in Tree"
+        );
+    }
+
+    #[test]
+    fn jump_to_byte_actually_scrolls_editor_scroll_area_and_moves_cursor() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let mut ed = EditorState::new();
+        let mut text = (1..=120)
+            .map(|i| format!("Line {i:03}: some markdown content here"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let target_offset = text.find("Line 100:").unwrap();
+        let ctx = egui::Context::default();
+
+        let make_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0))),
+            ..Default::default()
+        };
+
+        // Frame 1: initial layout at top (scroll_offset_y == 0)
+        let mut out1 = ctx.run_ui(make_input(), |ui| {
+            let res = ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+            );
+            assert!(res.scroll_offset_y < 1.0);
+        });
+        out1.textures_delta.clear();
+
+        // Trigger jump_to_byte to line 100
+        ed.jump_to_byte(&text, target_offset);
+
+        // Frame 2: applies pending cursor + issues scroll_to_rect INSIDE ScrollArea
+        let mut out2 = ctx.run_ui(make_input(), |ui| {
+            let res = ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+            );
+            assert_eq!(res.line_col.0, 100);
+            assert!(res.scroll_jumped);
+        });
+        out2.textures_delta.clear();
+
+        // Frame 3: ScrollArea settles at scrolled offset well past 0!
+        let mut final_scroll_y = 0.0;
+        let mut final_line = 0;
+        let mut out3 = ctx.run_ui(make_input(), |ui| {
+            let res = ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+            );
+            final_scroll_y = res.scroll_offset_y;
+            final_line = res.line_col.0;
+        });
+        out3.textures_delta.clear();
+        assert_eq!(final_line, 100);
+        assert!(
+            final_scroll_y > 500.0,
+            "expected editor ScrollArea to scroll down to line 100, got scroll_y={final_scroll_y}"
+        );
+    }
+
+    #[test]
+    fn secondary_click_in_editor_preserves_active_selection() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let mut ed = EditorState::new();
+        let mut text = String::from("Select this phrase and right click it.");
+        let ctx = egui::Context::default();
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0));
+        let click_pos = pos2(120.0, 20.0);
+
+        // Frame 1: select "Select this" (chars 0..11) and focus editor.
+        ed.select_all(&ctx, &text);
+        ed.selection_range = Some((0, 11));
+        ed.cursor_char = 11;
+        ed.pending_cursor = Some((0, 11));
+        ed.pending_focus = true;
+
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                );
+            },
+        );
+        out1.textures_delta.clear();
+        assert_eq!(ed.selection_range, Some((0, 11)));
+
+        // Frame 2: hover over editor + press right mouse button.
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                );
+            },
+        );
+        out2.textures_delta.clear();
+        assert_eq!(
+            ed.selection_range,
+            Some((0, 11)),
+            "right-click press must not clear selection"
+        );
+
+        // Frame 3: release right mouse button (opens context menu).
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                );
+            },
+        );
+        out3.textures_delta.clear();
+        assert_eq!(
+            ed.selection_range,
+            Some((0, 11)),
+            "right-click release / open context menu must preserve selection"
+        );
+        let stored_range = egui::TextEdit::load_state(&ctx, EditorState::editor_id())
+            .and_then(|s| s.cursor.char_range())
+            .expect("TextEdit state should retain selection");
+        assert!(!stored_range.is_empty());
     }
 }

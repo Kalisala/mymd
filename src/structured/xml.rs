@@ -433,6 +433,7 @@ fn build_tree_node(
             if !trimmed.is_empty() {
                 let cid = *next_id;
                 *next_id += 1;
+                let crange = child.range();
                 children.push(TreeNode {
                     id: cid,
                     key: Some("#text".to_owned()),
@@ -441,7 +442,8 @@ fn build_tree_node(
                     kind: ValueKind::XmlText,
                     path: format!("{xpath}/text()"),
                     copy_value: raw_t.to_owned(),
-                    byte_offset: child.range().start,
+                    byte_offset: crange.start,
+                    byte_end: crange.end,
                     badge: None,
                     children: Vec::new(),
                 });
@@ -450,6 +452,7 @@ fn build_tree_node(
             let cid = *next_id;
             *next_id += 1;
             let c_text = child.text().unwrap_or("");
+            let crange = child.range();
             children.push(TreeNode {
                 id: cid,
                 key: None,
@@ -458,13 +461,15 @@ fn build_tree_node(
                 kind: ValueKind::XmlComment,
                 path: format!("{xpath}/comment()"),
                 copy_value: c_text.to_owned(),
-                byte_offset: child.range().start,
+                byte_offset: crange.start,
+                byte_end: crange.end,
                 badge: None,
                 children: Vec::new(),
             });
         } else if let Some(pi) = child.pi() {
             let cid = *next_id;
             *next_id += 1;
+            let crange = child.range();
             children.push(TreeNode {
                 id: cid,
                 key: Some(pi.target.to_owned()),
@@ -472,8 +477,9 @@ fn build_tree_node(
                 value_preview: pi.value.map(|v| truncate_str(v.trim(), MAX_PREVIEW_CHARS)),
                 kind: ValueKind::XmlProcessingInstruction,
                 path: format!("{xpath}/processing-instruction()"),
-                copy_value: text.get(child.range()).unwrap_or("").to_owned(),
-                byte_offset: child.range().start,
+                copy_value: text.get(crange.clone()).unwrap_or("").to_owned(),
+                byte_offset: crange.start,
+                byte_end: crange.end,
                 badge: None,
                 children: Vec::new(),
             });
@@ -496,6 +502,7 @@ fn build_tree_node(
         path: xpath.to_owned(),
         copy_value,
         byte_offset: range.start,
+        byte_end: range.end,
         badge,
         children,
     }
@@ -543,21 +550,32 @@ fn build_diagram(text: &str, doc: &Document<'_>) -> DiagramGraph {
         let mut props = Vec::new();
 
         for attr in item.el.attributes() {
+            let ar = attr.range();
             props.push(DiagramProp {
                 key: format!("@{}", attr_qname(text, &attr)),
                 value: format!("\"{}\"", truncate_str(attr.value(), 60)),
                 kind: ValueKind::String,
                 child_node_id: None,
+                byte_offset: ar.start,
+                byte_end: ar.end,
             });
         }
 
         let direct_text = direct_text_content(item.el);
         if !direct_text.is_empty() {
+            let text_range = item
+                .el
+                .children()
+                .find(|c| c.is_text() && !c.text().unwrap_or("").trim().is_empty())
+                .map(|c| c.range())
+                .unwrap_or_else(|| item.el.range());
             props.push(DiagramProp {
                 key: "#text".to_owned(),
                 value: truncate_str(&direct_text, MAX_PREVIEW_CHARS),
                 kind: ValueKind::XmlText,
                 child_node_id: None,
+                byte_offset: text_range.start,
+                byte_end: text_range.end,
             });
         }
 
@@ -579,11 +597,14 @@ fn build_diagram(text: &str, doc: &Document<'_>) -> DiagramGraph {
                 }
             };
             let prop_idx = props.len();
+            let crange = child.range();
             props.push(DiagramProp {
                 key: format!("<{child_qname}>"),
                 value: child_preview,
                 kind: ValueKind::XmlElement,
                 child_node_id: None,
+                byte_offset: crange.start,
+                byte_end: crange.end,
             });
             child_elems.push(Pending {
                 el: child,
@@ -601,13 +622,15 @@ fn build_diagram(text: &str, doc: &Document<'_>) -> DiagramGraph {
             (a, c) => format!("{a} attr · {c} child"),
         };
 
+        let el_range = item.el.range();
         nodes.push(DiagramNode {
             id: node_id,
             title: format!("<{qname}>"),
             badge,
             badge_kind: DiagramBadgeKind::XmlElement,
             path: item.xpath,
-            byte_offset: item.el.range().start,
+            byte_offset: el_range.start,
+            byte_end: el_range.end,
             props,
             children: Vec::new(),
         });
@@ -687,34 +710,52 @@ fn build_repeating_table<'a, 'input>(
 
     let mut rows = Vec::with_capacity(elems.len());
     let mut row_byte_offsets = Vec::with_capacity(elems.len());
+    let mut row_byte_ends = Vec::with_capacity(elems.len());
+    let mut cell_byte_ranges = Vec::with_capacity(elems.len());
 
     for el in elems {
-        row_byte_offsets.push(el.range().start);
+        let er = el.range();
+        row_byte_offsets.push(er.start);
+        row_byte_ends.push(er.end);
         let mut row = vec![String::new(); col_names.len()];
+        let mut ranges = vec![(er.start, er.start); col_names.len()];
 
         for attr in el.attributes() {
             let key = format!("@{}", attr_qname(text, &attr));
             if let Some(&idx) = col_idx_map.get(key.as_str()) {
                 row[idx] = attr.value().to_owned();
+                let ar = attr.range();
+                ranges[idx] = (ar.start, ar.end);
             }
         }
         for child in el.children().filter(Node::is_element) {
             let key = element_qname(text, child);
             if let Some(&idx) = col_idx_map.get(key) {
                 let val = direct_text_content(child);
+                let cr = child.range();
                 if row[idx].is_empty() {
                     row[idx] = val;
+                    ranges[idx] = (cr.start, cr.end);
                 } else if !val.is_empty() {
                     row[idx].push_str(", ");
                     row[idx].push_str(&val);
+                    ranges[idx].1 = ranges[idx].1.max(cr.end);
                 }
             }
         }
         if any_direct_text && let Some(&idx) = col_idx_map.get("#text") {
             row[idx] = direct_text_content(*el);
+            if let Some(tc) = el
+                .children()
+                .find(|c| c.is_text() && !c.text().unwrap_or("").trim().is_empty())
+            {
+                let tr = tc.range();
+                ranges[idx] = (tr.start, tr.end);
+            }
         }
 
         rows.push(row);
+        cell_byte_ranges.push(ranges);
     }
 
     let columns = col_names
@@ -735,6 +776,8 @@ fn build_repeating_table<'a, 'input>(
         columns,
         rows,
         row_byte_offsets,
+        row_byte_ends,
+        cell_byte_ranges,
     }
 }
 
@@ -778,11 +821,14 @@ fn collect_all_elements<'a, 'input>(
     xpath: &str,
     rows: &mut Vec<Vec<String>>,
     row_offsets: &mut Vec<usize>,
+    row_ends: &mut Vec<usize>,
 ) {
     let qname = element_qname(text, el);
     let attrs = format_attr_summary(text, el).unwrap_or_default();
     let direct = direct_text_content(el);
-    row_offsets.push(el.range().start);
+    let r = el.range();
+    row_offsets.push(r.start);
+    row_ends.push(r.end);
     rows.push(vec![
         xpath.to_owned(),
         format!("<{qname}>"),
@@ -792,7 +838,7 @@ fn collect_all_elements<'a, 'input>(
 
     for child in el.children().filter(Node::is_element) {
         let child_path = child_element_xpath(text, xpath, child);
-        collect_all_elements(text, child, &child_path, rows, row_offsets);
+        collect_all_elements(text, child, &child_path, rows, row_offsets, row_ends);
     }
 }
 
@@ -805,7 +851,15 @@ fn build_tables(text: &str, doc: &Document<'_>) -> Vec<TableDataset> {
 
     let mut all_rows = Vec::new();
     let mut all_offsets = Vec::new();
-    collect_all_elements(text, root_el, &root_xpath, &mut all_rows, &mut all_offsets);
+    let mut all_ends = Vec::new();
+    collect_all_elements(
+        text,
+        root_el,
+        &root_xpath,
+        &mut all_rows,
+        &mut all_offsets,
+        &mut all_ends,
+    );
     let first_offset = root_el.range().start;
     tables.push(TableDataset {
         id: "all_elements".to_owned(),
@@ -834,6 +888,8 @@ fn build_tables(text: &str, doc: &Document<'_>) -> Vec<TableDataset> {
         ],
         rows: all_rows,
         row_byte_offsets: all_offsets,
+        row_byte_ends: all_ends,
+        cell_byte_ranges: Vec::new(),
     });
 
     tables

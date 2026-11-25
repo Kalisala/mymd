@@ -2,19 +2,21 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Key, KeyboardShortcut, Margin,
-    Modifiers, MouseWheelUnit, Order, Rect, ScrollArea, Sense, Stroke, UiBuilder, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, FullOutput, Key,
+    KeyboardShortcut, Margin, Modifiers, MouseWheelUnit, Order, OutputCommand, Plugin, Rect,
+    ScrollArea, Sense, Stroke, UiBuilder, pos2, vec2,
 };
 
 use crate::config;
 use crate::dnd;
 use crate::document::Document;
-use crate::editor::EditorState;
+use crate::editor::{EditorContextAction, EditorState};
 use crate::model::{
-    AppConfig, CsvDelimiter, DataToolAction, DropAction, FileType, FormatAction, PreviewAction,
-    StructuredPreviewAction, StructuredViewMode, ThemePalette, ViewMode, ZoomState,
+    AppConfig, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
+    FormatAction, PreviewAction, StructuredPreviewAction, StructuredViewMode, ThemePalette,
+    ViewMode, ZoomState,
 };
-use crate::preview::PreviewCache;
+use crate::preview::{PreviewCache, PreviewMenuContext};
 use crate::shell_integration;
 use crate::structured::StructuredPreviewCache;
 use crate::theme::{self, ThemeRegistry};
@@ -25,6 +27,27 @@ use crate::toolbar::{
 
 const MAX_RECENT_FILES: usize = 10;
 const SPLITTER_WIDTH: f32 = 6.0;
+
+#[derive(Default)]
+struct PreviewSelectionTracker {
+    latest_settled_text: Option<String>,
+}
+
+impl Plugin for PreviewSelectionTracker {
+    fn debug_name(&self) -> &'static str {
+        "MyMdPreviewSelectionTracker"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut FullOutput) {
+        for cmd in &output.platform_output.commands {
+            if let OutputCommand::TextSelectionSettled(text) = cmd
+                && !text.is_empty()
+            {
+                self.latest_settled_text = Some(text.clone());
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollSyncSource {
@@ -75,12 +98,15 @@ pub struct MyMdApp {
     content_pane_rect: Option<Rect>,
     image_loaders_installed: bool,
     file_assoc_registered: bool,
+    cached_preview_selection: Option<String>,
+    pending_clear_undo: bool,
 }
 
 impl MyMdApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
         cc.egui_ctx
             .options_mut(|opts| opts.zoom_with_keyboard = false);
+        cc.egui_ctx.add_plugin(PreviewSelectionTracker::default());
 
         let mut config = config::load_config();
         let mut themes = ThemeRegistry::new_with_builtins();
@@ -159,6 +185,8 @@ impl MyMdApp {
             content_pane_rect: None,
             image_loaders_installed: false,
             file_assoc_registered: shell_integration::is_registered(),
+            cached_preview_selection: None,
+            pending_clear_undo: false,
         }
     }
 
@@ -194,6 +222,155 @@ impl MyMdApp {
         self.applied_editor_sync = false;
         self.suppress_sync_for_jump = false;
         self.scroll_sync_source = None;
+        self.cached_preview_selection = None;
+        self.pending_clear_undo = true;
+    }
+
+    fn sync_preview_selection(&mut self, ctx: &egui::Context) {
+        if let Some(tracker) = ctx.plugin_opt::<PreviewSelectionTracker>() {
+            let mut guard = tracker.lock();
+            if let Some(settled) = guard.latest_settled_text.take() {
+                self.cached_preview_selection = Some(settled);
+            }
+        }
+
+        let has_live_label_sel = ctx
+            .plugin_opt::<egui::text_selection::LabelSelectionState>()
+            .is_some_and(|p| p.lock().has_selection());
+        if !has_live_label_sel && !egui::Popup::is_any_open(ctx) {
+            self.cached_preview_selection = None;
+        }
+    }
+
+    fn compute_edit_capabilities(
+        &self,
+        ctx: &egui::Context,
+        file_type: FileType,
+        effective_view_mode: ViewMode,
+    ) -> EditCapabilities {
+        let editor_visible = effective_view_mode != ViewMode::PreviewOnly;
+        let has_editor_sel = editor_visible && self.editor.has_selection();
+        let has_preview_sel = self.cached_preview_selection.is_some();
+        EditCapabilities {
+            can_undo: editor_visible && self.editor.can_undo(ctx, &self.doc.content),
+            can_redo: editor_visible && self.editor.can_redo(ctx, &self.doc.content),
+            can_cut: has_editor_sel,
+            can_copy: has_editor_sel || has_preview_sel,
+            can_paste: editor_visible,
+            can_delete: has_editor_sel,
+            can_select_all: editor_visible && !self.doc.content.is_empty(),
+            can_reveal_in_preview: file_type.supports_preview(),
+        }
+    }
+
+    fn reveal_cursor_in_preview(&mut self, ctx: &egui::Context) {
+        let file_type = self.doc.file_type();
+        if !file_type.supports_preview() {
+            return;
+        }
+        if self.config.view_mode == ViewMode::EditorOnly {
+            self.config.view_mode = ViewMode::Split;
+        }
+        let byte_offset = self.editor.cursor_byte_offset(&self.doc.content);
+        if file_type == FileType::Markdown {
+            self.preview
+                .ensure_parsed(&self.doc.content, self.doc.revision);
+            if let Some(y) = self.preview.reveal_byte_offset(byte_offset) {
+                self.pending_preview_scroll_y = Some(y);
+                self.suppress_sync_for_jump = true;
+            }
+        } else {
+            let mode = self.active_structured_mode(file_type);
+            self.structured_preview.ensure_parsed_for_mode(
+                &self.doc.content,
+                self.doc.revision,
+                file_type,
+                mode,
+                self.csv_delimiter,
+                self.csv_has_header,
+            );
+            if !self
+                .structured_preview
+                .reveal_byte_offset(mode, byte_offset)
+            {
+                self.push_toast("No matching preview element at cursor", ToastLevel::Info);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_edit_action(&mut self, ctx: &egui::Context, action: EditAction) {
+        let file_type = self.doc.file_type();
+        let effective_view_mode = if file_type.supports_preview() {
+            self.config.view_mode
+        } else {
+            ViewMode::EditorOnly
+        };
+        let editor_visible = effective_view_mode != ViewMode::PreviewOnly;
+
+        match action {
+            EditAction::Undo => {
+                if editor_visible && self.editor.undo(ctx, &mut self.doc.content) {
+                    self.doc.mark_modified();
+                }
+            }
+            EditAction::Redo => {
+                if editor_visible && self.editor.redo(ctx, &mut self.doc.content) {
+                    self.doc.mark_modified();
+                }
+            }
+            EditAction::Cut => {
+                if editor_visible && self.editor.cut_selection(ctx, &mut self.doc.content) {
+                    self.doc.mark_modified();
+                }
+            }
+            EditAction::Copy => {
+                if editor_visible && self.editor.copy_selection(ctx, &self.doc.content) {
+                    return;
+                }
+                if let Some(sel) = self.cached_preview_selection.clone() {
+                    ctx.copy_text(sel);
+                    self.push_toast("Copied selection to clipboard", ToastLevel::Success);
+                }
+            }
+            EditAction::Paste => {
+                if editor_visible {
+                    self.editor.request_paste(ctx, &self.doc.content);
+                }
+            }
+            EditAction::Delete => {
+                if editor_visible && self.editor.delete_selection(ctx, &mut self.doc.content) {
+                    self.doc.mark_modified();
+                }
+            }
+            EditAction::SelectAll => {
+                if editor_visible {
+                    self.editor.select_all(ctx, &self.doc.content);
+                }
+            }
+            EditAction::TriggerCompletions => {
+                if editor_visible && file_type == FileType::Markdown {
+                    self.editor.trigger_completions();
+                }
+            }
+            EditAction::RevealInPreview => {
+                self.reveal_cursor_in_preview(ctx);
+            }
+        }
+    }
+
+    fn handle_editor_context_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<EditorContextAction>,
+    ) {
+        for act in actions {
+            match act {
+                EditorContextAction::Edit(e) => self.handle_edit_action(ctx, e),
+                EditorContextAction::Format(fmt) => self.apply_format(ctx, fmt),
+                EditorContextAction::DataTool(dt) => self.handle_data_tool_action(ctx, dt),
+            }
+        }
     }
 
     fn push_toast(&mut self, message: impl Into<String>, level: ToastLevel) {
@@ -286,19 +463,29 @@ impl MyMdApp {
         let bold = ctx
             .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B)));
         if bold && is_markdown {
-            self.apply_format(FormatAction::Bold);
+            self.apply_format(ctx, FormatAction::Bold);
         }
 
         let italic = ctx
             .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::I)));
         if italic && is_markdown {
-            self.apply_format(FormatAction::Italic);
+            self.apply_format(ctx, FormatAction::Italic);
         }
 
         let link = ctx
             .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::K)));
         if link && is_markdown {
-            self.apply_format(FormatAction::Link);
+            self.apply_format(ctx, FormatAction::Link);
+        }
+
+        let reveal_in_preview = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::R,
+            ))
+        });
+        if reveal_in_preview && self.doc.file_type().supports_preview() {
+            self.reveal_cursor_in_preview(ctx);
         }
 
         let format_structured = ctx.input_mut(|i| {
@@ -308,7 +495,7 @@ impl MyMdApp {
             ))
         });
         if format_structured && matches!(self.doc.file_type(), FileType::Json | FileType::Xml) {
-            self.handle_data_tool_action(DataToolAction::PrettyPrint);
+            self.handle_data_tool_action(ctx, DataToolAction::PrettyPrint);
         }
 
         // Content zoom keyboard shortcuts (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0)
@@ -423,13 +610,14 @@ impl MyMdApp {
         }
     }
 
-    fn apply_format(&mut self, action: FormatAction) {
+    fn apply_format(&mut self, ctx: &egui::Context, action: FormatAction) {
+        self.editor.record_undo_snapshot(ctx, &self.doc.content);
         if self.editor.apply_format_action(&mut self.doc.content, action) {
             self.doc.mark_modified();
         }
     }
 
-    fn handle_data_tool_action(&mut self, action: DataToolAction) {
+    fn handle_data_tool_action(&mut self, ctx: &egui::Context, action: DataToolAction) {
         match action {
             DataToolAction::PrettyPrint | DataToolAction::Minify => {
                 let pretty = matches!(action, DataToolAction::PrettyPrint);
@@ -443,6 +631,7 @@ impl MyMdApp {
                         let verb = if pretty { "Formatted" } else { "Minified" };
                         let ft_name = self.doc.file_type().display_name();
                         if formatted != self.doc.content {
+                            self.editor.record_undo_snapshot(ctx, &self.doc.content);
                             self.doc.set_content(formatted);
                         }
                         self.push_toast(format!("{verb} {ft_name}"), ToastLevel::Success);
@@ -700,8 +889,9 @@ impl MyMdApp {
                         }
                     }
                 }
-                ToolbarAction::Format(fmt) => self.apply_format(fmt),
-                ToolbarAction::DataTool(act) => self.handle_data_tool_action(act),
+                ToolbarAction::Edit(act) => self.handle_edit_action(ctx, act),
+                ToolbarAction::Format(fmt) => self.apply_format(ctx, fmt),
+                ToolbarAction::DataTool(act) => self.handle_data_tool_action(ctx, act),
                 ToolbarAction::SetStructuredViewMode(mode) => {
                     self.set_active_structured_mode(self.doc.file_type(), mode);
                 }
@@ -825,10 +1015,19 @@ impl MyMdApp {
         for action in actions {
             match action {
                 PreviewAction::ToggleTask { byte_offset } => {
+                    self.editor.record_undo_snapshot(ctx, &self.doc.content);
                     self.doc.toggle_task_at_byte(byte_offset);
                 }
                 PreviewAction::JumpToHeading { slug, byte_offset } => {
                     self.jump_to_heading(&slug, byte_offset);
+                }
+                PreviewAction::JumpToByte(byte_offset) => {
+                    if self.config.view_mode == ViewMode::PreviewOnly {
+                        self.config.view_mode = ViewMode::Split;
+                    }
+                    self.editor.jump_to_byte(&self.doc.content, byte_offset);
+                    self.suppress_sync_for_jump = true;
+                    ctx.request_repaint();
                 }
                 PreviewAction::OpenUrl(url) => {
                     ctx.open_url(egui::OpenUrl::new_tab(url));
@@ -837,6 +1036,22 @@ impl MyMdApp {
                     ctx.copy_text(code);
                     self.push_toast("Copied code block to clipboard", ToastLevel::Success);
                 }
+                PreviewAction::CopyText { label, text } => {
+                    ctx.copy_text(text);
+                    self.push_toast(format!("Copied {label} to clipboard"), ToastLevel::Success);
+                }
+                PreviewAction::SetViewMode(mode) => {
+                    self.config.view_mode = mode;
+                }
+                PreviewAction::ToggleOutline => {
+                    self.config.show_outline = !self.config.show_outline;
+                }
+                PreviewAction::ToggleScrollSync => {
+                    self.config.scroll_sync = !self.config.scroll_sync;
+                }
+                PreviewAction::ZoomIn => self.config.zoom.zoom_in(),
+                PreviewAction::ZoomOut => self.config.zoom.zoom_out(),
+                PreviewAction::ZoomReset => self.config.zoom.reset(),
             }
         }
     }
@@ -849,12 +1064,35 @@ impl MyMdApp {
         for action in actions {
             match action {
                 StructuredPreviewAction::JumpToByte(off) => {
+                    if self.config.view_mode == ViewMode::PreviewOnly {
+                        self.config.view_mode = ViewMode::Split;
+                    }
                     self.editor.jump_to_byte(&self.doc.content, off);
+                    self.suppress_sync_for_jump = true;
+                    ctx.request_repaint();
                 }
                 StructuredPreviewAction::CopyText { label, text } => {
                     ctx.copy_text(text);
                     self.push_toast(format!("Copied {label} to clipboard"), ToastLevel::Success);
                 }
+                StructuredPreviewAction::SetStructuredViewMode(mode) => {
+                    self.set_active_structured_mode(self.doc.file_type(), mode);
+                }
+                StructuredPreviewAction::DataTool(dt) => {
+                    self.handle_data_tool_action(ctx, dt);
+                }
+                StructuredPreviewAction::ToggleCsvHeader => {
+                    self.csv_has_header = !self.csv_has_header;
+                }
+                StructuredPreviewAction::SetCsvDelimiter(delim) => {
+                    self.csv_delimiter = delim;
+                }
+                StructuredPreviewAction::SetViewMode(mode) => {
+                    self.config.view_mode = mode;
+                }
+                StructuredPreviewAction::ZoomIn => self.config.zoom.zoom_in(),
+                StructuredPreviewAction::ZoomOut => self.config.zoom.zoom_out(),
+                StructuredPreviewAction::ZoomReset => self.config.zoom.reset(),
             }
         }
     }
@@ -967,6 +1205,7 @@ impl MyMdApp {
                             self.doc.revision,
                             file_type,
                             mode,
+                            self.config.view_mode,
                             self.csv_delimiter,
                             self.csv_has_header,
                             &self.active_palette,
@@ -1004,28 +1243,56 @@ impl MyMdApp {
             false
         };
 
-        let scroll_output = scroll_area.show(ui, |ui| {
-            Frame::new()
-                .inner_margin(Margin::symmetric(24, 18))
-                .show(ui, |ui| {
-                    self.preview.render(
-                        ui,
-                        &self.doc.content,
-                        self.doc.revision,
-                        self.doc.base_dir(),
-                        &self.active_palette,
-                        zoom,
-                    )
-                })
-                .inner
+        let mut pane_actions = Vec::new();
+        let menu_ctx = PreviewMenuContext {
+            view_mode: self.config.view_mode,
+            show_outline: self.config.show_outline,
+            scroll_sync: self.config.scroll_sync,
+        };
+
+        let pane_scope = ui.scope(|ui| {
+            let scroll_output = scroll_area.show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(24, 18))
+                    .show(ui, |ui| {
+                        self.preview.render(
+                            ui,
+                            &self.doc.content,
+                            self.doc.revision,
+                            self.doc.base_dir(),
+                            &self.active_palette,
+                            zoom,
+                        )
+                    })
+                    .inner
+            });
+            scroll_output
         });
+
+        let scroll_output = pane_scope.inner;
+        pane_actions.extend(scroll_output.inner);
+
+        if let Some(revealed_y) = self.preview.take_revealed_scroll_y() {
+            self.pending_preview_scroll_y = Some(revealed_y);
+            self.suppress_sync_for_jump = true;
+            ui.ctx().request_repaint();
+        }
+
+        self.preview.show_context_menu(
+            &pane_scope.response,
+            menu_ctx,
+            self.doc.base_dir(),
+            &self.doc.content,
+            self.cached_preview_selection.as_deref(),
+            &mut pane_actions,
+        );
 
         let scroll_y = scroll_output.state.clamped_offset().y;
         let content_h = scroll_output.content_size.y;
         let viewport_h = scroll_output.inner_rect.height();
 
         PreviewPaneOutput {
-            preview_actions: scroll_output.inner,
+            preview_actions: pane_actions,
             structured_actions: Vec::new(),
             scroll_y,
             content_h,
@@ -1039,12 +1306,24 @@ impl eframe::App for MyMdApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        if self.pending_clear_undo {
+            self.pending_clear_undo = false;
+            self.editor.clear_undo_history(&ctx);
+        }
+
+        self.sync_preview_selection(&ctx);
         self.sync_theme_visuals(&ctx);
         self.handle_close_guard(&ctx);
         self.handle_global_shortcuts(&ctx);
 
         let file_type = self.doc.file_type();
         let structured_mode = self.active_structured_mode(file_type);
+        let pre_effective_view_mode = if file_type.supports_preview() {
+            self.config.view_mode
+        } else {
+            ViewMode::EditorOnly
+        };
+        let edit_caps = self.compute_edit_capabilities(&ctx, file_type, pre_effective_view_mode);
         let mut toolbar_actions = Vec::new();
 
         // 1. Top Toolbar
@@ -1064,6 +1343,7 @@ impl eframe::App for MyMdApp {
                     &self.active_palette,
                     self.doc.is_dirty(),
                     self.file_assoc_registered,
+                    edit_caps,
                     structured_mode,
                     self.csv_delimiter,
                     self.structured_preview.detected_csv_delimiter(),
@@ -1124,11 +1404,14 @@ impl eframe::App for MyMdApp {
         self.handle_toolbar_actions(&ctx, toolbar_actions);
 
         let file_type = self.doc.file_type();
+        let active_structured_mode = self.active_structured_mode(file_type);
+        self.editor.set_active_structured_mode(active_structured_mode);
         let effective_view_mode = if file_type.supports_preview() {
             self.config.view_mode
         } else {
             ViewMode::EditorOnly
         };
+        let mut editor_context_actions = Vec::new();
         let mut preview_actions = Vec::new();
         let mut structured_actions = Vec::new();
 
@@ -1160,6 +1443,7 @@ impl eframe::App for MyMdApp {
                     if ed_out.changed {
                         self.doc.mark_modified();
                     }
+                    editor_context_actions = ed_out.context_actions;
                     self.line_col = ed_out.line_col;
                     self.last_editor_scroll_y = ed_out.scroll_offset_y;
                     self.applied_editor_sync = false;
@@ -1223,13 +1507,17 @@ impl eframe::App for MyMdApp {
                     if ed_out.changed {
                         self.doc.mark_modified();
                     }
+                    editor_context_actions = ed_out.context_actions;
                     self.line_col = ed_out.line_col;
 
                     // Compute same-frame Editor -> Preview scroll sync BEFORE rendering preview.
                     let scroll_sync_active =
                         file_type.supports_scroll_sync() && self.config.scroll_sync;
                     let applied_editor_sync = std::mem::take(&mut self.applied_editor_sync);
-                    let jumped = std::mem::take(&mut self.suppress_sync_for_jump);
+                    let jumped = std::mem::take(&mut self.suppress_sync_for_jump) || ed_out.scroll_jumped;
+                    if ed_out.scroll_jumped {
+                        self.suppress_sync_for_jump = true;
+                    }
                     let max_editor =
                         (ed_out.content_height - ed_out.viewport_height).max(0.0);
                     let editor_moved = !applied_editor_sync
@@ -1343,6 +1631,7 @@ impl eframe::App for MyMdApp {
             }
         });
 
+        self.handle_editor_context_actions(&ctx, editor_context_actions);
         self.handle_preview_actions(&ctx, preview_actions);
         self.handle_structured_preview_actions(&ctx, structured_actions);
         self.handle_drag_and_drop(&ctx);
