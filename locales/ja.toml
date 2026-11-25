@@ -332,6 +332,7 @@ locale_read_error = "言語ファイルの読み込みに失敗しました: {er
 locale_imported = "言語「{name}」をインポートしました"
 locale_exported = "言語「{name}」をエクスポートしました"
 locale_export_error = "言語のエクスポートに失敗しました: {err}"
+invalid_link_target = "リンク「{url}」を開けません — 無効な URL またはファイルが見つかりません"
 
 [dialog]
 filter_supported = "対応ファイル"

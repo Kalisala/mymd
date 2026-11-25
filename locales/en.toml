@@ -332,6 +332,7 @@ locale_read_error = "Failed to read locale: {err}"
 locale_imported = "Imported locale \"{name}\""
 locale_exported = "Exported locale \"{name}\""
 locale_export_error = "Failed to export locale: {err}"
+invalid_link_target = "Cannot open link \"{url}\" — invalid URL or file not found"
 
 [dialog]
 filter_supported = "Supported Files"

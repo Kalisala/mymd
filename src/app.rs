@@ -17,6 +17,7 @@ use crate::model::{
     FormatAction, PreviewAction, StructuredPreviewAction, StructuredViewMode, ThemePalette,
     ViewMode, ZoomState,
 };
+use crate::preview::renderer::{ResolvedLink, resolve_link_target};
 use crate::preview::{PreviewCache, PreviewMenuContext};
 use crate::shell_integration;
 use crate::structured::StructuredPreviewCache;
@@ -1222,7 +1223,20 @@ impl MyMdApp {
                     ctx.request_repaint();
                 }
                 PreviewAction::OpenUrl(url) => {
-                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                    match resolve_link_target(&url, self.doc.base_dir()) {
+                        ResolvedLink::ExternalUrl(target) => {
+                            ctx.open_url(egui::OpenUrl::new_tab(target));
+                        }
+                        ResolvedLink::OpenLocalFile(path) => {
+                            self.request_open_file(path);
+                        }
+                        ResolvedLink::Invalid => {
+                            let msg = self
+                                .i18n
+                                .tf("toast.invalid_link_target", &[("url", url.trim())]);
+                            self.push_toast(msg, ToastLevel::Error);
+                        }
+                    }
                 }
                 PreviewAction::CopyCode(code) => {
                     ctx.copy_text(code);

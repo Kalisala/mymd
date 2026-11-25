@@ -2,13 +2,13 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Sense, Stroke, Vec2};
 
 use crate::i18n::I18n;
-use crate::model::{path_to_file_uri, PreviewAction, ThemeMode, ThemePalette, ZoomState};
+use crate::model::{path_to_file_uri, FileType, PreviewAction, ThemeMode, ThemePalette, ZoomState};
 use crate::preview::ast::{Alignment, Block, CalloutKind, Inline, ListItem};
 use crate::preview::syntax::SyntaxHighlighter;
 use crate::preview::PreviewContextTarget;
@@ -47,27 +47,201 @@ fn has_interactive_inlines(inlines: &[Inline]) -> bool {
     })
 }
 
+/// Result of resolving a clicked Markdown link target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedLink {
+    /// Open this normalized URL or `file://` URI in the system browser.
+    ExternalUrl(String),
+    /// Open this existing local Markdown document directly in MyMD.
+    OpenLocalFile(PathBuf),
+    /// Target is empty, uses a blocked scheme, or is an unresolvable/missing relative path.
+    Invalid,
+}
+
+fn extract_url_scheme(s: &str) -> Option<&str> {
+    let colon = s.find(':')?;
+    // Single-letter prefixes (e.g. `C:\...`) are Windows drive letters, not URL schemes.
+    if colon < 2 {
+        return None;
+    }
+    let scheme = &s[..colon];
+    let mut bytes = scheme.bytes();
+    if !bytes.next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        Some(scheme)
+    } else {
+        None
+    }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn looks_like_www_url(s: &str) -> bool {
+    if !s
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"www."))
+    {
+        return false;
+    }
+    let host = s[4..].split(['/', '?', '#']).next().unwrap_or("");
+    let Some(dot) = host.find('.') else {
+        return false;
+    };
+    dot > 0 && dot + 1 < host.len() && !host.ends_with('.')
+}
+
+/// Resolve and validate a Markdown link target before opening it.
+///
+/// Prevents raw relative placeholders (such as `"url"`) from falling through to
+/// `webbrowser::open`, which resolves relative paths against `std::env::current_dir()`
+/// (often `C:\WINDOWS\system32` when launched from Windows Explorer).
+pub fn resolve_link_target(raw_url: &str, base_dir: Option<&Path>) -> ResolvedLink {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return ResolvedLink::Invalid;
+    }
+
+    if let Some(scheme) = extract_url_scheme(trimmed) {
+        let lower = scheme.to_ascii_lowercase();
+        match lower.as_str() {
+            "http" | "https" | "ftp" | "ftps" => {
+                let after = &trimmed[scheme.len() + 1..];
+                let Some(rest) = after.strip_prefix("//") else {
+                    return ResolvedLink::Invalid;
+                };
+                let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if host.is_empty() {
+                    return ResolvedLink::Invalid;
+                }
+                return ResolvedLink::ExternalUrl(trimmed.to_owned());
+            }
+            "mailto" | "tel" | "file" => {
+                if trimmed.len() <= scheme.len() + 1 {
+                    return ResolvedLink::Invalid;
+                }
+                return ResolvedLink::ExternalUrl(trimmed.to_owned());
+            }
+            _ => return ResolvedLink::Invalid,
+        }
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !host.is_empty() {
+            return ResolvedLink::ExternalUrl(format!("https:{trimmed}"));
+        }
+        return ResolvedLink::Invalid;
+    }
+
+    if looks_like_www_url(trimmed) {
+        return ResolvedLink::ExternalUrl(format!("https://{trimmed}"));
+    }
+
+    // Separate path portion from optional query/fragment for filesystem lookup.
+    let split_idx = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    let path_part = &trimmed[..split_idx];
+    let suffix = &trimmed[split_idx..];
+    if path_part.is_empty() {
+        return ResolvedLink::Invalid;
+    }
+
+    let decoded_path = percent_decode_path(path_part);
+    let candidate = Path::new(&decoded_path);
+    let resolved_path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(candidate)
+    } else {
+        return ResolvedLink::Invalid;
+    };
+
+    if !resolved_path.is_file() {
+        return ResolvedLink::Invalid;
+    }
+
+    if FileType::from_path(Some(&resolved_path)) == FileType::Markdown {
+        ResolvedLink::OpenLocalFile(resolved_path)
+    } else {
+        let mut uri = path_to_file_uri(&resolved_path);
+        uri.push_str(suffix);
+        ResolvedLink::ExternalUrl(uri)
+    }
+}
+
 /// Resolve a Markdown image URL against an optional document base directory.
 pub fn resolve_image_uri(url: &str, base_dir: Option<&Path>) -> String {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    let unquoted = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+
+    let lower = unquoted.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("file://")
         || lower.starts_with("data:")
     {
-        return trimmed.to_owned();
+        return unquoted.to_owned();
     }
 
-    let rel_path = Path::new(trimmed);
-    if rel_path.is_absolute() {
-        return path_to_file_uri(rel_path);
+    let raw_path = Path::new(unquoted);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(raw_path)
+    } else {
+        raw_path.to_path_buf()
+    };
+
+    if !candidate.exists() && unquoted.contains('%') {
+        let decoded = percent_decode_path(unquoted);
+        let decoded_path = Path::new(&decoded);
+        let decoded_candidate = if decoded_path.is_absolute() {
+            decoded_path.to_path_buf()
+        } else if let Some(dir) = base_dir {
+            dir.join(decoded_path)
+        } else {
+            decoded_path.to_path_buf()
+        };
+        if decoded_candidate.exists() {
+            return path_to_file_uri(&decoded_candidate);
+        }
     }
 
-    match base_dir {
-        Some(dir) => path_to_file_uri(&dir.join(rel_path)),
-        None => path_to_file_uri(rel_path),
-    }
+    path_to_file_uri(&candidate)
 }
 
 pub(crate) struct RenderContext<'a> {
@@ -988,10 +1162,14 @@ fn render_image(
     ctx: &mut RenderContext<'_>,
 ) {
     let uri = resolve_image_uri(url, ctx.base_dir);
-    let max_w = ui.available_width().min(ctx.zoom.scaled(680.0)).max(40.0);
-    let img = egui::Image::new(uri)
+    let max_w = ui.available_width().min(ctx.zoom.scaled(760.0)).max(40.0);
+    let mut img = egui::Image::new(uri)
+        .fit_to_original_size(ctx.zoom.factor)
         .max_width(max_w)
         .corner_radius(CornerRadius::same(ctx.zoom.scaled(4.0).round() as u8));
+    if !alt.is_empty() {
+        img = img.alt_text(alt);
+    }
     let resp = ui.add(img);
     if ui.rect_contains_pointer(resp.rect) {
         *ctx.hovered_target = PreviewContextTarget::Image {
@@ -1417,7 +1595,103 @@ fn draw_horizontal_rule(ui: &mut egui::Ui, color: Color32, thickness: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::distribute_column_widths;
+    use super::{distribute_column_widths, resolve_link_target, ResolvedLink};
+    use std::fs;
+
+    #[test]
+    fn resolve_link_target_rejects_placeholders_and_resolves_valid_targets() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let note_md = dir.path().join("other note.md");
+        let report_html = dir.path().join("report.html");
+        fs::write(&note_md, "# Other").unwrap();
+        fs::write(&report_html, "<h1>Hi</h1>").unwrap();
+
+        // Placeholder "url" must NEVER resolve to CWD / system32
+        assert_eq!(resolve_link_target("url", None), ResolvedLink::Invalid);
+        assert_eq!(
+            resolve_link_target("url", Some(dir.path())),
+            ResolvedLink::Invalid
+        );
+        assert_eq!(resolve_link_target("   ", Some(dir.path())), ResolvedLink::Invalid);
+        assert_eq!(
+            resolve_link_target("javascript:alert(1)", Some(dir.path())),
+            ResolvedLink::Invalid
+        );
+        assert_eq!(
+            resolve_link_target("https://", Some(dir.path())),
+            ResolvedLink::Invalid
+        );
+
+        // External web URLs & bare www / protocol-relative URLs
+        assert_eq!(
+            resolve_link_target("https://www.miniatur-wunderland.de/", Some(dir.path())),
+            ResolvedLink::ExternalUrl("https://www.miniatur-wunderland.de/".to_owned())
+        );
+        assert_eq!(
+            resolve_link_target("www.miniatur-wunderland.de/", Some(dir.path())),
+            ResolvedLink::ExternalUrl("https://www.miniatur-wunderland.de/".to_owned())
+        );
+        assert_eq!(
+            resolve_link_target("//example.com/docs", None),
+            ResolvedLink::ExternalUrl("https://example.com/docs".to_owned())
+        );
+        assert_eq!(
+            resolve_link_target("mailto:hello@example.com", None),
+            ResolvedLink::ExternalUrl("mailto:hello@example.com".to_owned())
+        );
+
+        // Relative Markdown file opens locally in MyMD (including percent-encoded spaces)
+        assert_eq!(
+            resolve_link_target("other%20note.md#top", Some(dir.path())),
+            ResolvedLink::OpenLocalFile(note_md)
+        );
+
+        // Relative non-Markdown file resolves against document base_dir as file:// URI
+        match resolve_link_target("report.html#summary", Some(dir.path())) {
+            ResolvedLink::ExternalUrl(uri) => {
+                assert!(uri.starts_with("file:///"));
+                assert!(uri.ends_with("report.html#summary"));
+            }
+            other => panic!("expected ExternalUrl file URI, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_image_uri_handles_quoted_windows_paths_and_percent_encoded_spaces() {
+        use super::resolve_image_uri;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pic = dir.path().join("Screenshot 2026-06-10 165603.png");
+        fs::write(&pic, b"png").unwrap();
+
+        let quoted = format!("\"{}\"", pic.display());
+        let uri_from_quoted = resolve_image_uri(&quoted, None);
+        assert!(uri_from_quoted.starts_with("file:///"));
+        assert!(uri_from_quoted.ends_with("Screenshot%202026-06-10%20165603.png"));
+        assert!(!uri_from_quoted.contains("%2520"));
+
+        let encoded_rel = resolve_image_uri("Screenshot%202026-06-10%20165603.png", Some(dir.path()));
+        assert!(encoded_rel.ends_with("Screenshot%202026-06-10%20165603.png"));
+        assert!(!encoded_rel.contains("%2520"));
+    }
+
+    #[test]
+    fn image_sizing_does_not_collapse_when_available_height_is_zero_or_single_line() {
+        let img = egui::Image::new("file:///dummy.png")
+            .fit_to_original_size(1.0)
+            .max_width(500.0);
+        let source_size = Some(egui::vec2(1600.0, 900.0));
+
+        // Standalone image below initial viewport in a vertical ScrollArea (available_size.y == 0)
+        let standalone_size = img.calc_size(egui::vec2(500.0, 0.0), source_size);
+        assert!((standalone_size.x - 500.0).abs() < 1e-2);
+        assert!((standalone_size.y - 281.25).abs() < 1e-2);
+
+        // Inline image inside horizontal_wrapped (available_size.y == 18.0)
+        let inline_size = img.calc_size(egui::vec2(500.0, 18.0), source_size);
+        assert!((inline_size.x - 500.0).abs() < 1e-2);
+        assert!((inline_size.y - 281.25).abs() < 1e-2);
+    }
 
     #[test]
     fn table_columns_expand_proportionally_when_natural_fits_avail_width() {

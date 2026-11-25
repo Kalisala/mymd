@@ -1,0 +1,73 @@
+[CmdletBinding()]
+param(
+    [switch]$Build,
+    [ValidateSet("x64", "arm64", "x86")]
+    [string]$Arch = "x64",
+    [string]$TargetBinDir = "target\release"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $repoRoot
+try {
+    if ($Build) {
+        cargo build --release
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    $exePath = Join-Path $TargetBinDir "mymd.exe"
+    if (-not (Test-Path $exePath)) {
+        throw "Release binary not found at '$exePath'. Run 'cargo build --release' first or pass -Build."
+    }
+
+    $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+    if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+        throw "Could not parse package version from Cargo.toml."
+    }
+    $version = $Matches[1]
+
+    $outDir = "target\wix"
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+    $archLabel = switch ($Arch) {
+        "x64"   { "x86_64" }
+        "arm64" { "aarch64" }
+        "x86"   { "x86" }
+    }
+    $msiPath = Join-Path $outDir "mymd-$version-$archLabel.msi"
+
+    $wixArgs = @(
+        "build",
+        "wix\main.wxs",
+        "-arch", $Arch,
+        "-ext", "WixToolset.UI.wixext",
+        "-d", "Version=$version",
+        "-d", "CargoTargetBinDir=$TargetBinDir",
+        "-pdbtype", "none",
+        "-o", $msiPath
+    )
+
+    Write-Host "Building MSI: $msiPath"
+    & wix @wixArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "wix build failed with exit code $LASTEXITCODE"
+    }
+
+    Write-Host "Validating MSI..."
+    & wix msi validate $msiPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "wix msi validate failed with exit code $LASTEXITCODE"
+    }
+
+    $msi = Get-Item $msiPath
+    $hash = (Get-FileHash -Path $msi.FullName -Algorithm SHA256).Hash
+    Write-Host "Built: $($msi.FullName) ($([math]::Round($msi.Length / 1MB, 2)) MB)"
+    Write-Host "SHA256: $hash"
+}
+finally {
+    Pop-Location
+}

@@ -332,6 +332,7 @@ locale_read_error = "Échec de lecture de la langue : {err}"
 locale_imported = "Langue « {name} » importée"
 locale_exported = "Langue « {name} » exportée"
 locale_export_error = "Échec d'exportation de la langue : {err}"
+invalid_link_target = "Impossible d'ouvrir le lien « {url} » — URL invalide ou fichier introuvable"
 
 [dialog]
 filter_supported = "Fichiers pris en charge"

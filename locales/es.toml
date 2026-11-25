@@ -332,6 +332,7 @@ locale_read_error = "Error al leer el archivo de idioma: {err}"
 locale_imported = "Idioma \"{name}\" importado"
 locale_exported = "Idioma \"{name}\" exportado"
 locale_export_error = "Error al exportar el idioma: {err}"
+invalid_link_target = "No se puede abrir el enlace \"{url}\": URL no válida o archivo no encontrado"
 
 [dialog]
 filter_supported = "Archivos compatibles"

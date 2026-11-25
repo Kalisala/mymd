@@ -1024,27 +1024,54 @@ impl EditorState {
                 true
             }
             FormatAction::Link | FormatAction::Image => {
-                let bang = if matches!(action, FormatAction::Image) {
-                    "!"
-                } else {
-                    ""
-                };
-                let placeholder = if matches!(action, FormatAction::Image) {
-                    "alt text"
-                } else {
-                    "link text"
-                };
+                let is_image = matches!(action, FormatAction::Image);
+                let bang = if is_image { "!" } else { "" };
+                let placeholder = if is_image { "alt text" } else { "link text" };
                 let bang_chars = bang.chars().count();
                 if has_selection {
                     let selected = text[start_byte..end_byte].to_owned();
-                    let selected_chars = selected.chars().count();
-                    let replacement = format!("{bang}[{selected}](url)");
-                    text.replace_range(start_byte..end_byte, &replacement);
-                    let url_start = start_char + bang_chars + 1 + selected_chars + 2;
-                    let url_end = url_start + 3;
-                    self.cursor_char = url_end;
-                    self.selection_range = Some((url_start, url_end));
-                    self.pending_cursor = Some((url_start, url_end));
+                    let resolved_dest = normalize_selected_url(&selected).or_else(|| {
+                        if is_image {
+                            normalize_selected_local_path(&selected)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(dest_url) = resolved_dest {
+                        let trimmed = selected.trim();
+                        let leading_bytes = selected.len() - selected.trim_start().len();
+                        let trailing_bytes = selected.len() - selected.trim_end().len();
+                        let leading = &selected[..leading_bytes];
+                        let trailing = &selected[selected.len() - trailing_bytes..];
+                        let leading_chars = leading.chars().count();
+                        let label = if is_image { placeholder } else { trimmed };
+                        let label_chars = label.chars().count();
+                        let formatted_dest = if dest_url
+                            .chars()
+                            .any(|c| c.is_whitespace() || matches!(c, '(' | ')'))
+                        {
+                            format!("<{dest_url}>")
+                        } else {
+                            dest_url
+                        };
+                        let replacement =
+                            format!("{leading}{bang}[{label}]({formatted_dest}){trailing}");
+                        text.replace_range(start_byte..end_byte, &replacement);
+                        let inner_start = start_char + leading_chars + bang_chars + 1;
+                        let inner_end = inner_start + label_chars;
+                        self.cursor_char = inner_end;
+                        self.selection_range = Some((inner_start, inner_end));
+                        self.pending_cursor = Some((inner_start, inner_end));
+                    } else {
+                        let selected_chars = selected.chars().count();
+                        let replacement = format!("{bang}[{selected}](url)");
+                        text.replace_range(start_byte..end_byte, &replacement);
+                        let url_start = start_char + bang_chars + 1 + selected_chars + 2;
+                        let url_end = url_start + 3;
+                        self.cursor_char = url_end;
+                        self.selection_range = Some((url_start, url_end));
+                        self.pending_cursor = Some((url_start, url_end));
+                    }
                 } else {
                     let replacement = format!("{bang}[{placeholder}](url)");
                     text.insert_str(start_byte, &replacement);
@@ -1539,6 +1566,77 @@ fn draw_line_number_gutter(
     }
 }
 
+fn normalize_selected_url(selected: &str) -> Option<String> {
+    let trimmed = selected.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["https://", "http://", "ftp://", "ftps://"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if !host.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+            return None;
+        }
+    }
+    for prefix in ["mailto:", "file://", "tel:"] {
+        if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if lower.starts_with("www.") && trimmed.len() > 4 {
+        let host = trimmed[4..].split(['/', '?', '#']).next().unwrap_or("");
+        if let Some(dot) = host.find('.')
+            && dot > 0
+            && dot + 1 < host.len()
+            && !host.ends_with('.')
+        {
+            return Some(format!("https://{trimmed}"));
+        }
+    }
+    None
+}
+
+fn normalize_selected_local_path(selected: &str) -> Option<String> {
+    let trimmed = selected.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if unquoted.is_empty() {
+        return None;
+    }
+    let bytes = unquoted.as_bytes();
+    let is_windows_abs = (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || unquoted.starts_with(r"\\");
+    let is_unix_abs = unquoted.starts_with('/');
+    let has_image_ext = Path::new(unquoted)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif"
+            )
+        });
+    if is_windows_abs || is_unix_abs || has_image_ext {
+        let forward = unquoted.replace('\\', "/");
+        Some(forward.strip_prefix("//?/").unwrap_or(&forward).to_owned())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,6 +1686,51 @@ mod tests {
         assert!(ed.apply_format_action(&mut text2, FormatAction::Link));
         assert_eq!(text2, "点击 [这里](url)");
         assert_eq!(ed.selection_range, Some((8, 11)));
+    }
+
+    #[test]
+    fn format_link_and_image_use_selected_url_as_destination() {
+        let mut ed = EditorState::new();
+        let mut text = String::from("Ticket: https://www.miniatur-wunderland.de/");
+        ed.selection_range = Some((8, text.chars().count()));
+        ed.cursor_char = text.chars().count();
+
+        assert!(ed.apply_format_action(&mut text, FormatAction::Link));
+        assert_eq!(
+            text,
+            "Ticket: [https://www.miniatur-wunderland.de/](https://www.miniatur-wunderland.de/)"
+        );
+        // Label inside [...] is selected so the user can keep it or type custom link text
+        assert_eq!(ed.selection_range, Some((9, 44)));
+
+        let mut www_text = String::from("Visit www.example.com/docs ");
+        ed.selection_range = Some((6, www_text.chars().count()));
+        ed.cursor_char = www_text.chars().count();
+        assert!(ed.apply_format_action(&mut www_text, FormatAction::Link));
+        assert_eq!(
+            www_text,
+            "Visit [www.example.com/docs](https://www.example.com/docs) "
+        );
+        assert_eq!(ed.selection_range, Some((7, 27)));
+
+        let mut img_text = String::from("https://example.com/pic.png");
+        ed.selection_range = Some((0, img_text.chars().count()));
+        ed.cursor_char = img_text.chars().count();
+        assert!(ed.apply_format_action(&mut img_text, FormatAction::Image));
+        assert_eq!(img_text, "![alt text](https://example.com/pic.png)");
+        assert_eq!(ed.selection_range, Some((2, 10)));
+
+        let mut win_img = String::from(
+            r#""C:\Users\Michael\Pictures\Screenshots\Screenshot 2026-06-10 165603.png""#,
+        );
+        ed.selection_range = Some((0, win_img.chars().count()));
+        ed.cursor_char = win_img.chars().count();
+        assert!(ed.apply_format_action(&mut win_img, FormatAction::Image));
+        assert_eq!(
+            win_img,
+            "![alt text](<C:/Users/Michael/Pictures/Screenshots/Screenshot 2026-06-10 165603.png>)"
+        );
+        assert_eq!(ed.selection_range, Some((2, 10)));
     }
 
     #[test]

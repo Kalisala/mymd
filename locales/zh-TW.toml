@@ -332,6 +332,7 @@ locale_read_error = "無法讀取語言檔：{err}"
 locale_imported = "已匯入語言「{name}」"
 locale_exported = "已匯出語言「{name}」"
 locale_export_error = "無法匯出語言：{err}"
+invalid_link_target = "無法開啟連結「{url}」— 網址無效或找不到檔案"
 
 [dialog]
 filter_supported = "支援的檔案"

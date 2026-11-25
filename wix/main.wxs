@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+    <Package
+        Name="MyMD"
+        Manufacturer="MyMD"
+        Version="$(var.Version)"
+        UpgradeCode="5D29B754-C3CE-4655-A3A7-4F1408521472"
+        Scope="perMachine"
+        Language="1033">
+
+        <SummaryInformation
+            Keywords="Installer,Markdown,Editor,MyMD"
+            Description="Pure-Rust Markdown viewer and editor with side-by-side preview, drag-and-drop, IntelliSense hints, zoom, and theme system"
+            Manufacturer="MyMD" />
+
+        <MajorUpgrade
+            Schedule="afterInstallInitialize"
+            DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit." />
+
+        <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+        <Icon Id="MyMD.exe" SourceFile="assets\icon.ico" />
+        <Property Id="ARPPRODUCTICON" Value="MyMD.exe" />
+        <SetProperty Id="ARPINSTALLLOCATION" Value="[APPLICATIONFOLDER]" After="CostFinalize" />
+
+        <StandardDirectory Id="ProgramFiles6432Folder">
+            <Directory Id="APPLICATIONFOLDER" Name="MyMD" />
+        </StandardDirectory>
+        <StandardDirectory Id="ProgramMenuFolder" />
+        <StandardDirectory Id="DesktopFolder" />
+
+        <ComponentGroup Id="ProductComponents" Directory="APPLICATIONFOLDER">
+            <Component Id="MainExecutable" Guid="*">
+                <File
+                    Id="MyMdExe"
+                    Name="mymd.exe"
+                    Source="$(var.CargoTargetBinDir)\mymd.exe"
+                    KeyPath="yes">
+                    <Shortcut
+                        Id="StartMenuShortcut"
+                        Directory="ProgramMenuFolder"
+                        Name="MyMD"
+                        Description="Markdown viewer and editor"
+                        WorkingDirectory="APPLICATIONFOLDER"
+                        Icon="MyMD.exe"
+                        Advertise="yes" />
+                </File>
+            </Component>
+        </ComponentGroup>
+
+        <ComponentGroup Id="DesktopShortcutComponents" Directory="DesktopFolder">
+            <Component Id="DesktopShortcut" Guid="A7E4C1B2-9F3D-4E56-8C21-3B9D4E7F1A02">
+                <Shortcut
+                    Id="DesktopShortcutLink"
+                    Name="MyMD"
+                    Description="Markdown viewer and editor"
+                    Target="[APPLICATIONFOLDER]mymd.exe"
+                    WorkingDirectory="APPLICATIONFOLDER"
+                    Icon="MyMD.exe" />
+                <RegistryValue
+                    Root="HKCU"
+                    Key="Software\MyMD\Installer"
+                    Name="DesktopShortcut"
+                    Type="integer"
+                    Value="1"
+                    KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <ComponentGroup Id="PathComponents" Directory="APPLICATIONFOLDER">
+            <Component Id="PathEnv" Guid="C0FAC960-35A4-4DF1-A9C1-D532BBCCCEF3" KeyPath="yes">
+                <Environment
+                    Id="PATH"
+                    Name="PATH"
+                    Value="[APPLICATIONFOLDER]"
+                    Permanent="no"
+                    Part="last"
+                    Action="set"
+                    System="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <Feature
+            Id="Application"
+            Title="MyMD"
+            Description="Installs the MyMD executable and Start Menu shortcut."
+            Level="1"
+            ConfigurableDirectory="APPLICATIONFOLDER"
+            AllowAdvertise="no"
+            Display="expand"
+            AllowAbsent="no">
+            <ComponentGroupRef Id="ProductComponents" />
+
+            <Feature
+                Id="DesktopShortcutFeature"
+                Title="Desktop Shortcut"
+                Description="Creates a MyMD shortcut on the Desktop."
+                Level="1"
+                AllowAdvertise="no"
+                AllowAbsent="yes">
+                <ComponentGroupRef Id="DesktopShortcutComponents" />
+            </Feature>
+
+            <Feature
+                Id="Environment"
+                Title="Add to PATH"
+                Description="Adds the MyMD install folder to the system PATH so you can launch 'mymd' from any terminal."
+                Level="1"
+                AllowAdvertise="no"
+                AllowAbsent="yes">
+                <ComponentGroupRef Id="PathComponents" />
+            </Feature>
+        </Feature>
+
+        <ui:WixUI Id="WixUI_FeatureTree" />
+        <UI>
+            <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Order="99" Condition="1" />
+            <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="99" Condition="1" />
+        </UI>
+
+    </Package>
+</Wix>

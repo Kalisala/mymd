@@ -169,7 +169,8 @@ pub(crate) fn parse_markdown_with_offsets(markdown: &str) -> ParsedDocument {
         heading_byte_offsets: HashMap::new(),
     };
     let mut block_ranges = Vec::new();
-    let blocks = state.parse_blocks(&mut iter, None, Some(&mut block_ranges));
+    let mut blocks = state.parse_blocks(&mut iter, None, Some(&mut block_ranges));
+    autolink_blocks(&mut blocks);
     ParsedDocument {
         blocks,
         block_ranges,
@@ -205,15 +206,15 @@ impl<'a> ParserState<'a> {
         I: Iterator<Item = (Event<'b>, std::ops::Range<usize>)>,
     {
         let mut blocks = Vec::new();
-        let mut loose_inlines = Vec::new();
+        let mut loose_inlines = InlineBuilder::new(self.markdown);
         let mut loose_range: Option<std::ops::Range<usize>> = None;
 
-        let flush_with_range = |inlines: &mut Vec<Inline>,
+        let flush_with_range = |inlines: &mut InlineBuilder<'a>,
                                 range: &mut Option<std::ops::Range<usize>>,
                                 blocks: &mut Vec<Block>,
                                 out_ranges: &mut Option<&mut Vec<std::ops::Range<usize>>>| {
             let before = blocks.len();
-            flush_inlines(inlines, blocks);
+            inlines.flush_into_blocks(blocks);
             if blocks.len() > before
                 && let Some(r_vec) = out_ranges.as_deref_mut()
             {
@@ -371,13 +372,13 @@ impl<'a> ParserState<'a> {
         I: Iterator<Item = (Event<'b>, std::ops::Range<usize>)>,
     {
         let mut blocks = Vec::new();
-        let mut loose_inlines = Vec::new();
+        let mut loose_inlines = InlineBuilder::new(self.markdown);
         let mut task_info: Option<(bool, usize)> = None;
 
         while let Some((event, range)) = iter.next() {
             match event {
                 Event::End(TagEnd::Item) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     break;
                 }
                 Event::TaskListMarker(checked) => {
@@ -386,12 +387,12 @@ impl<'a> ParserState<'a> {
                     }
                 }
                 Event::Start(Tag::Paragraph) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     let inlines = self.parse_inlines(iter, TagEnd::Paragraph, Some(&mut task_info));
                     blocks.push(Block::Paragraph(inlines));
                 }
                 Event::Start(Tag::Heading { level, id, .. }) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     let inlines = self.parse_inlines(iter, TagEnd::Heading(level), None);
                     let base = id
                         .map(|s| s.into_string())
@@ -408,7 +409,7 @@ impl<'a> ParserState<'a> {
                     });
                 }
                 Event::Start(Tag::BlockQuote(kind)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     let inner = self.parse_blocks(iter, Some(TagEnd::BlockQuote(kind)), None);
                     blocks.push(build_blockquote_or_callout(
                         kind.map(CalloutKind::from),
@@ -416,7 +417,7 @@ impl<'a> ParserState<'a> {
                     ));
                 }
                 Event::Start(Tag::CodeBlock(kind)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     let lang = match kind {
                         CodeBlockKind::Fenced(info) => {
                             let token = info.split_whitespace().next().unwrap_or("").trim();
@@ -432,12 +433,12 @@ impl<'a> ParserState<'a> {
                     blocks.push(Block::CodeBlock { lang, code });
                 }
                 Event::Start(Tag::HtmlBlock) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     let html = self.parse_html_block(iter);
                     blocks.push(Block::HtmlBlock(html));
                 }
                 Event::Start(Tag::List(start)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     let nested = self.parse_list_items(iter, start.is_some());
                     blocks.push(Block::List {
                         start,
@@ -445,7 +446,7 @@ impl<'a> ParserState<'a> {
                     });
                 }
                 Event::Start(Tag::Table(alignments)) => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     let alignments = alignments.into_iter().map(Alignment::from).collect();
                     let (headers, rows) = self.parse_table(iter);
                     blocks.push(Block::Table {
@@ -455,7 +456,7 @@ impl<'a> ParserState<'a> {
                     });
                 }
                 Event::Rule => {
-                    flush_inlines(&mut loose_inlines, &mut blocks);
+                    loose_inlines.flush_into_blocks(&mut blocks);
                     blocks.push(Block::HorizontalRule);
                 }
                 other => {
@@ -470,7 +471,7 @@ impl<'a> ParserState<'a> {
             }
         }
 
-        flush_inlines(&mut loose_inlines, &mut blocks);
+        loose_inlines.flush_into_blocks(&mut blocks);
         ListItem {
             checked: task_info.map(|(c, _)| c),
             task_byte_offset: task_info.map(|(_, off)| off),
@@ -573,7 +574,7 @@ impl<'a> ParserState<'a> {
     where
         I: Iterator<Item = (Event<'b>, std::ops::Range<usize>)>,
     {
-        let mut inlines = Vec::new();
+        let mut inlines = InlineBuilder::new(self.markdown);
         while let Some((event, range)) = iter.next() {
             if let Event::End(tag_end) = event
                 && tag_end == stop_at
@@ -582,7 +583,7 @@ impl<'a> ParserState<'a> {
             }
             self.push_inline_event(event, range, iter, &mut inlines, task_info.as_deref_mut());
         }
-        inlines
+        inlines.finish()
     }
 
     fn push_inline_event<'b, I>(
@@ -590,24 +591,24 @@ impl<'a> ParserState<'a> {
         event: Event<'b>,
         range: std::ops::Range<usize>,
         iter: &mut I,
-        out: &mut Vec<Inline>,
+        out: &mut InlineBuilder<'a>,
         task_info: Option<&mut Option<(bool, usize)>>,
     ) where
         I: Iterator<Item = (Event<'b>, std::ops::Range<usize>)>,
     {
         match event {
-            Event::Text(text) => push_text_merged(out, &text),
-            Event::Code(code) => out.push(Inline::Code(code.into_string())),
-            Event::SoftBreak => out.push(Inline::SoftBreak),
-            Event::HardBreak => out.push(Inline::HardBreak),
+            Event::Text(text) => out.push_text(&text, range),
+            Event::Code(code) => out.push_inline(Inline::Code(code.into_string())),
+            Event::SoftBreak => out.push_inline(Inline::SoftBreak),
+            Event::HardBreak => out.push_inline(Inline::HardBreak),
             Event::FootnoteReference(label) => {
-                out.push(Inline::FootnoteRef(label.into_string()));
+                out.push_inline(Inline::FootnoteRef(label.into_string()));
             }
             Event::InlineHtml(html) | Event::Html(html) => {
-                out.push(Inline::HtmlInline(html.into_string()));
+                out.push_inline(Inline::HtmlInline(html.into_string()));
             }
             Event::InlineMath(math) | Event::DisplayMath(math) => {
-                out.push(Inline::Code(math.into_string()));
+                out.push_inline(Inline::Code(math.into_string()));
             }
             Event::TaskListMarker(checked) => {
                 if let Some(info) = task_info
@@ -618,21 +619,21 @@ impl<'a> ParserState<'a> {
             }
             Event::Start(Tag::Strong) => {
                 let children = self.parse_inlines(iter, TagEnd::Strong, None);
-                out.push(Inline::Strong(children));
+                out.push_inline(Inline::Strong(children));
             }
             Event::Start(Tag::Emphasis) => {
                 let children = self.parse_inlines(iter, TagEnd::Emphasis, None);
-                out.push(Inline::Emphasis(children));
+                out.push_inline(Inline::Emphasis(children));
             }
             Event::Start(Tag::Strikethrough) => {
                 let children = self.parse_inlines(iter, TagEnd::Strikethrough, None);
-                out.push(Inline::Strikethrough(children));
+                out.push_inline(Inline::Strikethrough(children));
             }
             Event::Start(Tag::Link {
                 dest_url, title, ..
             }) => {
                 let children = self.parse_inlines(iter, TagEnd::Link, None);
-                out.push(Inline::Link {
+                out.push_inline(Inline::Link {
                     url: dest_url.into_string(),
                     title: title.into_string(),
                     inlines: children,
@@ -643,20 +644,340 @@ impl<'a> ParserState<'a> {
             }) => {
                 let children = self.parse_inlines(iter, TagEnd::Image, None);
                 let alt = collect_plain_text(&children);
-                out.push(Inline::Image {
-                    url: dest_url.into_string(),
-                    alt,
-                    title: title.into_string(),
-                });
+                let mut url = extract_raw_windows_image_dest(self.markdown.get(range))
+                    .unwrap_or_else(|| dest_url.into_string());
+                let mut title = title.into_string();
+                if url.is_empty() && !title.is_empty() {
+                    let candidate = strip_matching_delimiters(&title);
+                    if looks_like_image_destination(candidate) {
+                        url = candidate.to_owned();
+                        title.clear();
+                    }
+                }
+                out.push_inline(Inline::Image { url, alt, title });
             }
             Event::Start(other) => {
                 let end = other.to_end();
                 let children = self.parse_inlines(iter, end, None);
-                out.extend(children);
+                out.extend_inlines(children);
             }
             Event::Rule | Event::End(_) => {}
         }
     }
+}
+
+struct InlineBuilder<'a> {
+    markdown: &'a str,
+    inlines: Vec<Inline>,
+    pending_text: String,
+    pending_range: Option<std::ops::Range<usize>>,
+}
+
+impl<'a> InlineBuilder<'a> {
+    fn new(markdown: &'a str) -> Self {
+        Self {
+            markdown,
+            inlines: Vec::new(),
+            pending_text: String::new(),
+            pending_range: None,
+        }
+    }
+
+    fn push_text(&mut self, text: &str, range: std::ops::Range<usize>) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(existing) = &mut self.pending_range {
+            let contiguous = existing.end == range.start
+                || (range.start == existing.end + 1
+                    && self.markdown.as_bytes().get(existing.end) == Some(&b'\\'));
+            if contiguous {
+                existing.end = range.end;
+            } else {
+                self.flush_text();
+                self.pending_range = Some(range);
+            }
+        } else {
+            self.pending_range = Some(range);
+        }
+        self.pending_text.push_str(text);
+    }
+
+    fn flush_text(&mut self) {
+        if self.pending_text.is_empty() {
+            self.pending_range = None;
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_text);
+        let range = self.pending_range.take();
+
+        if text.contains("![") {
+            if let Some(raw) = range.and_then(|r| self.markdown.get(r))
+                && raw.contains("![")
+                && raw.contains("](")
+                && split_text_with_relaxed_images(raw, &mut self.inlines)
+            {
+                return;
+            }
+            if text.contains("](") && split_text_with_relaxed_images(&text, &mut self.inlines) {
+                return;
+            }
+        }
+
+        push_text_merged(&mut self.inlines, &text);
+    }
+
+    fn push_inline(&mut self, inline: Inline) {
+        self.flush_text();
+        self.inlines.push(inline);
+    }
+
+    fn extend_inlines(&mut self, items: Vec<Inline>) {
+        self.flush_text();
+        self.inlines.extend(items);
+    }
+
+    fn flush_into_blocks(&mut self, blocks: &mut Vec<Block>) {
+        self.flush_text();
+        if !self.inlines.is_empty() {
+            blocks.push(Block::Paragraph(std::mem::take(&mut self.inlines)));
+        }
+    }
+
+    fn finish(mut self) -> Vec<Inline> {
+        self.flush_text();
+        self.inlines
+    }
+}
+
+fn strip_matching_delimiters(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
+fn is_windows_backslash_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\')
+        || s.starts_with(r"\\")
+}
+
+fn extract_raw_windows_image_dest(raw_markdown: Option<&str>) -> Option<String> {
+    let raw = raw_markdown?;
+    if !raw.starts_with("![") || !raw.ends_with(')') {
+        return None;
+    }
+    let sep = raw.find("](")?;
+    let dest_raw = &raw[sep + 2..raw.len() - 1];
+    let cleaned = strip_matching_delimiters(dest_raw);
+    if is_windows_backslash_path(cleaned) {
+        Some(cleaned.to_owned())
+    } else {
+        None
+    }
+}
+
+fn looks_like_image_destination(dest: &str) -> bool {
+    if dest.is_empty() || dest.contains('\n') || dest.contains('\r') {
+        return false;
+    }
+    let bytes = dest.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+        || bytes
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"file://"))
+        || bytes
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+    {
+        return true;
+    }
+    if is_windows_backslash_path(dest)
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/')
+        || dest.contains('/')
+        || dest.contains('\\')
+    {
+        return true;
+    }
+    let path_part = dest.split(['?', '#']).next().unwrap_or(dest);
+    if let Some((_, ext)) = path_part.rsplit_once('.') {
+        return matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "svg"
+                | "bmp"
+                | "ico"
+                | "avif"
+                | "tif"
+                | "tiff"
+        );
+    }
+    false
+}
+
+fn find_alt_close(text: &str, alt_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = alt_start;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                if bracket_depth == 0 {
+                    return Some(i);
+                }
+                bracket_depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_dest_close(text: &str, dest_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = dest_start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+
+    match bytes[i] {
+        b'"' | b'\'' => {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if matches!(bytes[i], b'\n' | b'\r') {
+                    return None;
+                }
+                if bytes[i] == quote {
+                    let mut j = i + 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b')' {
+                        return Some(j);
+                    }
+                    return None;
+                }
+                i += 1;
+            }
+            None
+        }
+        b'<' => {
+            i += 1;
+            while i < bytes.len() {
+                if matches!(bytes[i], b'\n' | b'\r') {
+                    return None;
+                }
+                if bytes[i] == b'>' {
+                    let mut j = i + 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b')' {
+                        return Some(j);
+                    }
+                    return None;
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let mut paren_depth = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\n' | b'\r' => return None,
+                    b'(' => {
+                        paren_depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        if paren_depth == 0 {
+                            return Some(i);
+                        }
+                        paren_depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+    }
+}
+
+fn split_text_with_relaxed_images(text: &str, out: &mut Vec<Inline>) -> bool {
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    let mut found_any = false;
+
+    while let Some(rel) = text[search_from..].find("![") {
+        let start = search_from + rel;
+        // Skip backslash-escaped `\![`
+        let preceded_by_backslash = start > 0 && text.as_bytes()[start - 1] == b'\\';
+        if preceded_by_backslash {
+            search_from = start + 2;
+            continue;
+        }
+
+        let alt_start = start + 2;
+        if let Some(alt_end) = find_alt_close(text, alt_start)
+            && text.as_bytes().get(alt_end + 1) == Some(&b'(')
+            && let Some(dest_end) = find_dest_close(text, alt_end + 2)
+        {
+            let raw_dest = &text[alt_end + 2..dest_end];
+            let cleaned_dest = strip_matching_delimiters(raw_dest);
+            if looks_like_image_destination(cleaned_dest) {
+                if start > cursor {
+                    push_text_merged(out, &text[cursor..start]);
+                }
+                out.push(Inline::Image {
+                    url: cleaned_dest.to_owned(),
+                    alt: text[alt_start..alt_end].to_owned(),
+                    title: String::new(),
+                });
+                cursor = dest_end + 1;
+                search_from = cursor;
+                found_any = true;
+                continue;
+            }
+        }
+
+        search_from = start + 2;
+    }
+
+    if found_any && cursor < text.len() {
+        push_text_merged(out, &text[cursor..]);
+    }
+
+    found_any
 }
 
 fn heading_level_to_u8(level: HeadingLevel) -> u8 {
@@ -667,12 +988,6 @@ fn heading_level_to_u8(level: HeadingLevel) -> u8 {
         HeadingLevel::H4 => 4,
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
-    }
-}
-
-fn flush_inlines(buf: &mut Vec<Inline>, blocks: &mut Vec<Block>) {
-    if !buf.is_empty() {
-        blocks.push(Block::Paragraph(std::mem::take(buf)));
     }
 }
 
@@ -763,6 +1078,187 @@ fn detect_callout_in_first_paragraph(blocks: &mut Vec<Block>) -> Option<CalloutK
 
 fn strip_callout_marker(blocks: &mut Vec<Block>) {
     let _ = detect_callout_in_first_paragraph(blocks);
+}
+
+fn autolink_blocks(blocks: &mut [Block]) {
+    for block in blocks {
+        match block {
+            Block::Heading { inlines, .. } | Block::Paragraph(inlines) => {
+                autolink_inlines(inlines);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    autolink_blocks(&mut item.blocks);
+                }
+            }
+            Block::BlockQuote(inner)
+            | Block::Callout { blocks: inner, .. }
+            | Block::FootnoteDefinition { blocks: inner, .. } => {
+                autolink_blocks(inner);
+            }
+            Block::Table { headers, rows, .. } => {
+                for cell in headers {
+                    autolink_inlines(cell);
+                }
+                for row in rows {
+                    for cell in row {
+                        autolink_inlines(cell);
+                    }
+                }
+            }
+            Block::CodeBlock { .. } | Block::HorizontalRule | Block::HtmlBlock(_) => {}
+        }
+    }
+}
+
+fn autolink_inlines(inlines: &mut Vec<Inline>) {
+    let mut out = Vec::with_capacity(inlines.len());
+    for inline in std::mem::take(inlines) {
+        match inline {
+            Inline::Text(text) => split_text_with_autolinks(&text, &mut out),
+            Inline::Strong(mut children) => {
+                autolink_inlines(&mut children);
+                out.push(Inline::Strong(children));
+            }
+            Inline::Emphasis(mut children) => {
+                autolink_inlines(&mut children);
+                out.push(Inline::Emphasis(children));
+            }
+            Inline::Strikethrough(mut children) => {
+                autolink_inlines(&mut children);
+                out.push(Inline::Strikethrough(children));
+            }
+            // Never autolink inside existing links, inline code, images, or raw HTML.
+            other => out.push(other),
+        }
+    }
+    *inlines = out;
+}
+
+fn is_autolink_boundary_before(text: &str, start: usize) -> bool {
+    let Some(prev) = text[..start].chars().next_back() else {
+        return true;
+    };
+    prev.is_whitespace()
+        || matches!(
+            prev,
+            '(' | '[' | '{' | '<' | '\'' | '"' | '*' | '_' | '~' | '（' | '【' | '「' | '『'
+                | '《' | '：' | '，' | '。'
+        )
+}
+
+fn is_autolink_stop_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '<' | '>' | '"' | '`' | '（' | '）' | '【' | '】' | '「' | '」' | '『' | '』'
+                | '《' | '》' | '，' | '。' | '；' | '：' | '！' | '？'
+        )
+}
+
+fn trim_autolink_trailing(mut candidate: &str) -> &str {
+    loop {
+        if let Some(last) = candidate.chars().next_back() {
+            if matches!(
+                last,
+                '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '*' | '_' | '~' | ']' | '}'
+            ) {
+                candidate = &candidate[..candidate.len() - last.len_utf8()];
+                continue;
+            }
+            if last == ')' {
+                let open = candidate.bytes().filter(|&b| b == b'(').count();
+                let close = candidate.bytes().filter(|&b| b == b')').count();
+                if close > open {
+                    candidate = &candidate[..candidate.len() - 1];
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    candidate
+}
+
+fn validate_autolink_url(candidate: &str, is_www: bool) -> Option<String> {
+    let after_prefix = if is_www {
+        candidate.get(4..)?
+    } else {
+        let idx = candidate.find("://")?;
+        candidate.get(idx + 3..)?
+    };
+    let host = after_prefix.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return None;
+    }
+    if is_www {
+        let dot_idx = host.find('.')?;
+        if dot_idx == 0 || dot_idx + 1 >= host.len() {
+            return None;
+        }
+        Some(format!("https://{candidate}"))
+    } else {
+        Some(candidate.to_owned())
+    }
+}
+
+fn find_next_autolink(text: &str, from: usize) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let rest_bytes = rest.as_bytes();
+        let matched = if rest_bytes.len() >= 8 && rest_bytes[..8].eq_ignore_ascii_case(b"https://") {
+            Some((false, 8))
+        } else if rest_bytes.len() >= 7 && rest_bytes[..7].eq_ignore_ascii_case(b"http://") {
+            Some((false, 7))
+        } else if rest_bytes.len() >= 4 && rest_bytes[..4].eq_ignore_ascii_case(b"www.") {
+            Some((true, 4))
+        } else {
+            None
+        };
+
+        if let Some((is_www, min_len)) = matched
+            && is_autolink_boundary_before(text, i)
+        {
+            let base = i + min_len;
+            let mut end = base;
+            for (rel, ch) in text[base..].char_indices() {
+                if is_autolink_stop_char(ch) {
+                    end = base + rel;
+                    break;
+                }
+                end = base + rel + ch.len_utf8();
+            }
+            let candidate = trim_autolink_trailing(&text[i..end]);
+            if let Some(url) = validate_autolink_url(candidate, is_www) {
+                return Some((i, i + candidate.len(), url));
+            }
+        }
+
+        let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    None
+}
+
+fn split_text_with_autolinks(text: &str, out: &mut Vec<Inline>) {
+    let mut cursor = 0;
+    while let Some((start, end, url)) = find_next_autolink(text, cursor) {
+        if start > cursor {
+            push_text_merged(out, &text[cursor..start]);
+        }
+        let display = text[start..end].to_owned();
+        out.push(Inline::Link {
+            url,
+            title: String::new(),
+            inlines: vec![Inline::Text(display)],
+        });
+        cursor = end;
+    }
+    if cursor < text.len() {
+        push_text_merged(out, &text[cursor..]);
+    }
 }
 
 #[cfg(test)]
@@ -925,5 +1421,180 @@ mod tests {
                 CalloutKind::Caution,
             ]
         );
+    }
+
+    #[test]
+    fn bare_urls_are_autolinked_outside_links_and_code() {
+        let md = "\
+- Ticket: https://www.miniatur-wunderland.de/
+- See (https://example.com/a_(b)).
+- Visit www.example.org/path, please!
+- Already [https://example.com](https://other.test) and `https://code.test`
+
+```
+https://fenced.test
+```
+";
+        let blocks = parse_markdown(md);
+        let Block::List { items, .. } = &blocks[0] else {
+            panic!("expected list");
+        };
+
+        // 1. Bare https URL
+        let Block::Paragraph(inlines0) = &items[0].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            inlines0,
+            &vec![
+                Inline::Text("Ticket: ".to_owned()),
+                Inline::Link {
+                    url: "https://www.miniatur-wunderland.de/".to_owned(),
+                    title: String::new(),
+                    inlines: vec![Inline::Text(
+                        "https://www.miniatur-wunderland.de/".to_owned()
+                    )],
+                },
+            ]
+        );
+
+        // 2. Balanced parentheses + trailing period stripped
+        let Block::Paragraph(inlines1) = &items[1].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            inlines1,
+            &vec![
+                Inline::Text("See (".to_owned()),
+                Inline::Link {
+                    url: "https://example.com/a_(b)".to_owned(),
+                    title: String::new(),
+                    inlines: vec![Inline::Text("https://example.com/a_(b)".to_owned())],
+                },
+                Inline::Text(").".to_owned()),
+            ]
+        );
+
+        // 3. Bare www. URL gets https:// scheme and trailing comma stripped
+        let Block::Paragraph(inlines2) = &items[2].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            inlines2,
+            &vec![
+                Inline::Text("Visit ".to_owned()),
+                Inline::Link {
+                    url: "https://www.example.org/path".to_owned(),
+                    title: String::new(),
+                    inlines: vec![Inline::Text("www.example.org/path".to_owned())],
+                },
+                Inline::Text(", please!".to_owned()),
+            ]
+        );
+
+        // 4. Existing link and inline code are not double-linked
+        let Block::Paragraph(inlines3) = &items[3].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(matches!(
+            &inlines3[1],
+            Inline::Link { url, inlines, .. }
+                if url == "https://other.test"
+                    && matches!(inlines.as_slice(), [Inline::Text(t)] if t == "https://example.com")
+        ));
+        assert!(matches!(&inlines3[3], Inline::Code(c) if c == "https://code.test"));
+
+        // 5. Code block untouched
+        assert!(matches!(&blocks[1], Block::CodeBlock { code, .. } if code == "https://fenced.test"));
+    }
+
+    #[test]
+    fn autolink_handles_multibyte_utf8_emojis_and_umlauts_without_panicking() {
+        let md = "\
+# Germany Itinerary — Revised Version
+
+> 🟨 **Highlight legend:** Lübeck → Meßberg — €300.05
+
+- ✅ **BOOKED** — 07:30–11:45 — Ticket: https://www.miniatur-wunderland.de/
+- 中文：https://example.com/path?a=1&b=2#top，結束
+";
+        let blocks = parse_markdown(md);
+        assert_eq!(blocks.len(), 3);
+
+        let Block::List { items, .. } = &blocks[2] else {
+            panic!("expected list");
+        };
+        let Block::Paragraph(inlines0) = &items[0].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(inlines0.iter().any(|inline| matches!(
+            inline,
+            Inline::Link { url, .. } if url == "https://www.miniatur-wunderland.de/"
+        )));
+
+        let Block::Paragraph(inlines1) = &items[1].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            inlines1,
+            &vec![
+                Inline::Text("中文：".to_owned()),
+                Inline::Link {
+                    url: "https://example.com/path?a=1&b=2#top".to_owned(),
+                    title: String::new(),
+                    inlines: vec![Inline::Text(
+                        "https://example.com/path?a=1&b=2#top".to_owned()
+                    )],
+                },
+                Inline::Text("，結束".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn images_support_quoted_windows_paths_and_unescaped_spaces() {
+        let md = r#"![Screenshot 2026-06-10 165603]("C:\Users\Michael\Pictures\Screenshots\Screenshot 2026-06-10 165603.png")
+
+![Unquoted](C:\Users\Michael\_shots\my pic (1).png)
+
+![Angle](<C:\Users\Michael\_shots\pic.png>)
+
+`![InCode]("C:\Users\Michael\a.png")`
+"#;
+        let blocks = parse_markdown(md);
+        assert_eq!(blocks.len(), 4);
+
+        assert_eq!(
+            blocks[0],
+            Block::Paragraph(vec![Inline::Image {
+                url: r"C:\Users\Michael\Pictures\Screenshots\Screenshot 2026-06-10 165603.png"
+                    .to_owned(),
+                alt: "Screenshot 2026-06-10 165603".to_owned(),
+                title: String::new(),
+            }])
+        );
+
+        assert_eq!(
+            blocks[1],
+            Block::Paragraph(vec![Inline::Image {
+                url: r"C:\Users\Michael\_shots\my pic (1).png".to_owned(),
+                alt: "Unquoted".to_owned(),
+                title: String::new(),
+            }])
+        );
+
+        assert_eq!(
+            blocks[2],
+            Block::Paragraph(vec![Inline::Image {
+                url: r"C:\Users\Michael\_shots\pic.png".to_owned(),
+                alt: "Angle".to_owned(),
+                title: String::new(),
+            }])
+        );
+
+        assert!(matches!(
+            &blocks[3],
+            Block::Paragraph(inlines) if matches!(inlines.as_slice(), [Inline::Code(_)])
+        ));
     }
 }

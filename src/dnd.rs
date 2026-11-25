@@ -141,7 +141,14 @@ pub fn format_relative_image_markdown(image_path: &Path, active_doc_dir: Option<
         None => to_forward_slashes(image_path),
     };
 
-    format!("![{alt}]({rel_path})")
+    if rel_path
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')'))
+    {
+        format!("![{alt}](<{rel_path}>)")
+    } else {
+        format!("![{alt}]({rel_path})")
+    }
 }
 
 fn to_forward_slashes(path: &Path) -> String {
@@ -305,7 +312,7 @@ mod tests {
         let same_dir_img = Path::new("/workspace/docs/guides/arch [v1].png");
         assert_eq!(
             format_relative_image_markdown(same_dir_img, Some(dir)),
-            "![arch v1](arch [v1].png)"
+            "![arch v1](<arch [v1].png>)"
         );
 
         let sibling_img = Path::new("/workspace/assets/logo.svg");
@@ -361,7 +368,7 @@ mod tests {
         match classify_dropped_path(&img, Some(dir.path())) {
             DropAction::InsertImage { path, markdown } => {
                 assert_eq!(path, img);
-                assert_eq!(markdown, "![chart 2](assets/chart [2].PNG)");
+                assert_eq!(markdown, "![chart 2](<assets/chart [2].PNG>)");
             }
             other => panic!("expected InsertImage, got {other:?}"),
         }
