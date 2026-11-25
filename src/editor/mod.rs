@@ -1,5 +1,6 @@
 pub mod highlighter;
 pub mod popup;
+pub mod undo;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -9,7 +10,12 @@ use std::time::Instant;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob};
 use egui::{
-    Button, CornerRadius, EventFilter, FontId, Rect, ScrollArea, SurrenderFocusOn, pos2, vec2,
+    Button, CornerRadius, EventFilter, FontId, Key, KeyboardShortcut, Modifiers, Rect, ScrollArea,
+    SurrenderFocusOn, pos2, vec2,
+};
+
+use crate::editor::undo::{
+    DiffBuffer, EditKind, TextPatch, UndoStack, classify_interactive_patches,
 };
 
 use crate::i18n::I18n;
@@ -58,6 +64,27 @@ pub struct EditorOutput {
 }
 
 #[derive(Debug, Clone)]
+struct CachedEditorGalley {
+    font_options: egui::epaint::text::TextOptions,
+    atlas_size: [usize; 2],
+    atlas_fill_ratio: f32,
+    galley: Arc<egui::Galley>,
+}
+
+impl CachedEditorGalley {
+    fn is_valid_for(
+        &self,
+        font_options: &egui::epaint::text::TextOptions,
+        atlas_size: [usize; 2],
+        atlas_fill_ratio: f32,
+    ) -> bool {
+        self.font_options == *font_options
+            && self.atlas_size == atlas_size
+            && atlas_fill_ratio + 1e-6 >= self.atlas_fill_ratio
+    }
+}
+
+#[derive(Debug, Clone)]
 struct CachedEditorLayoutJob {
     text_len: usize,
     text_hash: u64,
@@ -68,6 +95,7 @@ struct CachedEditorLayoutJob {
     csv_delimiter: CsvDelimiter,
     csv_has_header: bool,
     job: Arc<LayoutJob>,
+    galley: Option<CachedEditorGalley>,
 }
 
 impl CachedEditorLayoutJob {
@@ -141,6 +169,8 @@ pub struct EditorState {
     cached_layout_job: Option<CachedEditorLayoutJob>,
     cached_text_meta: Option<CachedTextMeta>,
     cached_cursor_pos: Option<CachedCursorPos>,
+    undo_stack: UndoStack,
+    builtin_undoer_disabled: bool,
 }
 
 impl EditorState {
@@ -156,12 +186,27 @@ impl EditorState {
         self.active_structured_mode = mode;
     }
 
-    pub fn clear_undo_history(&self, ctx: &egui::Context) {
-        let id = Self::editor_id();
-        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
-            state.clear_undoer();
-            state.store(ctx, id);
+    fn disable_builtin_text_edit_undoer(&mut self, ctx: &egui::Context) {
+        if self.builtin_undoer_disabled {
+            return;
         }
+        let id = Self::editor_id();
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        state.set_undoer(egui::util::undoer::Undoer::with_settings(
+            egui::util::undoer::Settings {
+                max_undos: 0,
+                stable_time: f32::INFINITY,
+                auto_save_interval: f32::INFINITY,
+            },
+        ));
+        state.store(ctx, id);
+        self.builtin_undoer_disabled = true;
+    }
+
+    pub fn clear_undo_history(&mut self, ctx: &egui::Context) {
+        self.undo_stack.clear();
+        self.builtin_undoer_disabled = false;
+        self.disable_builtin_text_edit_undoer(ctx);
     }
 
     pub fn has_selection(&self) -> bool {
@@ -172,100 +217,88 @@ impl EditorState {
         char_to_byte(text, self.cursor_char)
     }
 
-    fn current_ccursor_range(&self, text: &str) -> CCursorRange {
+    fn current_cursor_pair(&self, text: &str) -> (usize, usize) {
         let max_chars = text.chars().count();
         if let Some((a, b)) = self.selection_range {
-            CCursorRange::two(
-                CCursor::new(a.min(max_chars)),
-                CCursor::new(b.min(max_chars)),
-            )
+            (a.min(max_chars), b.min(max_chars))
         } else {
-            CCursorRange::one(CCursor::new(self.cursor_char.min(max_chars)))
+            let c = self.cursor_char.min(max_chars);
+            (c, c)
         }
     }
 
-    pub fn can_undo(&self, ctx: &egui::Context, text: &str) -> bool {
-        let id = Self::editor_id();
-        egui::TextEdit::load_state(ctx, id).is_some_and(|state| {
-            let cur = (self.current_ccursor_range(text), text.to_owned());
-            state.undoer().has_undo(&cur)
-        })
+    fn current_ccursor_range(&self, text: &str) -> CCursorRange {
+        let (a, b) = self.current_cursor_pair(text);
+        if a != b {
+            CCursorRange::two(CCursor::new(a), CCursor::new(b))
+        } else {
+            CCursorRange::one(CCursor::new(b))
+        }
     }
 
-    pub fn can_redo(&self, ctx: &egui::Context, text: &str) -> bool {
-        let id = Self::editor_id();
-        egui::TextEdit::load_state(ctx, id).is_some_and(|state| {
-            let cur = (self.current_ccursor_range(text), text.to_owned());
-            state.undoer().has_redo(&cur)
-        })
+    pub fn can_undo(&self, _ctx: &egui::Context, _text: &str) -> bool {
+        self.undo_stack.can_undo()
     }
 
-    pub fn record_undo_snapshot(&self, ctx: &egui::Context, text: &str) {
+    pub fn can_redo(&self, _ctx: &egui::Context, _text: &str) -> bool {
+        self.undo_stack.can_redo()
+    }
+
+    /// Record a diff patch for an edit applied outside `EditorState` (e.g. task toggle, JSON/XML format).
+    pub fn record_external_diff(&mut self, ctx: &egui::Context, old_text: &str, new_text: &str) {
+        let Some(patch) = TextPatch::from_diff(old_text, new_text) else {
+            return;
+        };
+        let before = self.current_cursor_pair(old_text);
+        let after = self.current_cursor_pair(new_text);
+        let now = ctx.input(|i| i.time);
+        self.undo_stack
+            .push_patches(vec![patch], before, after, EditKind::Discrete, now);
+    }
+
+    fn apply_restored_cursor(
+        &mut self,
+        ctx: &egui::Context,
+        text: &str,
+        (secondary, primary): (usize, usize),
+    ) {
+        let max_chars = text.chars().count();
+        let primary = primary.min(max_chars);
+        let secondary = secondary.min(max_chars);
+        self.cursor_char = primary;
+        self.selection_range = if primary != secondary {
+            Some((primary.min(secondary), primary.max(secondary)))
+        } else {
+            None
+        };
+        self.pending_cursor = Some((secondary, primary));
+        self.pending_focus = true;
+        self.popup_open = false;
+
         let id = Self::editor_id();
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        let mut undoer = state.undoer();
-        undoer.add_undo(&(self.current_ccursor_range(text), text.to_owned()));
-        state.set_undoer(undoer);
+        let range = if primary != secondary {
+            CCursorRange::two(CCursor::new(secondary), CCursor::new(primary))
+        } else {
+            CCursorRange::one(CCursor::new(primary))
+        };
+        state.cursor.set_char_range(Some(range));
         state.store(ctx, id);
     }
 
     pub fn undo(&mut self, ctx: &egui::Context, text: &mut String) -> bool {
-        let id = Self::editor_id();
-        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+        let Some(restored_cursor) = self.undo_stack.undo(text) else {
             return false;
         };
-        let mut undoer = state.undoer();
-        let cur = (self.current_ccursor_range(text), text.clone());
-        let Some((prev_range, prev_text)) = undoer.undo(&cur).cloned() else {
-            return false;
-        };
-        state.set_undoer(undoer);
-        state.cursor.set_char_range(Some(prev_range));
-        state.store(ctx, id);
-
-        *text = prev_text;
-        let max_chars = text.chars().count();
-        let primary = prev_range.primary.index.0.min(max_chars);
-        let secondary = prev_range.secondary.index.0.min(max_chars);
-        self.cursor_char = primary;
-        self.selection_range = if primary != secondary {
-            Some((primary.min(secondary), primary.max(secondary)))
-        } else {
-            None
-        };
-        self.pending_cursor = Some((secondary, primary));
-        self.pending_focus = true;
-        self.popup_open = false;
+        self.apply_restored_cursor(ctx, text, restored_cursor);
         true
     }
 
     pub fn redo(&mut self, ctx: &egui::Context, text: &mut String) -> bool {
-        let id = Self::editor_id();
-        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+        let Some(restored_cursor) = self.undo_stack.redo(text) else {
             return false;
         };
-        let mut undoer = state.undoer();
-        let cur = (self.current_ccursor_range(text), text.clone());
-        let Some((next_range, next_text)) = undoer.redo(&cur).cloned() else {
-            return false;
-        };
-        state.set_undoer(undoer);
-        state.cursor.set_char_range(Some(next_range));
-        state.store(ctx, id);
-
-        *text = next_text;
-        let max_chars = text.chars().count();
-        let primary = next_range.primary.index.0.min(max_chars);
-        let secondary = next_range.secondary.index.0.min(max_chars);
-        self.cursor_char = primary;
-        self.selection_range = if primary != secondary {
-            Some((primary.min(secondary), primary.max(secondary)))
-        } else {
-            None
-        };
-        self.pending_cursor = Some((secondary, primary));
-        self.pending_focus = true;
-        self.popup_open = false;
+        self.apply_restored_cursor(ctx, text, restored_cursor);
         true
     }
 
@@ -285,15 +318,24 @@ impl EditorState {
         if start_char >= end_char {
             return false;
         }
-        self.record_undo_snapshot(ctx, text);
+        let before_cursor = self.current_cursor_pair(text);
         let start_byte = char_to_byte(text, start_char);
         let end_byte = char_to_byte(text, end_char);
-        ctx.copy_text(text[start_byte..end_byte].to_owned());
+        let deleted = text[start_byte..end_byte].to_owned();
+        ctx.copy_text(deleted.clone());
         text.replace_range(start_byte..end_byte, "");
         self.cursor_char = start_char;
         self.selection_range = None;
         self.pending_cursor = Some((start_char, start_char));
         self.pending_focus = true;
+        let now = ctx.input(|i| i.time);
+        self.undo_stack.push_patches(
+            vec![TextPatch::new(start_byte, deleted, String::new())],
+            before_cursor,
+            (start_char, start_char),
+            EditKind::Discrete,
+            now,
+        );
         true
     }
 
@@ -302,14 +344,23 @@ impl EditorState {
         if start_char >= end_char {
             return false;
         }
-        self.record_undo_snapshot(ctx, text);
+        let before_cursor = self.current_cursor_pair(text);
         let start_byte = char_to_byte(text, start_char);
         let end_byte = char_to_byte(text, end_char);
+        let deleted = text[start_byte..end_byte].to_owned();
         text.replace_range(start_byte..end_byte, "");
         self.cursor_char = start_char;
         self.selection_range = None;
         self.pending_cursor = Some((start_char, start_char));
         self.pending_focus = true;
+        let now = ctx.input(|i| i.time);
+        self.undo_stack.push_patches(
+            vec![TextPatch::new(start_byte, deleted, String::new())],
+            before_cursor,
+            (start_char, start_char),
+            EditKind::Discrete,
+            now,
+        );
         true
     }
 
@@ -334,7 +385,6 @@ impl EditorState {
     }
 
     pub fn request_paste(&mut self, ctx: &egui::Context, text: &str) {
-        self.record_undo_snapshot(ctx, text);
         let id = Self::editor_id();
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         state
@@ -439,10 +489,34 @@ impl EditorState {
         let editor_id = Self::editor_id();
         let popup_id = ui.scope_id().with("mymd_editor_completion_popup");
         let is_markdown = file_type == FileType::Markdown;
+        self.disable_builtin_text_edit_undoer(ui.ctx());
 
         if !is_markdown {
             self.popup_open = false;
             self.cached_completions = None;
+        }
+
+        // Intercept Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z before TextEdit processes input so all
+        // keyboard undo/redo flows through our diff-based UndoStack.
+        if ui.memory(|m| m.has_focus(editor_id)) {
+            let redo_pressed = ui.ctx().input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Key::Z,
+                )) || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
+            });
+            if redo_pressed {
+                if self.redo(ui.ctx(), text) {
+                    changed = true;
+                }
+            } else {
+                let undo_pressed = ui.ctx().input_mut(|i| {
+                    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))
+                });
+                if undo_pressed && self.undo(ui.ctx(), text) {
+                    changed = true;
+                }
+            }
         }
 
         // 1. Intercept popup keys BEFORE TextEdit processes input (Markdown only).
@@ -587,6 +661,7 @@ impl EditorState {
         let active_line_for_gutter = self.resolve_line_col(text, text_hash, self.cursor_char).0;
         let cursor_char_snapshot = self.cursor_char;
         let popup_open = self.popup_open;
+        let before_edit_cursor = self.current_cursor_pair(text);
         let cached_job_slot = &mut self.cached_layout_job;
         let mut did_scroll_jump = false;
         let pending_scroll_to_cursor = std::mem::take(&mut self.pending_scroll_to_cursor);
@@ -606,6 +681,7 @@ impl EditorState {
         }
 
         let mut computed_jump_scroll_y: Option<f32> = None;
+        let mut recorded_interactive_patches: Vec<TextPatch> = Vec::new();
 
         let scroll_output = scroll_area.show(ui, |ui| {
             let content_top = ui.cursor().top();
@@ -626,8 +702,15 @@ impl EditorState {
                     let s = buf.as_str();
                     let wrap_width_px = wrap_width.max(0.0).round() as u32;
                     let buf_hash = hash_str(s);
-                    if let Some(cached) = cached_job_slot.as_ref() {
-                        if cached.matches(
+                    let (font_options, atlas_size, atlas_fill) = ui.fonts(|f| {
+                        (
+                            f.options().clone(),
+                            f.font_image_size(),
+                            f.font_atlas_fill_ratio(),
+                        )
+                    });
+                    if let Some(cached) = cached_job_slot.as_mut()
+                        && cached.matches(
                             s,
                             buf_hash,
                             wrap_width_px,
@@ -636,10 +719,29 @@ impl EditorState {
                             file_type,
                             csv_delimiter,
                             csv_has_header,
-                        ) {
-                            let job = (*cached.job).clone();
-                            return ui.fonts_mut(|f| f.layout_job(job));
+                        )
+                    {
+                        if let Some(cg) = cached.galley.as_ref()
+                            && cg.is_valid_for(&font_options, atlas_size, atlas_fill)
+                        {
+                            return Arc::clone(&cg.galley);
                         }
+                        let job = (*cached.job).clone();
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        let (new_opts, new_size, new_fill) = ui.fonts(|f| {
+                            (
+                                f.options().clone(),
+                                f.font_image_size(),
+                                f.font_atlas_fill_ratio(),
+                            )
+                        });
+                        cached.galley = Some(CachedEditorGalley {
+                            font_options: new_opts,
+                            atlas_size: new_size,
+                            atlas_fill_ratio: new_fill,
+                            galley: Arc::clone(&galley),
+                        });
+                        return galley;
                     }
 
                     let job = highlighter::build_layout_job(
@@ -651,6 +753,15 @@ impl EditorState {
                         palette,
                         zoom,
                     );
+                    let job_arc = Arc::new(job.clone());
+                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    let (new_opts, new_size, new_fill) = ui.fonts(|f| {
+                        (
+                            f.options().clone(),
+                            f.font_image_size(),
+                            f.font_atlas_fill_ratio(),
+                        )
+                    });
                     *cached_job_slot = Some(CachedEditorLayoutJob {
                         text_len: s.len(),
                         text_hash: buf_hash,
@@ -660,12 +771,19 @@ impl EditorState {
                         file_type,
                         csv_delimiter,
                         csv_has_header,
-                        job: Arc::new(job.clone()),
+                        job: job_arc,
+                        galley: Some(CachedEditorGalley {
+                            font_options: new_opts,
+                            atlas_size: new_size,
+                            atlas_fill_ratio: new_fill,
+                            galley: Arc::clone(&galley),
+                        }),
                     });
-                    ui.fonts_mut(|f| f.layout_job(job))
+                    galley
                 };
 
-                let te_output = egui::TextEdit::multiline(text)
+                let mut diff_buf = DiffBuffer::new(text);
+                let te_output = egui::TextEdit::multiline(&mut diff_buf)
                     .id(editor_id)
                     .desired_width(f32::INFINITY)
                     .min_size(vec2(editor_width, min_viewport_h))
@@ -680,6 +798,7 @@ impl EditorState {
                     })
                     .layouter(&mut layouter)
                     .show(ui);
+                recorded_interactive_patches = diff_buf.into_patches();
 
                 te_output_opt = Some(te_output);
             });
@@ -733,12 +852,32 @@ impl EditorState {
         });
 
         let te_output = scroll_output.inner;
-        let te_changed = te_output.response.changed();
+        let te_changed = te_output.response.changed() || !recorded_interactive_patches.is_empty();
         if te_changed {
             changed = true;
             text_hash = hash_str(text);
             (line_count, max_chars) = self.resolve_text_meta(text, text_hash);
             let _ = line_count;
+            if !recorded_interactive_patches.is_empty() {
+                let after_cursor = te_output
+                    .cursor_range
+                    .map(|r| {
+                        (
+                            r.secondary.index.0.min(max_chars),
+                            r.primary.index.0.min(max_chars),
+                        )
+                    })
+                    .unwrap_or_else(|| self.current_cursor_pair(text));
+                let kind = classify_interactive_patches(&recorded_interactive_patches);
+                let now = ui.input(|i| i.time);
+                self.undo_stack.push_patches(
+                    recorded_interactive_patches,
+                    before_edit_cursor,
+                    after_cursor,
+                    kind,
+                    now,
+                );
+            }
         }
 
         // Update scroll metrics.
@@ -917,7 +1056,9 @@ impl EditorState {
     }
 
     fn accept_completion_item(&mut self, text: &mut String, item: &CompletionItem) {
+        let before_cursor = self.current_cursor_pair(text);
         let (new_text, new_cursor) = apply_completion(text, item);
+        let patch = TextPatch::from_diff(text, &new_text);
         *text = new_text;
         let max_chars = text.chars().count();
         self.cursor_char = new_cursor.min(max_chars);
@@ -929,6 +1070,15 @@ impl EditorState {
         self.popup_dismissed_at_cursor = None;
         self.selected_idx = 0;
         self.last_text_len = text.len();
+        if let Some(patch) = patch {
+            self.undo_stack.push_patches(
+                vec![patch],
+                before_cursor,
+                (self.cursor_char, self.cursor_char),
+                EditKind::Discrete,
+                0.0,
+            );
+        }
     }
 
     fn active_char_range(&self, text: &str) -> (usize, usize) {
@@ -944,6 +1094,18 @@ impl EditorState {
     }
 
     pub fn apply_format_action(&mut self, text: &mut String, action: FormatAction) -> bool {
+        let before_cursor = self.current_cursor_pair(text);
+        let old_text = text.clone();
+        let mutated = self.apply_format_action_inner(text, action);
+        if mutated && let Some(patch) = TextPatch::from_diff(&old_text, text) {
+            let after_cursor = self.current_cursor_pair(text);
+            self.undo_stack
+                .push_patches(vec![patch], before_cursor, after_cursor, EditKind::Discrete, 0.0);
+        }
+        mutated
+    }
+
+    fn apply_format_action_inner(&mut self, text: &mut String, action: FormatAction) -> bool {
         let (start_char, end_char) = self.active_char_range(text);
         let start_byte = char_to_byte(text, start_char);
         let end_byte = char_to_byte(text, end_char);
@@ -1214,14 +1376,23 @@ impl EditorState {
         if snippet.is_empty() && start_char == end_char {
             return false;
         }
+        let before_cursor = self.current_cursor_pair(text);
         let start_byte = char_to_byte(text, start_char);
         let end_byte = char_to_byte(text, end_char);
+        let deleted = text[start_byte..end_byte].to_owned();
         text.replace_range(start_byte..end_byte, snippet);
         let new_cursor = start_char + snippet.chars().count();
         self.cursor_char = new_cursor;
         self.selection_range = None;
         self.pending_cursor = Some((new_cursor, new_cursor));
         self.pending_focus = true;
+        self.undo_stack.push_patches(
+            vec![TextPatch::new(start_byte, deleted, snippet.to_owned())],
+            before_cursor,
+            (new_cursor, new_cursor),
+            EditKind::Discrete,
+            0.0,
+        );
         true
     }
 
@@ -1842,6 +2013,7 @@ mod tests {
             csv_delimiter: CsvDelimiter::Auto,
             csv_has_header: true,
             job: Arc::new(job),
+            galley: None,
         };
 
         assert!(cached.matches(
@@ -2337,5 +2509,287 @@ mod tests {
             .and_then(|s| s.cursor.char_range())
             .expect("TextEdit state should retain selection");
         assert!(!stored_range.is_empty());
+    }
+
+    #[test]
+    fn direct_galley_cache_reuses_arc_on_idle_and_rebuilds_on_theme_atlas_change() {
+        let registry = crate::theme::ThemeRegistry::new_with_builtins();
+        let dark = registry.get("one-dark").clone();
+        let light = registry.get("github-light").clone();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = String::from("# Title\n\nParagraph text.\n");
+
+        crate::theme::apply_egui_visuals(&ctx, &dark);
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &dark,
+                ZoomState::default(),
+                true,
+                &i18n,
+            );
+        });
+        out1.textures_delta.clear();
+        let g1 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().galley.as_ref().unwrap().galley);
+
+        // Idle frame with identical inputs reuses exact cached Arc<Galley> directly.
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &dark,
+                ZoomState::default(),
+                true,
+                &i18n,
+            );
+        });
+        out2.textures_delta.clear();
+        let g2 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().galley.as_ref().unwrap().galley);
+        assert!(Arc::ptr_eq(&g1, &g2));
+
+        // Switch theme mid-frame (Dark -> Light): frame 3 lays out Light job on Dark atlas,
+        // frame 4 detects new Light atlas via TextOptions and rebuilds cached Arc<Galley>.
+        let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::theme::apply_egui_visuals(ui.ctx(), &light);
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &light,
+                ZoomState::default(),
+                true,
+                &i18n,
+            );
+        });
+        out3.textures_delta.clear();
+        let g3 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().galley.as_ref().unwrap().galley);
+        let j3 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().job);
+
+        let mut out4 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &light,
+                ZoomState::default(),
+                true,
+                &i18n,
+            );
+        });
+        out4.textures_delta.clear();
+        let g4 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().galley.as_ref().unwrap().galley);
+        let j4 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().job);
+        assert!(Arc::ptr_eq(&j3, &j4), "LayoutJob should be reused across atlas rebuild");
+        assert!(!Arc::ptr_eq(&g3, &g4), "Galley must rebuild against new Light atlas");
+
+        // Subsequent stable Light frame reuses exact cached Arc<Galley>.
+        let mut out5 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &light,
+                ZoomState::default(),
+                true,
+                &i18n,
+            );
+        });
+        out5.textures_delta.clear();
+        let g5 = Arc::clone(&ed.cached_layout_job.as_ref().unwrap().galley.as_ref().unwrap().galley);
+        assert!(Arc::ptr_eq(&g4, &g5));
+    }
+
+    #[test]
+    fn diff_undo_redo_handles_interactive_typing_shortcuts_and_programmatic_edits() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = String::from("Hi ");
+
+        // Frame 1: focus editor at end of text.
+        ed.jump_to_byte(&text, text.len());
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out1.textures_delta.clear();
+        assert!(!ed.can_undo(&ctx, &text));
+
+        // Frame 2: type "ok" interactively into TextEdit -> captured via DiffBuffer.
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.1),
+                events: vec![egui::Event::Text("o".to_owned())],
+                ..Default::default()
+            },
+            |ui| {
+                let res = ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+                assert!(res.changed);
+            },
+        );
+        out2.textures_delta.clear();
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.2),
+                events: vec![egui::Event::Text("k".to_owned())],
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out3.textures_delta.clear();
+        assert_eq!(text, "Hi ok");
+        assert!(ed.can_undo(&ctx, &text));
+
+        // Frame 4: press Ctrl+Z -> undoes the coalesced "ok" word in one step.
+        let mut out4 = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.5),
+                events: vec![egui::Event::Key {
+                    key: Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let res = ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+                assert!(res.changed);
+            },
+        );
+        out4.textures_delta.clear();
+        assert_eq!(text, "Hi ");
+        assert!(ed.can_redo(&ctx, &text));
+
+        // Frame 5: press Ctrl+Y -> redoes "ok".
+        let mut out5 = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.6),
+                events: vec![egui::Event::Key {
+                    key: Key::Y,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let res = ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+                assert!(res.changed);
+            },
+        );
+        out5.textures_delta.clear();
+        assert_eq!(text, "Hi ok");
+
+        // Programmatic format + external diff both undo/redo cleanly.
+        ed.selection_range = Some((3, 5));
+        ed.cursor_char = 5;
+        assert!(ed.apply_format_action(&mut text, FormatAction::Bold));
+        assert_eq!(text, "Hi **ok**");
+        assert!(ed.undo(&ctx, &mut text));
+        assert_eq!(text, "Hi ok");
+
+        let before_ext = text.clone();
+        text.push_str("!");
+        ed.record_external_diff(&ctx, &before_ext, &text);
+        assert!(ed.undo(&ctx, &mut text));
+        assert_eq!(text, "Hi ok");
+        assert!(ed.redo(&ctx, &mut text));
+        assert_eq!(text, "Hi ok!");
     }
 }

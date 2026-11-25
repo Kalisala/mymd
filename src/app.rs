@@ -644,8 +644,7 @@ impl MyMdApp {
         }
     }
 
-    fn apply_format(&mut self, ctx: &egui::Context, action: FormatAction) {
-        self.editor.record_undo_snapshot(ctx, &self.doc.content);
+    fn apply_format(&mut self, _ctx: &egui::Context, action: FormatAction) {
         if self.editor.apply_format_action(&mut self.doc.content, action) {
             self.doc.mark_modified();
         }
@@ -664,8 +663,10 @@ impl MyMdApp {
                     Ok(formatted) => {
                         let ft_name = self.doc.file_type().localized_name(&self.i18n).to_owned();
                         if formatted != self.doc.content {
-                            self.editor.record_undo_snapshot(ctx, &self.doc.content);
+                            let old = self.doc.content.clone();
                             self.doc.set_content(formatted);
+                            self.editor
+                                .record_external_diff(ctx, &old, &self.doc.content);
                         }
                         let key = if pretty {
                             "toast.formatted_doc"
@@ -1208,8 +1209,11 @@ impl MyMdApp {
         for action in actions {
             match action {
                 PreviewAction::ToggleTask { byte_offset } => {
-                    self.editor.record_undo_snapshot(ctx, &self.doc.content);
-                    self.doc.toggle_task_at_byte(byte_offset);
+                    let old = self.doc.content.clone();
+                    if self.doc.toggle_task_at_byte(byte_offset) {
+                        self.editor
+                            .record_external_diff(ctx, &old, &self.doc.content);
+                    }
                 }
                 PreviewAction::JumpToHeading { slug, byte_offset } => {
                     self.jump_to_heading(&slug, byte_offset);
