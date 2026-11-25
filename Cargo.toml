@@ -1,13 +1,13 @@
 [package]
 name = "mymd"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Kai fong Chang"]
 license = "MIT"
 description = "Pure-Rust Markdown viewer and editor with side-by-side preview, drag-and-drop, IntelliSense hints, zoom, and theme system"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard", "links"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard"] }
 egui = "0.37"
 egui_extras = { version = "0.37", default-features = false, features = ["file", "image", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -25,7 +25,8 @@ tempfile = "3"
 winresource = "0.1"
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"

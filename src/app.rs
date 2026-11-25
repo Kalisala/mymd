@@ -1225,7 +1225,12 @@ impl MyMdApp {
                 PreviewAction::OpenUrl(url) => {
                     match resolve_link_target(&url, self.doc.base_dir()) {
                         ResolvedLink::ExternalUrl(target) => {
-                            ctx.open_url(egui::OpenUrl::new_tab(target));
+                            if shell_integration::open_external_url(&target).is_err() {
+                                let msg = self
+                                    .i18n
+                                    .tf("toast.invalid_link_target", &[("url", url.trim())]);
+                                self.push_toast(msg, ToastLevel::Error);
+                            }
                         }
                         ResolvedLink::OpenLocalFile(path) => {
                             self.request_open_file(path);

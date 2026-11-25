@@ -69,6 +69,7 @@ mod win {
 
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
     const SHCNF_IDLIST: u32 = 0x0000;
+    const SW_SHOWNORMAL: i32 = 1;
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -114,6 +115,15 @@ mod win {
             item1: *const std::ffi::c_void,
             item2: *const std::ffi::c_void,
         );
+
+        fn ShellExecuteW(
+            hwnd: *const std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -275,6 +285,28 @@ mod win {
         notify_shell_assoc_changed();
         Ok(SUPPORTED_EXTENSIONS.len())
     }
+
+    pub fn open_external_url(url: &str) -> Result<(), String> {
+        let op = to_wide_null("open");
+        let target = to_wide_null(url);
+        let result = unsafe {
+            ShellExecuteW(
+                ptr::null(),
+                op.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "ShellExecuteW failed to open URL (code {result})"
+            ))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -289,6 +321,34 @@ mod non_win {
 
     pub fn unregister_file_associations() -> Result<usize, String> {
         Err("Explorer file associations are only supported on Windows.".to_owned())
+    }
+
+    pub fn open_external_url(url: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        let cmd = "open";
+        #[cfg(not(target_os = "macos"))]
+        let cmd = "xdg-open";
+
+        std::process::Command::new(cmd)
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch {cmd}: {e}"))
+    }
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Invalid external URL target.".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        win::open_external_url(trimmed)
+    }
+    #[cfg(not(windows))]
+    {
+        non_win::open_external_url(trimmed)
     }
 }
 
@@ -355,5 +415,12 @@ mod tests {
             format_icon_value(&cleaned),
             "\"C:\\Program Files\\MyMD\\mymd.exe\",0"
         );
+    }
+
+    #[test]
+    fn open_external_url_rejects_empty_and_nul_targets() {
+        assert!(open_external_url("").is_err());
+        assert!(open_external_url("   ").is_err());
+        assert!(open_external_url("https://example.com/\0bad").is_err());
     }
 }

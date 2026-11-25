@@ -122,7 +122,7 @@ fn looks_like_www_url(s: &str) -> bool {
 /// Resolve and validate a Markdown link target before opening it.
 ///
 /// Prevents raw relative placeholders (such as `"url"`) from falling through to
-/// `webbrowser::open`, which resolves relative paths against `std::env::current_dir()`
+/// the OS URL opener, which resolves relative paths against `std::env::current_dir()`
 /// (often `C:\WINDOWS\system32` when launched from Windows Explorer).
 pub fn resolve_link_target(raw_url: &str, base_dir: Option<&Path>) -> ResolvedLink {
     let trimmed = raw_url.trim();
