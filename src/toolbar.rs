@@ -14,9 +14,10 @@ use crate::editor::reveal_in_preview_label;
 use crate::i18n::{I18n, LocalePack, LocaleRegistry};
 use crate::model::{
     AppConfig, CsvDelimiter, DataToolAction, EditAction, EditCapabilities, FileType, FormatAction,
-    HeadingAnchor, MAX_ZOOM, MIN_ZOOM, StructuredViewMode, ThemeMode, ThemePalette, ViewMode,
-    ZoomState,
+    HeadingAnchor, MAX_ZOOM, MIN_ZOOM, MermaidStyleConfig, MermaidThemePreset, StructuredViewMode,
+    ThemeMode, ThemePalette, ViewMode, ZoomState,
 };
+use crate::preview::mermaid_templates::{MERMAID_TEMPLATES, MermaidTemplateCategory};
 use crate::theme::ThemeRegistry;
 
 pub const TOAST_LIFETIME_SECS: f32 = 3.5;
@@ -83,6 +84,8 @@ pub enum ToolbarItem {
         action: DataToolAction,
     },
     StructuredModeSegmented,
+    MermaidTemplatePicker,
+    MermaidThemePicker,
     ExportMermaidSvgButton,
     CsvHeaderToggle,
     CsvDelimiterPicker,
@@ -420,6 +423,14 @@ const MERMAID_GROUPS: &[ToolbarGroup] = &[
     },
     ToolbarGroup {
         items: &[
+            ToolbarItem::MermaidTemplatePicker,
+            ToolbarItem::MermaidThemePicker,
+        ],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[
             ToolbarItem::DataToolButton {
                 icon: ToolbarIcon::Validate,
                 label_key: "toolbar.data_validate",
@@ -521,6 +532,11 @@ pub enum ToolbarAction {
     Edit(EditAction),
     Format(FormatAction),
     DataTool(DataToolAction),
+    LoadMermaidStarter,
+    LoadMermaidTemplate(&'static str),
+    SelectMermaidTheme(MermaidThemePreset),
+    OpenMermaidStyleModal,
+    EmbedMermaidInitDirective,
     ExportMermaidSvg,
     SetStructuredViewMode(StructuredViewMode),
     ToggleCsvHeader,
@@ -750,6 +766,18 @@ pub fn render_top_toolbar(
                             ui,
                             file_type,
                             structured_mode,
+                            active_palette,
+                            i18n,
+                            &mut actions,
+                        );
+                    }
+                    ToolbarItem::MermaidTemplatePicker => {
+                        render_mermaid_template_picker(ui, active_palette, i18n, &mut actions);
+                    }
+                    ToolbarItem::MermaidThemePicker => {
+                        render_mermaid_theme_picker(
+                            ui,
+                            &config.mermaid_style,
                             active_palette,
                             i18n,
                             &mut actions,
@@ -1633,6 +1661,221 @@ fn render_csv_delimiter_picker(
         }
     });
     ui.spacing_mut().button_padding = prev_pad;
+}
+
+fn render_mermaid_template_picker(
+    ui: &mut Ui,
+    active_palette: &ThemePalette,
+    i18n: &I18n,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let icon = icon_atom(
+        ToolbarIcon::Diagram,
+        14.5,
+        active_palette.ui.text_primary.to_color32(),
+    );
+    let label_text = RichText::new(i18n.t("toolbar.mermaid_templates"))
+        .size(12.5)
+        .color(active_palette.ui.text_primary.to_color32());
+    let chevron = icon_atom(
+        ToolbarIcon::ChevronDown,
+        11.0,
+        active_palette.ui.text_muted.to_color32(),
+    );
+    let btn = Button::new((icon, label_text, chevron))
+        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .fill(active_palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(6));
+
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    let (resp, _) = MenuButton::from_button(btn).ui(ui, |ui| {
+        ui.spacing_mut().button_padding = prev_pad;
+        ui.set_min_width(235.0);
+
+        if ui
+            .button(
+                RichText::new(i18n.t("mermaid.starter_example"))
+                    .strong()
+                    .color(active_palette.ui.accent.to_color32()),
+            )
+            .clicked()
+        {
+            actions.push(ToolbarAction::LoadMermaidStarter);
+            ui.close();
+        }
+        ui.separator();
+
+        ScrollArea::vertical()
+            .id_salt("mymd_mermaid_templates_scroll")
+            .max_height(380.0)
+            .show(ui, |ui| {
+                for (cat_idx, &cat) in MermaidTemplateCategory::ALL.iter().enumerate() {
+                    if cat_idx > 0 {
+                        ui.separator();
+                    }
+                    theme_section_header(ui, i18n.t(cat.label_key()), active_palette);
+                    for tmpl in MERMAID_TEMPLATES.iter().filter(|t| t.category == cat) {
+                        if ui.button(tmpl.name).clicked() {
+                            actions.push(ToolbarAction::LoadMermaidTemplate(tmpl.id));
+                            ui.close();
+                        }
+                    }
+                }
+            });
+    });
+    resp.on_hover_text(i18n.t("toolbar.mermaid_templates_tooltip"));
+    ui.spacing_mut().button_padding = prev_pad;
+}
+
+fn render_mermaid_theme_picker(
+    ui: &mut Ui,
+    mermaid_style: &MermaidStyleConfig,
+    active_palette: &ThemePalette,
+    i18n: &I18n,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let (sw_bg, sw_accent) = if mermaid_style.custom_enabled {
+        (
+            mermaid_style.primary_color,
+            mermaid_style.primary_border_color,
+        )
+    } else {
+        mermaid_style.theme.swatch_colors(active_palette)
+    };
+    let swatch = swatch_atom(sw_bg.to_color32(), sw_accent.to_color32());
+    let base_name = i18n.t(mermaid_style.theme.label_key());
+    let label_str = if mermaid_style.custom_enabled {
+        format!("{base_name} *")
+    } else {
+        base_name.to_owned()
+    };
+    let label_text = RichText::new(label_str)
+        .size(12.5)
+        .color(active_palette.ui.text_primary.to_color32());
+    let chevron = icon_atom(
+        ToolbarIcon::ChevronDown,
+        11.0,
+        active_palette.ui.text_muted.to_color32(),
+    );
+    let stroke_color = if mermaid_style.custom_enabled {
+        active_palette.ui.accent.to_color32()
+    } else {
+        active_palette.ui.border.to_color32()
+    };
+    let btn = Button::new((swatch, label_text, chevron))
+        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .fill(active_palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, stroke_color))
+        .corner_radius(CornerRadius::same(6));
+
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    let (resp, _) = MenuButton::from_button(btn).ui(ui, |ui| {
+        ui.spacing_mut().button_padding = prev_pad;
+        ui.set_min_width(225.0);
+
+        theme_section_header(ui, i18n.t("mermaid.theme_section"), active_palette);
+        if render_mermaid_theme_row(
+            ui,
+            MermaidThemePreset::Auto,
+            mermaid_style.theme == MermaidThemePreset::Auto,
+            active_palette,
+            i18n,
+        ) {
+            actions.push(ToolbarAction::SelectMermaidTheme(MermaidThemePreset::Auto));
+            ui.close();
+        }
+        ui.separator();
+        for &preset in MermaidThemePreset::BUILTINS {
+            if render_mermaid_theme_row(
+                ui,
+                preset,
+                mermaid_style.theme == preset,
+                active_palette,
+                i18n,
+            ) {
+                actions.push(ToolbarAction::SelectMermaidTheme(preset));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button(i18n.t("mermaid.custom_style")).clicked() {
+            actions.push(ToolbarAction::OpenMermaidStyleModal);
+            ui.close();
+        }
+        if ui.button(i18n.t("mermaid.embed_init_menu")).clicked() {
+            actions.push(ToolbarAction::EmbedMermaidInitDirective);
+            ui.close();
+        }
+    });
+    resp.on_hover_text(i18n.t("toolbar.mermaid_theme_tooltip"));
+    ui.spacing_mut().button_padding = prev_pad;
+}
+
+fn render_mermaid_theme_row(
+    ui: &mut Ui,
+    preset: MermaidThemePreset,
+    is_active: bool,
+    active_palette: &ThemePalette,
+    i18n: &I18n,
+) -> bool {
+    let desired = vec2(ui.available_width().max(205.0), 27.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let bg = if is_active {
+            active_palette.ui.selection_bg.to_color32()
+        } else if response.hovered() {
+            active_palette.ui.hover_bg.to_color32()
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+        }
+        if is_active {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, active_palette.ui.accent.to_color32()),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let (sw_bg, sw_accent) = preset.swatch_colors(active_palette);
+        let center = pos2(rect.left() + 14.0, rect.center().y);
+        ui.painter()
+            .circle_filled(center, 6.5, sw_bg.to_color32());
+        ui.painter().circle_stroke(
+            center,
+            6.5,
+            Stroke::new(1.0, active_palette.ui.border.to_color32()),
+        );
+        ui.painter()
+            .circle_filled(center, 3.2, sw_accent.to_color32());
+
+        ui.painter().text(
+            pos2(rect.left() + 28.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            i18n.t(preset.label_key()),
+            FontId::proportional(13.0),
+            active_palette.ui.text_primary.to_color32(),
+        );
+
+        if is_active {
+            ui.painter().text(
+                pos2(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                i18n.t("theme.active"),
+                FontId::proportional(11.0),
+                active_palette.ui.accent.to_color32(),
+            );
+        }
+    }
+
+    response.clicked()
 }
 
 fn toggle_chip(

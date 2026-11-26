@@ -219,6 +219,13 @@ fn sanitize_theme_filename(id: &str) -> String {
 
 /// Apply the given `ThemePalette` to an `egui::Context`'s global visuals.
 pub fn apply_egui_visuals(ctx: &egui::Context, palette: &ThemePalette) {
+    // On Windows we apply the native title bar theme directly via DWM
+    // (`apply_native_window_theme`), so disable egui's built-in
+    // `sync_window_theme` to prevent winit's undocumented
+    // `WCA_USEDARKMODECOLORS` from conflicting with DWM caption/text colors.
+    #[cfg(target_os = "windows")]
+    ctx.options_mut(|opt| opt.sync_window_theme = false);
+
     let mut visuals = match palette.mode {
         ThemeMode::Dark => {
             ctx.set_theme(egui::Theme::Dark);
@@ -282,6 +289,148 @@ pub fn apply_egui_visuals(ctx: &egui::Context, palette: &ThemePalette) {
     visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, text_primary);
 
     ctx.set_visuals(visuals);
+}
+
+/// Convert an `RgbColor` to a Win32 `COLORREF` (`0x00BBGGRR`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn rgb_to_win32_colorref(c: RgbColor) -> u32 {
+    (c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16)
+}
+
+/// Synchronize the native OS window title bar with the active `ThemePalette`.
+///
+/// On Windows 10/11, `winit`'s default `SetWindowCompositionAttribute` path can
+/// leave a dark caption background behind light-mode black title text when the
+/// OS is in Dark mode and the app starts in Light mode. Setting the documented
+/// DWM attributes (`DWMWA_USE_IMMERSIVE_DARK_MODE`, plus Windows 11 caption,
+/// text, and border colors) directly ensures the title bar matches the active
+/// MyMD theme from the very first visible frame and across runtime switches.
+#[cfg(target_os = "windows")]
+pub fn apply_native_window_theme<H: raw_window_handle::HasWindowHandle>(
+    window: &H,
+    palette: &ThemePalette,
+) {
+    use raw_window_handle::RawWindowHandle;
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+    apply_windows_dwm_theme(hwnd, palette);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_native_window_theme<T>(_window: &T, _palette: &ThemePalette) {}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_dwm_theme(hwnd: *mut std::ffi::c_void, palette: &ThemePalette) {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    const WM_NCACTIVATE: u32 = 0x0086;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uflags: u32,
+        ) -> i32;
+    }
+
+    let use_dark: i32 = i32::from(palette.mode == ThemeMode::Dark);
+    let caption_color = rgb_to_win32_colorref(palette.ui.bg_toolbar);
+    let text_color = rgb_to_win32_colorref(palette.ui.text_primary);
+    let border_color = rgb_to_win32_colorref(palette.ui.border);
+
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&use_dark as *const i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&use_dark as *const i32).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+
+        // Windows 11 (build 22000+) supports explicit caption/text/border colors.
+        // Older Windows builds harmlessly return E_INVALIDARG and still honor
+        // DWMWA_USE_IMMERSIVE_DARK_MODE above.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let _ = SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+
+        if IsWindowVisible(hwnd) != 0 {
+            if GetForegroundWindow() == hwnd {
+                let _ = SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+                let _ = SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+            } else {
+                let _ = SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+            }
+        }
+    }
 }
 
 fn one_dark() -> ThemePalette {
@@ -1129,5 +1278,13 @@ mod tests {
             light_style.visuals.selection.bg_fill,
             light.ui.selection_bg.to_color32()
         );
+        #[cfg(target_os = "windows")]
+        assert!(!ctx.options(|opt| opt.sync_window_theme));
+    }
+
+    #[test]
+    fn rgb_to_win32_colorref_packs_bgr_order() {
+        assert_eq!(rgb_to_win32_colorref(RgbColor::rgb(0x12, 0x34, 0x56)), 0x0056_3412);
+        assert_eq!(rgb_to_win32_colorref(RgbColor::rgb(0xf6, 0xf8, 0xfa)), 0x00fa_f8f6);
     }
 }

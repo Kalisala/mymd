@@ -523,6 +523,232 @@ impl FileType {
     }
 }
 
+/// Built-in Mermaid diagram theme selection (used in standalone Mermaid mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MermaidThemePreset {
+    /// Follow MyMD's active application theme palette.
+    #[default]
+    Auto,
+    Default,
+    Dark,
+    Forest,
+    Neutral,
+    Base,
+}
+
+impl MermaidThemePreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Default,
+        Self::Dark,
+        Self::Forest,
+        Self::Neutral,
+        Self::Base,
+    ];
+
+    pub const BUILTINS: &'static [Self] = &[
+        Self::Default,
+        Self::Dark,
+        Self::Forest,
+        Self::Neutral,
+        Self::Base,
+    ];
+
+    /// Canonical Mermaid theme identifier for `%%{init: {"theme": "..."}}%%`.
+    pub fn mermaid_name(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Default => Some("default"),
+            Self::Dark => Some("dark"),
+            Self::Forest => Some("forest"),
+            Self::Neutral => Some("neutral"),
+            Self::Base => Some("base"),
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Default => "default",
+            Self::Dark => "dark",
+            Self::Forest => "forest",
+            Self::Neutral => "neutral",
+            Self::Base => "base",
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Auto => "mermaid.theme_auto",
+            Self::Default => "mermaid.theme_default",
+            Self::Dark => "mermaid.theme_dark",
+            Self::Forest => "mermaid.theme_forest",
+            Self::Neutral => "mermaid.theme_neutral",
+            Self::Base => "mermaid.theme_base",
+        }
+    }
+
+    /// Representative `(fill, stroke/accent)` swatch colors for toolbar menus.
+    pub fn swatch_colors(self, app_palette: &ThemePalette) -> (RgbColor, RgbColor) {
+        match self {
+            Self::Auto => (app_palette.ui.bg_app, app_palette.ui.accent),
+            Self::Default => (RgbColor::rgb(0xEC, 0xEC, 0xFF), RgbColor::rgb(0x93, 0x70, 0xDB)),
+            Self::Dark => (RgbColor::rgb(0x1E, 0x1E, 0x1E), RgbColor::rgb(0x7C, 0x7C, 0xB8)),
+            Self::Forest => (RgbColor::rgb(0xCD, 0xE4, 0x98), RgbColor::rgb(0x13, 0x54, 0x0C)),
+            Self::Neutral => (RgbColor::rgb(0xEE, 0xEE, 0xEE), RgbColor::rgb(0x66, 0x66, 0x66)),
+            Self::Base => (RgbColor::rgb(0xFF, 0xF4, 0xDD), RgbColor::rgb(0xCB, 0xA1, 0x5B)),
+        }
+    }
+}
+
+/// Mermaid preview theme + optional custom `themeVariables` overrides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MermaidStyleConfig {
+    pub theme: MermaidThemePreset,
+    pub custom_enabled: bool,
+    pub primary_color: RgbColor,
+    pub primary_border_color: RgbColor,
+    pub primary_text_color: RgbColor,
+    pub line_color: RgbColor,
+    pub secondary_color: RgbColor,
+    pub edge_label_bg: RgbColor,
+    pub font_size: f32,
+}
+
+impl Default for MermaidStyleConfig {
+    fn default() -> Self {
+        Self {
+            theme: MermaidThemePreset::Auto,
+            custom_enabled: false,
+            primary_color: RgbColor::rgb(0xFF, 0xF4, 0xDD),
+            primary_border_color: RgbColor::rgb(0xCB, 0xA1, 0x5B),
+            primary_text_color: RgbColor::rgb(0x2B, 0x2B, 0x2B),
+            line_color: RgbColor::rgb(0x55, 0x55, 0x55),
+            secondary_color: RgbColor::rgb(0xF5, 0xF7, 0xFA),
+            edge_label_bg: RgbColor::rgb(0xF0, 0xF0, 0xF0),
+            font_size: 14.0,
+        }
+    }
+}
+
+impl MermaidStyleConfig {
+    /// Stable cache key combining the app theme id, Mermaid preset, and custom styling overrides.
+    pub fn cache_key(&self, app_palette_id: &str) -> String {
+        let base = match self.theme {
+            MermaidThemePreset::Auto => format!("auto:{app_palette_id}"),
+            other => format!("mmd:{}", other.display_name()),
+        };
+        if !self.custom_enabled {
+            return base;
+        }
+        format!(
+            "{base}|c:{:02x}{:02x}{:02x},{:02x}{:02x}{:02x},{:02x}{:02x}{:02x},{:02x}{:02x}{:02x},{:02x}{:02x}{:02x},{:02x}{:02x}{:02x},{}",
+            self.primary_color.r,
+            self.primary_color.g,
+            self.primary_color.b,
+            self.primary_border_color.r,
+            self.primary_border_color.g,
+            self.primary_border_color.b,
+            self.primary_text_color.r,
+            self.primary_text_color.g,
+            self.primary_text_color.b,
+            self.line_color.r,
+            self.line_color.g,
+            self.line_color.b,
+            self.secondary_color.r,
+            self.secondary_color.g,
+            self.secondary_color.b,
+            self.edge_label_bg.r,
+            self.edge_label_bg.g,
+            self.edge_label_bg.b,
+            (self.font_size.clamp(10.0, 24.0) * 10.0).round() as u32,
+        )
+    }
+
+    /// Seed custom styling colors from the currently chosen Mermaid preset (or app palette).
+    pub fn seed_custom_from_preset(&mut self, app_palette: &ThemePalette) {
+        match self.theme {
+            MermaidThemePreset::Auto => {
+                self.primary_color = app_palette.preview.code_block_bg;
+                self.primary_border_color = app_palette.ui.accent;
+                self.primary_text_color = app_palette.preview.text;
+                self.line_color = app_palette.ui.text_muted;
+                self.secondary_color = app_palette.ui.bg_panel;
+                self.edge_label_bg = app_palette.preview.bg;
+            }
+            MermaidThemePreset::Default => {
+                self.primary_color = RgbColor::rgb(0xEC, 0xEC, 0xFF);
+                self.primary_border_color = RgbColor::rgb(0x93, 0x70, 0xDB);
+                self.primary_text_color = RgbColor::rgb(0x33, 0x33, 0x33);
+                self.line_color = RgbColor::rgb(0x33, 0x33, 0x33);
+                self.secondary_color = RgbColor::rgb(0xFF, 0xFF, 0xDE);
+                self.edge_label_bg = RgbColor::rgb(0xE8, 0xE8, 0xE8);
+            }
+            MermaidThemePreset::Dark => {
+                self.primary_color = RgbColor::rgb(0x3B, 0x3B, 0x5B);
+                self.primary_border_color = RgbColor::rgb(0x7C, 0x7C, 0xB8);
+                self.primary_text_color = RgbColor::rgb(0xE0, 0xE0, 0xE0);
+                self.line_color = RgbColor::rgb(0xB8, 0xB8, 0xD0);
+                self.secondary_color = RgbColor::rgb(0x28, 0x28, 0x3A);
+                self.edge_label_bg = RgbColor::rgb(0x2A, 0x2A, 0x38);
+            }
+            MermaidThemePreset::Forest => {
+                self.primary_color = RgbColor::rgb(0xCD, 0xE4, 0x98);
+                self.primary_border_color = RgbColor::rgb(0x13, 0x54, 0x0C);
+                self.primary_text_color = RgbColor::rgb(0x1D, 0x3A, 0x18);
+                self.line_color = RgbColor::rgb(0x2E, 0x5A, 0x27);
+                self.secondary_color = RgbColor::rgb(0xEC, 0xF5, 0xDC);
+                self.edge_label_bg = RgbColor::rgb(0xE8, 0xF2, 0xD8);
+            }
+            MermaidThemePreset::Neutral => {
+                self.primary_color = RgbColor::rgb(0xEE, 0xEE, 0xEE);
+                self.primary_border_color = RgbColor::rgb(0x99, 0x99, 0x99);
+                self.primary_text_color = RgbColor::rgb(0x22, 0x22, 0x22);
+                self.line_color = RgbColor::rgb(0x66, 0x66, 0x66);
+                self.secondary_color = RgbColor::rgb(0xF4, 0xF4, 0xF4);
+                self.edge_label_bg = RgbColor::rgb(0xE8, 0xE8, 0xE8);
+            }
+            MermaidThemePreset::Base => {
+                self.primary_color = RgbColor::rgb(0xFF, 0xF4, 0xDD);
+                self.primary_border_color = RgbColor::rgb(0xCB, 0xA1, 0x5B);
+                self.primary_text_color = RgbColor::rgb(0x2B, 0x2B, 0x2B);
+                self.line_color = RgbColor::rgb(0x55, 0x55, 0x55);
+                self.secondary_color = RgbColor::rgb(0xFA, 0xF6, 0xEC);
+                self.edge_label_bg = RgbColor::rgb(0xF0, 0xEC, 0xE2);
+            }
+        }
+        self.font_size = 14.0;
+    }
+
+    /// Format a portable Mermaid `%%{init: ...}%%` directive for the current theme/style.
+    pub fn to_init_directive(&self, app_palette: &ThemePalette) -> String {
+        let hex = |c: RgbColor| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        let theme_name = if self.custom_enabled {
+            self.theme.mermaid_name().unwrap_or("base")
+        } else {
+            self.theme.mermaid_name().unwrap_or(match app_palette.mode {
+                ThemeMode::Dark => "dark",
+                ThemeMode::Light => "default",
+            })
+        };
+        if !self.custom_enabled {
+            format!("%%{{init: {{\"theme\": \"{theme_name}\"}}}}%%")
+        } else {
+            let fs = self.font_size.clamp(10.0, 24.0).round() as u32;
+            format!(
+                "%%{{init: {{\"theme\": \"{theme_name}\", \"themeVariables\": {{\"primaryColor\": \"{}\", \"primaryBorderColor\": \"{}\", \"primaryTextColor\": \"{}\", \"lineColor\": \"{}\", \"secondaryColor\": \"{}\", \"edgeLabelBackground\": \"{}\", \"fontSize\": \"{fs}px\"}}}}}}%%",
+                hex(self.primary_color),
+                hex(self.primary_border_color),
+                hex(self.primary_text_color),
+                hex(self.line_color),
+                hex(self.secondary_color),
+                hex(self.edge_label_bg),
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -535,6 +761,7 @@ pub struct AppConfig {
     pub show_line_numbers: bool,
     pub split_ratio: f32,
     pub recent_files: Vec<PathBuf>,
+    pub mermaid_style: MermaidStyleConfig,
 }
 
 impl Default for AppConfig {
@@ -549,6 +776,7 @@ impl Default for AppConfig {
             show_line_numbers: true,
             split_ratio: 0.5,
             recent_files: Vec::new(),
+            mermaid_style: MermaidStyleConfig::default(),
         }
     }
 }

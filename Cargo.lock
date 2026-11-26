@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "mymd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "eframe",
  "egui",
@@ -1303,6 +1303,7 @@ dependencies = [
  "image",
  "mermaid-svg",
  "pulldown-cmark",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "roxmltree 0.21.2",

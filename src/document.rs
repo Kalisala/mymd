@@ -68,6 +68,32 @@ impl Document {
         }
     }
 
+    /// Create an untitled, clean (non-dirty) starter document of a given file type.
+    pub fn new_starter_with_type(file_type: FileType, content: String) -> Self {
+        let headings = if file_type == FileType::Markdown {
+            extract_headings(&content)
+        } else {
+            Vec::new()
+        };
+        let stats = compute_stats(&content);
+        let h = hash_content(&content);
+        let len = content.len();
+        let saved_content = content.clone();
+        Self {
+            path: None,
+            file_type_override: Some(file_type),
+            content,
+            saved_content,
+            saved_generation: next_saved_generation(),
+            saved_len: len,
+            saved_hash: h,
+            content_hash: h,
+            revision: 1,
+            headings,
+            stats,
+        }
+    }
+
     pub fn new_welcome() -> Self {
         let content = WELCOME_MARKDOWN.to_owned();
         let headings = extract_headings(&content);

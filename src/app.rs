@@ -19,8 +19,12 @@ use crate::model::{
     ViewMode, ZoomState,
 };
 use crate::preview::mermaid::{
-    ExpandedMermaidModal, ExpandedMermaidModalAction, StandaloneMermaidAction,
-    StandaloneMermaidPreview, compile_mermaid, validate_mermaid,
+    ExpandedMermaidModal, ExpandedMermaidModalAction, MermaidStyleModalAction,
+    StandaloneMermaidAction, StandaloneMermaidPreview, compile_mermaid_with_style,
+    render_mermaid_style_modal, validate_mermaid,
+};
+use crate::preview::mermaid_templates::{
+    INITIAL_MERMAID_EXAMPLE, find_mermaid_template, upsert_mermaid_init_directive,
 };
 use crate::preview::renderer::{ResolvedLink, resolve_link_target};
 use crate::preview::{PreviewCache, PreviewMenuContext};
@@ -102,12 +106,15 @@ pub struct MyMdApp {
     scroll_sync_source: Option<ScrollSyncSource>,
     pending_dirty_action: Option<PendingAction>,
     show_about_modal: bool,
+    show_mermaid_style_modal: bool,
     about_tab: AboutTab,
     about_tpn_filter: String,
     toasts: Vec<ToastNotification>,
     next_toast_id: u64,
     active_palette: ThemePalette,
     last_applied_theme_id: String,
+    last_applied_native_theme_id: String,
+    native_theme_synced_after_focus: bool,
     last_window_title: String,
     config_dirty_since: Option<Instant>,
     zoom_wheel_accum: f32,
@@ -170,6 +177,7 @@ impl MyMdApp {
         config.theme_id = resolved_id.clone();
         let active_palette = themes.get(&resolved_id).clone();
         theme::apply_egui_visuals(&cc.egui_ctx, &active_palette);
+        theme::apply_native_window_theme(cc, &active_palette);
 
         let doc = if let Some(path) = initial_file {
             match Document::open(path.clone()) {
@@ -221,12 +229,15 @@ impl MyMdApp {
             scroll_sync_source: None,
             pending_dirty_action: None,
             show_about_modal: false,
+            show_mermaid_style_modal: false,
             about_tab: AboutTab::License,
             about_tpn_filter: String::new(),
             toasts,
             next_toast_id,
             active_palette,
-            last_applied_theme_id: resolved_id,
+            last_applied_theme_id: resolved_id.clone(),
+            last_applied_native_theme_id: resolved_id,
+            native_theme_synced_after_focus: false,
             last_window_title: String::new(),
             config_dirty_since: None,
             zoom_wheel_accum: 0.0,
@@ -355,6 +366,7 @@ impl MyMdApp {
                 &self.doc.content,
                 self.doc.revision,
                 &self.active_palette,
+                &self.config.mermaid_style,
             );
         } else {
             let mode = self.active_structured_mode(file_type);
@@ -485,6 +497,18 @@ impl MyMdApp {
         }
     }
 
+    fn sync_native_window_theme(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let focused = ctx.input(|i| i.viewport().focused == Some(true));
+        let needs_post_focus_sync = !self.native_theme_synced_after_focus && focused;
+        if self.last_applied_native_theme_id != self.active_palette.id || needs_post_focus_sync {
+            theme::apply_native_window_theme(frame, &self.active_palette);
+            self.last_applied_native_theme_id = self.active_palette.id.clone();
+            if focused {
+                self.native_theme_synced_after_focus = true;
+            }
+        }
+    }
+
     fn update_window_title(&mut self, ctx: &egui::Context) {
         let dirty_mark = if self.doc.is_dirty() { "*" } else { "" };
         let doc_title = self.doc.display_title();
@@ -499,7 +523,10 @@ impl MyMdApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.pending_dirty_action.is_some() || self.show_about_modal {
+        if self.pending_dirty_action.is_some()
+            || self.show_about_modal
+            || self.show_mermaid_style_modal
+        {
             return;
         }
 
@@ -910,7 +937,11 @@ impl MyMdApp {
                 self.push_toast(msg, ToastLevel::Info);
             }
             PendingAction::NewFileWithType(ft) => {
-                self.doc = Document::new_empty_with_type(ft);
+                self.doc = if ft == FileType::Mermaid {
+                    Document::new_starter_with_type(ft, INITIAL_MERMAID_EXAMPLE.to_owned())
+                } else {
+                    Document::new_empty_with_type(ft)
+                };
                 self.reset_document_view_state();
                 let msg = self.i18n.tf(
                     "toast.created_new_type",
@@ -988,6 +1019,12 @@ impl MyMdApp {
                         self.preview = PreviewCache::new();
                         self.structured_preview = StructuredPreviewCache::new();
                         self.mermaid_preview.reset();
+                        if self.doc.content.trim().is_empty() {
+                            let old = self.doc.content.clone();
+                            self.doc.set_content(INITIAL_MERMAID_EXAMPLE.to_owned());
+                            self.editor
+                                .record_external_diff(ctx, &old, &self.doc.content);
+                        }
                     } else {
                         self.preview = PreviewCache::new();
                         self.mermaid_preview.reset();
@@ -1041,6 +1078,29 @@ impl MyMdApp {
                 ToolbarAction::Edit(act) => self.handle_edit_action(ctx, act),
                 ToolbarAction::Format(fmt) => self.apply_format(ctx, fmt),
                 ToolbarAction::DataTool(act) => self.handle_data_tool_action(ctx, act),
+                ToolbarAction::LoadMermaidStarter => {
+                    let name = self.i18n.t("mermaid.starter_example").to_owned();
+                    self.load_mermaid_source(ctx, INITIAL_MERMAID_EXAMPLE, &name);
+                }
+                ToolbarAction::LoadMermaidTemplate(id) => {
+                    if let Some(tmpl) = find_mermaid_template(id) {
+                        self.load_mermaid_source(ctx, tmpl.source, tmpl.name);
+                    }
+                }
+                ToolbarAction::SelectMermaidTheme(preset) => {
+                    self.config.mermaid_style.theme = preset;
+                    if !self.config.mermaid_style.custom_enabled {
+                        self.config
+                            .mermaid_style
+                            .seed_custom_from_preset(&self.active_palette);
+                    }
+                }
+                ToolbarAction::OpenMermaidStyleModal => {
+                    self.show_mermaid_style_modal = true;
+                }
+                ToolbarAction::EmbedMermaidInitDirective => {
+                    self.embed_mermaid_init_directive(ctx);
+                }
                 ToolbarAction::ExportMermaidSvg => self.export_current_mermaid_svg(),
                 ToolbarAction::SetStructuredViewMode(mode) => {
                     self.set_active_structured_mode(self.doc.file_type(), mode);
@@ -1228,6 +1288,7 @@ impl MyMdApp {
                 let theme_name = self.themes.get(&id).name.clone();
                 self.config.theme_id = id;
                 self.last_applied_theme_id.clear();
+                self.last_applied_native_theme_id.clear();
                 self.sync_theme_visuals(ctx);
                 self.persist_config_if_changed(true);
                 let msg = self.i18n.tf("toast.theme_imported", &[("name", &theme_name)]);
@@ -1271,6 +1332,36 @@ impl MyMdApp {
         }
     }
 
+    fn load_mermaid_source(&mut self, ctx: &egui::Context, source: &str, name: &str) {
+        let old = self.doc.content.clone();
+        self.doc.set_content(source.to_owned());
+        self.editor
+            .record_external_diff(ctx, &old, &self.doc.content);
+        self.mermaid_preview.reset();
+        let msg = self
+            .i18n
+            .tf("toast.mermaid_template_loaded", &[("name", name)]);
+        self.push_toast(msg, ToastLevel::Info);
+        ctx.request_repaint();
+    }
+
+    fn embed_mermaid_init_directive(&mut self, ctx: &egui::Context) {
+        let directive = self
+            .config
+            .mermaid_style
+            .to_init_directive(&self.active_palette);
+        let updated = upsert_mermaid_init_directive(&self.doc.content, &directive);
+        if updated != self.doc.content {
+            let old = self.doc.content.clone();
+            self.doc.set_content(updated);
+            self.editor
+                .record_external_diff(ctx, &old, &self.doc.content);
+        }
+        let msg = self.i18n.t("toast.mermaid_init_embedded").to_owned();
+        self.push_toast(msg, ToastLevel::Success);
+        ctx.request_repaint();
+    }
+
     fn export_current_mermaid_svg(&mut self) {
         let stem = self
             .doc
@@ -1285,7 +1376,11 @@ impl MyMdApp {
             self.export_mermaid_svg_dialog(&svg, &suggested);
             return;
         }
-        match compile_mermaid(&self.doc.content, &self.active_palette) {
+        match compile_mermaid_with_style(
+            &self.doc.content,
+            &self.active_palette,
+            Some(&self.config.mermaid_style),
+        ) {
             Ok(compiled) => self.export_mermaid_svg_dialog(&compiled.svg, &suggested),
             Err(err) => {
                 let msg = self
@@ -1353,6 +1448,10 @@ impl MyMdApp {
                     suggested_name,
                 } => {
                     self.export_mermaid_svg_dialog(&svg, &suggested_name);
+                }
+                StandaloneMermaidAction::LoadStarterExample => {
+                    let name = self.i18n.t("mermaid.starter_example").to_owned();
+                    self.load_mermaid_source(ctx, INITIAL_MERMAID_EXAMPLE, &name);
                 }
                 StandaloneMermaidAction::Validate => {
                     self.handle_data_tool_action(ctx, DataToolAction::Validate);
@@ -1591,6 +1690,7 @@ impl MyMdApp {
                         self.doc.revision,
                         self.config.view_mode,
                         &self.active_palette,
+                        &self.config.mermaid_style,
                         zoom,
                         &self.i18n,
                     )
@@ -1725,7 +1825,7 @@ impl MyMdApp {
 }
 
 impl eframe::App for MyMdApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
         if self.pending_clear_undo {
@@ -2138,12 +2238,37 @@ impl eframe::App for MyMdApp {
             }
         }
 
+        // Mermaid Theme & Custom Styling modal
+        if self.show_mermaid_style_modal
+            && self.pending_dirty_action.is_none()
+            && !self.show_about_modal
+        {
+            if let Some(action) = render_mermaid_style_modal(
+                &ctx,
+                &mut self.config.mermaid_style,
+                &self.active_palette,
+                &self.i18n,
+            ) {
+                match action {
+                    MermaidStyleModalAction::EmbedInitDirective => {
+                        self.embed_mermaid_init_directive(&ctx);
+                    }
+                    MermaidStyleModalAction::Close => {
+                        self.show_mermaid_style_modal = false;
+                    }
+                }
+            }
+        }
+
         // Expanded Mermaid pan/zoom modal
-        if self.pending_dirty_action.is_none() && !self.show_about_modal {
-            let modal_action = self
-                .expanded_mermaid
-                .as_mut()
-                .and_then(|modal| modal.show(&ctx, &self.active_palette, &self.i18n));
+        if self.pending_dirty_action.is_none()
+            && !self.show_about_modal
+            && !self.show_mermaid_style_modal
+        {
+            let modal_style = (file_type == FileType::Mermaid).then_some(&self.config.mermaid_style);
+            let modal_action = self.expanded_mermaid.as_mut().and_then(|modal| {
+                modal.show(&ctx, &self.active_palette, modal_style, &self.i18n)
+            });
             if let Some(action) = modal_action {
                 match action {
                     ExpandedMermaidModalAction::Close => {
@@ -2174,6 +2299,7 @@ impl eframe::App for MyMdApp {
         // Toast notifications
         render_toasts(&ctx, &mut self.toasts, &self.active_palette);
 
+        self.sync_native_window_theme(&ctx, frame);
         self.update_window_title(&ctx);
         self.persist_config_if_changed(false);
     }

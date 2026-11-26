@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
@@ -9,14 +9,15 @@ use std::time::{Duration, Instant};
 use egui::{
     Align, Align2, Button, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId,
     Frame, Id, Margin, Modal, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions,
-    Ui, Vec2, pos2,
+    Ui, Vec2, pos2, vec2,
 };
 use mermaid_svg::{Diagram, ParseError, Theme};
 use resvg::{tiny_skia, usvg};
 
 use crate::i18n::I18n;
 use crate::model::{
-    PreviewAction, RgbColor, ThemeMode, ThemePalette, ViewMode, ZoomState,
+    MermaidStyleConfig, MermaidThemePreset, PreviewAction, RgbColor, ThemeMode, ThemePalette,
+    ViewMode, ZoomState,
 };
 use crate::preview::PreviewContextTarget;
 use crate::preview::renderer::RenderContext;
@@ -57,6 +58,7 @@ struct RenderJob {
     scale_q: u16,
     source: String,
     palette: ThemePalette,
+    style: Option<MermaidStyleConfig>,
     ctx: egui::Context,
     reply: mpsc::Sender<RenderJobResult>,
 }
@@ -116,7 +118,8 @@ impl MermaidWorker {
             };
 
             let render_scale = job.scale_q as f32 / 4.0;
-            let outcome = compile_mermaid(&job.source, &job.palette).map(|compiled| {
+            let outcome = compile_mermaid_with_style(&job.source, &job.palette, job.style.as_ref())
+                .map(|compiled| {
                 let svg = Arc::new(compiled.svg);
                 match rasterize_svg(&svg, render_scale) {
                     Ok(raster) => RenderedMermaidPayload {
@@ -308,6 +311,22 @@ fn scaled_font(zoom: ZoomState, base: f32) -> f32 {
     zoom.scaled(base).round().max(8.0)
 }
 
+fn apply_platform_font(theme: &mut Theme) {
+    theme.responsive = false;
+    #[cfg(target_os = "windows")]
+    {
+        theme.font_family = Cow::Borrowed("Segoe UI, sans-serif");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        theme.font_family = Cow::Borrowed("Helvetica Neue, sans-serif");
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        theme.font_family = Cow::Borrowed("DejaVu Sans, sans-serif");
+    }
+}
+
 /// Map MyMD's active `ThemePalette` to a matching `mermaid_svg::Theme`.
 pub fn mermaid_theme_for_palette(palette: &ThemePalette) -> Theme {
     let mut theme = match palette.mode {
@@ -358,21 +377,45 @@ pub fn mermaid_theme_for_palette(palette: &ThemePalette) -> Theme {
     theme.activation_fill = Cow::Owned(rgb_hex(blend_rgb(node_fill, accent, 0.25)));
     theme.activation_stroke = Cow::Owned(rgb_hex(node_stroke));
     theme.frame_label_fill = Cow::Owned(rgb_hex(node_fill));
-    theme.responsive = false;
+    apply_platform_font(&mut theme);
+    theme
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        theme.font_family = Cow::Borrowed("Segoe UI, sans-serif");
+/// Build a `mermaid_svg::Theme` honoring built-in Mermaid themes (`default`, `dark`,
+/// `forest`, `neutral`, `base`) and optional custom `themeVariables` overrides.
+pub fn mermaid_theme_for_style(palette: &ThemePalette, style: &MermaidStyleConfig) -> Theme {
+    let mut theme = match style.theme {
+        MermaidThemePreset::Auto => mermaid_theme_for_palette(palette),
+        MermaidThemePreset::Default => Theme::default_theme(),
+        MermaidThemePreset::Dark => Theme::dark(),
+        MermaidThemePreset::Forest => Theme::forest(),
+        MermaidThemePreset::Neutral => Theme::neutral(),
+        MermaidThemePreset::Base => Theme::base(),
+    };
+    apply_platform_font(&mut theme);
+    if style.custom_enabled {
+        let mut vars = BTreeMap::new();
+        vars.insert("primaryColor".to_owned(), rgb_hex(style.primary_color));
+        vars.insert(
+            "primaryBorderColor".to_owned(),
+            rgb_hex(style.primary_border_color),
+        );
+        vars.insert(
+            "primaryTextColor".to_owned(),
+            rgb_hex(style.primary_text_color),
+        );
+        vars.insert("lineColor".to_owned(), rgb_hex(style.line_color));
+        vars.insert("secondaryColor".to_owned(), rgb_hex(style.secondary_color));
+        vars.insert(
+            "edgeLabelBackground".to_owned(),
+            rgb_hex(style.edge_label_bg),
+        );
+        vars.insert(
+            "fontSize".to_owned(),
+            format!("{}px", style.font_size.clamp(10.0, 24.0).round() as u32),
+        );
+        theme.apply_theme_variables(&vars);
     }
-    #[cfg(target_os = "macos")]
-    {
-        theme.font_family = Cow::Borrowed("Helvetica Neue, sans-serif");
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        theme.font_family = Cow::Borrowed("DejaVu Sans, sans-serif");
-    }
-
     theme
 }
 
@@ -448,6 +491,15 @@ pub struct CompiledMermaid {
 
 /// Compile Mermaid source to SVG and extract its diagram kind and natural dimensions.
 pub fn compile_mermaid(source: &str, palette: &ThemePalette) -> Result<CompiledMermaid, MermaidError> {
+    compile_mermaid_with_style(source, palette, None)
+}
+
+/// Compile Mermaid source to SVG using either the app theme or an explicit `MermaidStyleConfig`.
+pub fn compile_mermaid_with_style(
+    source: &str,
+    palette: &ThemePalette,
+    style: Option<&MermaidStyleConfig>,
+) -> Result<CompiledMermaid, MermaidError> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err(MermaidError {
@@ -458,7 +510,10 @@ pub fn compile_mermaid(source: &str, palette: &ThemePalette) -> Result<CompiledM
 
     let (diagram, meta) = mermaid_svg::parse_with_meta(source).map_err(map_parse_error)?;
     let diagram_kind = diagram_kind_label(&diagram);
-    let theme = mermaid_theme_for_palette(palette);
+    let theme = match style {
+        Some(cfg) => mermaid_theme_for_style(palette, cfg),
+        None => mermaid_theme_for_palette(palette),
+    };
     let has_preamble_overrides = meta.theme.is_some()
         || !meta.theme_variables.is_empty()
         || meta.font_family.is_some()
@@ -907,6 +962,7 @@ impl MermaidRenderCache {
                         scale_q,
                         source: code.to_owned(),
                         palette: palette.clone(),
+                        style: None,
                         ctx: ctx.clone(),
                         reply: self.tx.clone(),
                     },
@@ -1411,6 +1467,7 @@ pub enum StandaloneMermaidAction {
     JumpToByte(usize),
     CopyText { label: String, text: String },
     ExportSvg { svg: String, suggested_name: String },
+    LoadStarterExample,
     Validate,
     SetViewMode(ViewMode),
     ZoomIn,
@@ -1499,14 +1556,21 @@ impl StandaloneMermaidPreview {
         self.last_error.is_some()
     }
 
-    pub fn ensure_compiled(&mut self, source: &str, revision: u64, palette: &ThemePalette) {
-        let key = (revision, palette.id.clone());
+    pub fn ensure_compiled(
+        &mut self,
+        source: &str,
+        revision: u64,
+        palette: &ThemePalette,
+        style: &MermaidStyleConfig,
+    ) {
+        let style_key = style.cache_key(&palette.id);
+        let key = (revision, style_key);
         if self.cache_key.as_ref() == Some(&key) {
             return;
         }
         self.cache_key = Some(key);
         let had_prev = self.last_valid.is_some();
-        match compile_mermaid(source, palette) {
+        match compile_mermaid_with_style(source, palette, Some(style)) {
             Ok(compiled) => {
                 self.status_text = Some(format!(
                     "{} · {}×{}",
@@ -1598,13 +1662,15 @@ impl StandaloneMermaidPreview {
         source: &str,
         revision: u64,
         palette: &ThemePalette,
+        style: &MermaidStyleConfig,
         target_scale_q: u16,
     ) {
         let code_hash = hash_str(source);
+        let style_key = style.cache_key(&palette.id);
         let needs_compile = self
             .rendered_key
             .as_ref()
-            .is_none_or(|(h, tid, _)| *h != code_hash || tid != &palette.id);
+            .is_none_or(|(h, tid, _)| *h != code_hash || tid != &style_key);
         let needs_reraster = !needs_compile
             && self.last_valid.as_ref().is_some_and(|a| {
                 a.texture.is_none() || a.texture_scale_q < target_scale_q
@@ -1612,11 +1678,11 @@ impl StandaloneMermaidPreview {
 
         if !needs_compile && !needs_reraster {
             self.debounce = None;
-            self.cache_key = Some((revision, palette.id.clone()));
+            self.cache_key = Some((revision, style_key));
             return;
         }
 
-        let desired = (code_hash, palette.id.clone(), target_scale_q);
+        let desired = (code_hash, style_key.clone(), target_scale_q);
         if self.in_flight_key.as_ref() == Some(&desired) {
             return;
         }
@@ -1630,7 +1696,7 @@ impl StandaloneMermaidPreview {
         let theme_changed_only = self
             .rendered_key
             .as_ref()
-            .is_some_and(|(h, tid, _)| *h == code_hash && tid != &palette.id);
+            .is_some_and(|(h, tid, _)| *h == code_hash && tid != &style_key);
 
         let delay = if is_first || theme_changed_only {
             Duration::ZERO
@@ -1646,16 +1712,16 @@ impl StandaloneMermaidPreview {
         } else {
             let entry = self.debounce.get_or_insert_with(|| BlockDebounce {
                 code_hash,
-                theme_id: palette.id.clone(),
+                theme_id: style_key.clone(),
                 scale_q: target_scale_q,
                 ready_at: now + delay,
             });
             if entry.code_hash != code_hash
-                || entry.theme_id != palette.id
+                || entry.theme_id != style_key
                 || entry.scale_q != target_scale_q
             {
                 entry.code_hash = code_hash;
-                entry.theme_id = palette.id.clone();
+                entry.theme_id = style_key.clone();
                 entry.scale_q = target_scale_q;
                 entry.ready_at = now + delay;
             }
@@ -1669,16 +1735,17 @@ impl StandaloneMermaidPreview {
         };
 
         if should_submit {
-            self.cache_key = Some((revision, palette.id.clone()));
+            self.cache_key = Some((revision, style_key.clone()));
             self.in_flight_key = Some(desired);
             MermaidWorker::global().submit(
                 WorkerSlot::Standalone(self.owner_id),
                 RenderJob {
                     code_hash,
-                    theme_id: palette.id.clone(),
+                    theme_id: style_key,
                     scale_q: target_scale_q,
                     source: source.to_owned(),
                     palette: palette.clone(),
+                    style: Some(style.clone()),
                     ctx: ctx.clone(),
                     reply: self.tx.clone(),
                 },
@@ -1694,6 +1761,7 @@ impl StandaloneMermaidPreview {
         revision: u64,
         view_mode: ViewMode,
         palette: &ThemePalette,
+        style: &MermaidStyleConfig,
         zoom: ZoomState,
         i18n: &I18n,
     ) -> Vec<StandaloneMermaidAction> {
@@ -1703,7 +1771,7 @@ impl StandaloneMermaidPreview {
         let ppp = ui.ctx().pixels_per_point();
         let eff_scale = self.canvas.canvas_zoom * zoom.factor;
         let target_scale_q = quantize_scale((ppp * eff_scale).clamp(1.0, 3.5));
-        self.schedule_async_render(ui.ctx(), source, revision, palette, target_scale_q);
+        self.schedule_async_render(ui.ctx(), source, revision, palette, style, target_scale_q);
 
         // Diagnostic error banner with Jump-to-line button (keeps last valid diagram visible below).
         if let Some(err) = &self.last_error {
@@ -1786,6 +1854,20 @@ impl StandaloneMermaidPreview {
                                         .size(scaled_font(zoom, 12.0))
                                         .color(palette.ui.text_muted.to_color32()),
                                 );
+                                if source.trim().is_empty() {
+                                    ui.add_space(zoom.scaled(10.0));
+                                    let btn = Button::new(
+                                        RichText::new(i18n.t("mermaid.load_starter"))
+                                            .size(scaled_font(zoom, 12.5))
+                                            .color(palette.ui.accent_text.to_color32())
+                                            .strong(),
+                                    )
+                                    .fill(palette.ui.accent.to_color32())
+                                    .corner_radius(CornerRadius::same(5));
+                                    if ui.add(btn).clicked() {
+                                        actions.push(StandaloneMermaidAction::LoadStarterExample);
+                                    }
+                                }
                             });
                         });
                     });
@@ -2176,14 +2258,18 @@ impl ExpandedMermaidModal {
         &mut self,
         ctx: &egui::Context,
         palette: &ThemePalette,
+        style: Option<&MermaidStyleConfig>,
         i18n: &I18n,
     ) -> Option<ExpandedMermaidModalAction> {
         self.poll_completed(ctx);
 
         let code_hash = hash_str(&self.code);
+        let style_key = style
+            .map(|s| s.cache_key(&palette.id))
+            .unwrap_or_else(|| palette.id.clone());
         let ppp = ctx.pixels_per_point();
         let target_q = quantize_scale((ppp * self.canvas.canvas_zoom).clamp(1.0, 3.5));
-        let theme_changed = self.theme_id != palette.id;
+        let theme_changed = self.theme_id != style_key;
         let needs_work = theme_changed
             || (self.asset.is_none() && self.error.is_none())
             || self
@@ -2192,7 +2278,7 @@ impl ExpandedMermaidModal {
                 .is_some_and(|a| a.texture.is_none() || a.texture_scale_q < target_q);
 
         if needs_work {
-            let desired = (code_hash, palette.id.clone(), target_q);
+            let desired = (code_hash, style_key.clone(), target_q);
             if self.in_flight_key.as_ref() != Some(&desired) {
                 let immediate = theme_changed || self.asset.is_none();
                 let now = Instant::now();
@@ -2202,13 +2288,13 @@ impl ExpandedMermaidModal {
                 } else {
                     let entry = self.debounce.get_or_insert_with(|| BlockDebounce {
                         code_hash,
-                        theme_id: palette.id.clone(),
+                        theme_id: style_key.clone(),
                         scale_q: target_q,
                         ready_at: now + ZOOM_DEBOUNCE,
                     });
-                    if entry.scale_q != target_q || entry.theme_id != palette.id {
+                    if entry.scale_q != target_q || entry.theme_id != style_key {
                         entry.scale_q = target_q;
-                        entry.theme_id = palette.id.clone();
+                        entry.theme_id = style_key.clone();
                         entry.ready_at = now + ZOOM_DEBOUNCE;
                     }
                     if now >= entry.ready_at {
@@ -2220,16 +2306,17 @@ impl ExpandedMermaidModal {
                     }
                 };
                 if should_submit {
-                    self.theme_id = palette.id.clone();
+                    self.theme_id = style_key.clone();
                     self.in_flight_key = Some(desired);
                     MermaidWorker::global().submit(
                         WorkerSlot::Modal(self.owner_id),
                         RenderJob {
                             code_hash,
-                            theme_id: palette.id.clone(),
+                            theme_id: style_key,
                             scale_q: target_q,
                             source: self.code.clone(),
                             palette: palette.clone(),
+                            style: style.cloned(),
                             ctx: ctx.clone(),
                             reply: self.tx.clone(),
                         },
@@ -2435,9 +2522,287 @@ impl ExpandedMermaidModal {
     }
 }
 
+/// Choice returned by the Mermaid Theme & Custom Styling modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MermaidStyleModalAction {
+    EmbedInitDirective,
+    Close,
+}
+
+fn edit_rgb_color_row(
+    ui: &mut Ui,
+    label: &str,
+    color: &mut RgbColor,
+    palette: &ThemePalette,
+) {
+    ui.label(
+        RichText::new(label)
+            .size(12.5)
+            .color(palette.ui.text_primary.to_color32()),
+    );
+    ui.horizontal(|ui| {
+        let mut srgb = [color.r, color.g, color.b];
+        if ui.color_edit_button_srgb(&mut srgb).changed() {
+            *color = RgbColor::rgb(srgb[0], srgb[1], srgb[2]);
+        }
+        ui.label(
+            RichText::new(rgb_hex(*color))
+                .size(11.5)
+                .monospace()
+                .color(palette.ui.text_muted.to_color32()),
+        );
+    });
+}
+
+/// Modal dialog allowing selection of built-in Mermaid themes (`default`, `dark`,
+/// `forest`, `neutral`, `base`) and custom `themeVariables` overrides.
+pub fn render_mermaid_style_modal(
+    ctx: &egui::Context,
+    style: &mut MermaidStyleConfig,
+    app_palette: &ThemePalette,
+    i18n: &I18n,
+) -> Option<MermaidStyleModalAction> {
+    let mut action = None;
+
+    let frame = Frame::new()
+        .fill(app_palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, app_palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(18));
+
+    let resp = Modal::new(Id::unique("mymd_mermaid_style_modal"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(480.0);
+
+            // Title row
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n.t("mermaid.custom_style_title"))
+                        .size(16.0)
+                        .strong()
+                        .color(app_palette.ui.text_primary.to_color32()),
+                );
+            });
+
+            ui.add_space(10.0);
+
+            // Base theme selector
+            ui.label(
+                RichText::new(i18n.t("mermaid.base_theme"))
+                    .size(12.0)
+                    .strong()
+                    .color(app_palette.ui.text_muted.to_color32()),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for &preset in MermaidThemePreset::ALL {
+                    let active = style.theme == preset;
+                    let (sw_bg, sw_accent) = preset.swatch_colors(app_palette);
+                    let fill = if active {
+                        app_palette.ui.selection_bg.to_color32()
+                    } else {
+                        app_palette.ui.bg_panel.to_color32()
+                    };
+                    let stroke = if active {
+                        Stroke::new(1.5, app_palette.ui.accent.to_color32())
+                    } else {
+                        Stroke::new(1.0, app_palette.ui.border.to_color32())
+                    };
+                    let label = i18n.t(preset.label_key());
+                    let btn = Button::new(
+                        RichText::new(format!("● {label}"))
+                            .size(12.5)
+                            .color(app_palette.ui.text_primary.to_color32()),
+                    )
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(6));
+                    let resp = ui.add(btn);
+                    // Paint miniature swatch over the leading bullet area for clarity
+                    let dot_center = pos2(resp.rect.left() + 11.0, resp.rect.center().y);
+                    ui.painter()
+                        .circle_filled(dot_center, 4.5, sw_bg.to_color32());
+                    ui.painter().circle_stroke(
+                        dot_center,
+                        4.5,
+                        Stroke::new(1.1, sw_accent.to_color32()),
+                    );
+                    if resp.clicked() {
+                        style.theme = preset;
+                        if !style.custom_enabled {
+                            style.seed_custom_from_preset(app_palette);
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // Enable custom styling + utility buttons
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(
+                        &mut style.custom_enabled,
+                        RichText::new(i18n.t("mermaid.enable_custom"))
+                            .size(13.0)
+                            .strong()
+                            .color(app_palette.ui.text_primary.to_color32()),
+                    )
+                    .changed()
+                    && style.custom_enabled
+                {
+                    // Keep user's existing custom colors when toggling back on.
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(i18n.t("mermaid.reset_style")).clicked() {
+                        style.custom_enabled = false;
+                        style.seed_custom_from_preset(app_palette);
+                    }
+                    if ui.button(i18n.t("mermaid.seed_from_theme")).clicked() {
+                        style.seed_custom_from_preset(app_palette);
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Custom variable pickers
+            ui.add_enabled_ui(style.custom_enabled, |ui| {
+                egui::Grid::new("mymd_mermaid_style_grid")
+                    .num_columns(2)
+                    .spacing(vec2(16.0, 8.0))
+                    .show(ui, |ui| {
+                        edit_rgb_color_row(
+                            ui,
+                            i18n.t("mermaid.primary_color"),
+                            &mut style.primary_color,
+                            app_palette,
+                        );
+                        ui.end_row();
+
+                        edit_rgb_color_row(
+                            ui,
+                            i18n.t("mermaid.border_color"),
+                            &mut style.primary_border_color,
+                            app_palette,
+                        );
+                        ui.end_row();
+
+                        edit_rgb_color_row(
+                            ui,
+                            i18n.t("mermaid.text_color"),
+                            &mut style.primary_text_color,
+                            app_palette,
+                        );
+                        ui.end_row();
+
+                        edit_rgb_color_row(
+                            ui,
+                            i18n.t("mermaid.line_color"),
+                            &mut style.line_color,
+                            app_palette,
+                        );
+                        ui.end_row();
+
+                        edit_rgb_color_row(
+                            ui,
+                            i18n.t("mermaid.secondary_color"),
+                            &mut style.secondary_color,
+                            app_palette,
+                        );
+                        ui.end_row();
+
+                        edit_rgb_color_row(
+                            ui,
+                            i18n.t("mermaid.edge_label_bg"),
+                            &mut style.edge_label_bg,
+                            app_palette,
+                        );
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new(i18n.t("mermaid.font_size"))
+                                .size(12.5)
+                                .color(app_palette.ui.text_primary.to_color32()),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut style.font_size, 10.0..=22.0)
+                                .step_by(1.0)
+                                .suffix(" px"),
+                        );
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(10.0);
+
+            // Directive preview
+            ui.label(
+                RichText::new(i18n.t("mermaid.init_preview"))
+                    .size(11.5)
+                    .strong()
+                    .color(app_palette.ui.text_muted.to_color32()),
+            );
+            ui.add_space(3.0);
+            let directive = style.to_init_directive(app_palette);
+            Frame::NONE
+                .fill(app_palette.preview.code_block_bg.to_color32())
+                .stroke(Stroke::new(1.0, app_palette.ui.border.to_color32()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(directive)
+                                .size(11.0)
+                                .monospace()
+                                .color(app_palette.ui.text_primary.to_color32()),
+                        )
+                        .wrap(),
+                    );
+                });
+
+            ui.add_space(14.0);
+
+            // Footer actions
+            ui.horizontal(|ui| {
+                let embed_btn = Button::new(
+                    RichText::new(i18n.t("mermaid.embed_init"))
+                        .color(app_palette.ui.accent_text.to_color32())
+                        .strong(),
+                )
+                .fill(app_palette.ui.accent.to_color32())
+                .corner_radius(CornerRadius::same(6));
+                if ui.add(embed_btn).clicked() {
+                    action = Some(MermaidStyleModalAction::EmbedInitDirective);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(i18n.t("about.close")).clicked() {
+                        action = Some(MermaidStyleModalAction::Close);
+                    }
+                });
+            });
+        });
+
+    if action.is_none() && resp.should_close() {
+        action = Some(MermaidStyleModalAction::Close);
+    }
+    action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preview::mermaid_templates::{
+        INITIAL_MERMAID_EXAMPLE, MERMAID_TEMPLATES, upsert_mermaid_init_directive,
+    };
     use crate::theme::ThemeRegistry;
 
     #[test]
@@ -2476,6 +2841,84 @@ mod tests {
     }
 
     #[test]
+    fn all_23_mermaid_templates_and_starter_compile_and_rasterize() {
+        assert_eq!(MERMAID_TEMPLATES.len(), 23);
+        let reg = ThemeRegistry::new_with_builtins();
+        let palette = reg.get("github-light");
+
+        let starter = compile_mermaid(INITIAL_MERMAID_EXAMPLE, palette)
+            .expect("starter example should compile");
+        assert!(starter.svg.contains("<svg"));
+        let starter_raster =
+            rasterize_svg(&starter.svg, 1.0).expect("starter example should rasterize");
+        assert!(starter_raster.image.width() > 10);
+
+        for tmpl in MERMAID_TEMPLATES {
+            let compiled = compile_mermaid(tmpl.source, palette)
+                .unwrap_or_else(|e| panic!("template '{}' failed to compile: {:?}", tmpl.id, e));
+            assert!(
+                compiled.svg.contains("<svg"),
+                "template '{}' missing <svg>",
+                tmpl.id
+            );
+            let raster = rasterize_svg(&compiled.svg, 1.0)
+                .unwrap_or_else(|e| panic!("template '{}' failed to rasterize: {e}", tmpl.id));
+            assert!(
+                raster.image.width() > 10 && raster.image.height() > 10,
+                "template '{}' produced empty raster",
+                tmpl.id
+            );
+        }
+    }
+
+    #[test]
+    fn mermaid_theme_presets_and_custom_styling_compile_distinctly() {
+        let reg = ThemeRegistry::new_with_builtins();
+        let palette = reg.get("github-light");
+        let src = "flowchart TD\n  A[Start] --> B[End]";
+
+        let mut svgs = HashSet::new();
+        for &preset in MermaidThemePreset::ALL {
+            let style = MermaidStyleConfig {
+                theme: preset,
+                ..MermaidStyleConfig::default()
+            };
+            let compiled = compile_mermaid_with_style(src, palette, Some(&style))
+                .unwrap_or_else(|e| panic!("preset {:?} failed: {:?}", preset, e));
+            assert!(compiled.svg.contains("<svg"));
+            svgs.insert(compiled.svg);
+        }
+        // Built-in themes should produce multiple distinct styled SVGs.
+        assert!(svgs.len() >= 5);
+
+        let mut custom = MermaidStyleConfig {
+            theme: MermaidThemePreset::Base,
+            custom_enabled: true,
+            primary_color: RgbColor::rgb(0x12, 0x34, 0x56),
+            primary_border_color: RgbColor::rgb(0xAB, 0xCD, 0xEF),
+            ..MermaidStyleConfig::default()
+        };
+        let compiled_custom = compile_mermaid_with_style(src, palette, Some(&custom))
+            .expect("custom style should compile");
+        assert!(compiled_custom.svg.contains("#123456"));
+        assert!(compiled_custom.svg.contains("#abcdef"));
+
+        // Directive roundtrip parses and compiles cleanly too.
+        let directive = custom.to_init_directive(palette);
+        let embedded = upsert_mermaid_init_directive(src, &directive);
+        let compiled_embedded =
+            compile_mermaid(&embedded, palette).expect("embedded init directive should compile");
+        assert!(compiled_embedded.svg.contains("#123456"));
+
+        // Replacing an existing init directive updates it without duplicating.
+        custom.primary_color = RgbColor::rgb(0x99, 0x88, 0x77);
+        let directive2 = custom.to_init_directive(palette);
+        let replaced = upsert_mermaid_init_directive(&embedded, &directive2);
+        assert_eq!(replaced.matches("%%{init:").count(), 1);
+        assert!(replaced.contains("#998877"));
+    }
+
+    #[test]
     fn invalid_mermaid_returns_structured_error_and_diagnostic() {
         let reg = ThemeRegistry::new_with_builtins();
         let palette = reg.get("one-dark");
@@ -2492,14 +2935,15 @@ mod tests {
     fn standalone_preview_preserves_last_valid_diagram_across_syntax_errors() {
         let reg = ThemeRegistry::new_with_builtins();
         let palette = reg.get("one-dark");
+        let style = MermaidStyleConfig::default();
         let mut preview = StandaloneMermaidPreview::new();
 
-        preview.ensure_compiled("flowchart LR\n  A --> B", 1, palette);
+        preview.ensure_compiled("flowchart LR\n  A --> B", 1, palette, &style);
         assert!(!preview.has_error());
         assert!(preview.current_svg().is_some());
 
         // Broken syntax during live editing preserves last valid SVG
-        preview.ensure_compiled("unknownHeader\n  broken", 2, palette);
+        preview.ensure_compiled("unknownHeader\n  broken", 2, palette, &style);
         assert!(preview.has_error());
         assert!(preview.current_svg().is_some());
     }
@@ -2508,6 +2952,7 @@ mod tests {
     fn async_standalone_render_completes_off_thread_without_blocking_ui() {
         let reg = ThemeRegistry::new_with_builtins();
         let palette = reg.get("one-dark");
+        let style = MermaidStyleConfig::default();
         let i18n = I18n::default();
         let ctx = egui::Context::default();
         let mut preview = StandaloneMermaidPreview::new();
@@ -2520,6 +2965,7 @@ mod tests {
                 1,
                 ViewMode::Split,
                 palette,
+                &style,
                 ZoomState::default(),
                 &i18n,
             );
@@ -2536,6 +2982,7 @@ mod tests {
                     1,
                     ViewMode::Split,
                     palette,
+                    &style,
                     ZoomState::default(),
                     &i18n,
                 );
