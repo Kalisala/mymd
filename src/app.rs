@@ -122,13 +122,23 @@ pub struct MyMdApp {
 
 impl MyMdApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+        let config = config::load_config();
+        let (locales, locale_warnings) = LocaleRegistry::load_default();
+        Self::new_with_startup(cc, initial_file, config, locales, locale_warnings)
+    }
+
+    pub fn new_with_startup(
+        cc: &eframe::CreationContext<'_>,
+        initial_file: Option<PathBuf>,
+        mut config: AppConfig,
+        locales: LocaleRegistry,
+        locale_warnings: Vec<String>,
+    ) -> Self {
         cc.egui_ctx
             .options_mut(|opts| opts.zoom_with_keyboard = false);
         cc.egui_ctx.add_plugin(PreviewSelectionTracker::default());
 
-        let mut config = config::load_config();
         let mut themes = ThemeRegistry::new_with_builtins();
-        let (locales, locale_warnings) = LocaleRegistry::load_default();
         let mut toasts = Vec::new();
         let mut next_toast_id = 1u64;
 
@@ -1570,7 +1580,6 @@ impl MyMdApp {
             self.active_palette.preview.bg.to_color32(),
         );
 
-        let preview_diff = self.current_preview_diff();
         let file_type = self.doc.file_type();
         if file_type == FileType::Mermaid {
             let mermaid_actions = Frame::new()
@@ -1597,6 +1606,8 @@ impl MyMdApp {
                 applied_pending: false,
             };
         }
+
+        let preview_diff = self.current_preview_diff();
         if file_type != FileType::Markdown {
             let structured_actions = if file_type.supports_preview() {
                 let mode = self.active_structured_mode(file_type);

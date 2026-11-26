@@ -17,7 +17,7 @@ license option (MIT or Apache-2.0).
   https://github.com/emilk/egui
 - image 0.25.10 — MIT OR Apache-2.0
   https://github.com/image-rs/image
-- mermaid-svg 0.7.0 — MIT
+- mermaid-svg 0.7.0 (vendored & patched in vendor/mermaid-svg) — MIT
   https://github.com/xmiksay/mermaid
 - pulldown-cmark 0.13.6 — MIT
   https://github.com/raphlinus/pulldown-cmark

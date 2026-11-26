@@ -19,13 +19,16 @@ fn load_app_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
     let startup_cfg = mymd::config::load_config();
-    let (startup_locales, _) = mymd::i18n::LocaleRegistry::load_default();
-    let startup_i18n = startup_locales.build_i18n(&startup_cfg.locale);
+    let (startup_locales, locale_warnings) = mymd::i18n::LocaleRegistry::load_default();
+    let startup_title = startup_locales
+        .build_i18n(&startup_cfg.locale)
+        .t("app.window_title")
+        .to_owned();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([720.0, 480.0])
-        .with_title(startup_i18n.t("app.window_title"))
+        .with_title(startup_title)
         .with_drag_and_drop(true);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
@@ -39,6 +42,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "MyMD",
         options,
-        Box::new(move |cc| Ok(Box::new(mymd::app::MyMdApp::new(cc, initial_file)))),
+        Box::new(move |cc| {
+            Ok(Box::new(mymd::app::MyMdApp::new_with_startup(
+                cc,
+                initial_file,
+                startup_cfg,
+                startup_locales,
+                locale_warnings,
+            )))
+        }),
     )
 }

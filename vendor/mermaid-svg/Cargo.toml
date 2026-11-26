@@ -1,0 +1,13 @@
+[package]
+edition = "2021"
+name = "mermaid-svg"
+version = "0.7.0"
+license = "MIT"
+description = "Vendored and patched mermaid-svg 0.7.0 for MyMD (pure Rust Mermaid SVG renderer)"
+
+[lib]
+name = "mermaid_svg"
+path = "src/lib.rs"
+
+[dependencies]
+thiserror = "2"

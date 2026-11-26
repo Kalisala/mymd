@@ -2,19 +2,21 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Button, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId,
     Frame, Id, Margin, Modal, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions,
-    Ui, Vec2, pos2, vec2,
+    Ui, Vec2, pos2,
 };
 use mermaid_svg::{Diagram, ParseError, Theme};
 use resvg::{tiny_skia, usvg};
 
 use crate::i18n::I18n;
 use crate::model::{
-    DataToolAction, PreviewAction, RgbColor, ThemeMode, ThemePalette, ViewMode, ZoomState,
+    PreviewAction, RgbColor, ThemeMode, ThemePalette, ViewMode, ZoomState,
 };
 use crate::preview::PreviewContextTarget;
 use crate::preview::renderer::RenderContext;
@@ -26,6 +28,124 @@ const MIN_CANVAS_ZOOM: f32 = 0.25;
 const MAX_CANVAS_ZOOM: f32 = 4.0;
 const INLINE_MAX_VIEWPORT_H: f32 = 540.0;
 const INLINE_MIN_VIEWPORT_H: f32 = 120.0;
+const EDIT_DEBOUNCE: Duration = Duration::from_millis(140);
+const ZOOM_DEBOUNCE: Duration = Duration::from_millis(100);
+
+static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_owner_id() -> u64 {
+    NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WorkerSlot {
+    Block(u64, usize),
+    Standalone(u64),
+    Modal(u64),
+}
+
+struct RenderedMermaidPayload {
+    svg: Arc<String>,
+    diagram_kind: &'static str,
+    natural_size: Vec2,
+    image: Result<ColorImage, String>,
+}
+
+struct RenderJob {
+    code_hash: u64,
+    theme_id: String,
+    scale_q: u16,
+    source: String,
+    palette: ThemePalette,
+    ctx: egui::Context,
+    reply: mpsc::Sender<RenderJobResult>,
+}
+
+struct RenderJobResult {
+    slot: WorkerSlot,
+    code_hash: u64,
+    theme_id: String,
+    scale_q: u16,
+    outcome: Result<RenderedMermaidPayload, MermaidError>,
+}
+
+struct MermaidWorker {
+    queue: Mutex<HashMap<WorkerSlot, RenderJob>>,
+    cvar: Condvar,
+}
+
+impl MermaidWorker {
+    fn global() -> &'static Arc<Self> {
+        static WORKER: OnceLock<Arc<MermaidWorker>> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let worker = Arc::new(MermaidWorker {
+                queue: Mutex::new(HashMap::new()),
+                cvar: Condvar::new(),
+            });
+            let bg = Arc::clone(&worker);
+            let _ = std::thread::Builder::new()
+                .name("mymd-mermaid-worker".to_owned())
+                .spawn(move || bg.run_loop());
+            worker
+        })
+    }
+
+    fn submit(&self, slot: WorkerSlot, job: RenderJob) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.insert(slot, job);
+            self.cvar.notify_one();
+        }
+    }
+
+    fn run_loop(&self) {
+        loop {
+            let (slot, job) = {
+                let mut q = match self.queue.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                while q.is_empty() {
+                    q = match self.cvar.wait(q) {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                }
+                let next_slot = *q.keys().next().expect("non-empty queue");
+                let job = q.remove(&next_slot).expect("slot exists");
+                (next_slot, job)
+            };
+
+            let render_scale = job.scale_q as f32 / 4.0;
+            let outcome = compile_mermaid(&job.source, &job.palette).map(|compiled| {
+                let svg = Arc::new(compiled.svg);
+                match rasterize_svg(&svg, render_scale) {
+                    Ok(raster) => RenderedMermaidPayload {
+                        svg,
+                        diagram_kind: compiled.diagram_kind,
+                        natural_size: raster.natural_size,
+                        image: Ok(raster.image),
+                    },
+                    Err(err) => RenderedMermaidPayload {
+                        svg,
+                        diagram_kind: compiled.diagram_kind,
+                        natural_size: compiled.natural_size,
+                        image: Err(err),
+                    },
+                }
+            });
+
+            let ctx = job.ctx;
+            let _ = job.reply.send(RenderJobResult {
+                slot,
+                code_hash: job.code_hash,
+                theme_id: job.theme_id,
+                scale_q: job.scale_q,
+                outcome,
+            });
+            ctx.request_repaint();
+        }
+    }
+}
 
 /// Returns `true` when a Markdown fenced code block info token denotes Mermaid.
 pub fn is_mermaid_lang(lang: Option<&str>) -> bool {
@@ -35,31 +155,122 @@ pub fn is_mermaid_lang(lang: Option<&str>) -> bool {
     })
 }
 
-fn shared_fontdb() -> &'static Arc<usvg::fontdb::Database> {
+fn configure_generic_families(db: &mut usvg::fontdb::Database) {
+    #[cfg(target_os = "windows")]
+    {
+        db.set_sans_serif_family("Segoe UI");
+        db.set_serif_family("Times New Roman");
+        db.set_monospace_family("Consolas");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        db.set_sans_serif_family("Helvetica Neue");
+        db.set_serif_family("Times New Roman");
+        db.set_monospace_family("Menlo");
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        db.set_sans_serif_family("DejaVu Sans");
+        db.set_serif_family("DejaVu Serif");
+        db.set_monospace_family("DejaVu Sans Mono");
+    }
+}
+
+fn load_core_system_fonts(db: &mut usvg::fontdb::Database) {
+    #[cfg(target_os = "windows")]
+    let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\segoeuii.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\consolab.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\times.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Times.ttc",
+    ];
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let candidates: &[&str] = &[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    ];
+
+    for path in candidates {
+        let _ = db.load_font_file(path);
+    }
+    if db.is_empty() {
+        db.load_system_fonts();
+    }
+    configure_generic_families(db);
+}
+
+fn load_extended_unicode_fonts(db: &mut usvg::fontdb::Database) {
+    #[cfg(target_os = "windows")]
+    let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\msjh.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\malgun.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    ];
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let candidates: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    ];
+
+    let before = db.len();
+    for path in candidates {
+        let _ = db.load_font_file(path);
+    }
+    if db.len() == before {
+        db.load_system_fonts();
+    }
+    configure_generic_families(db);
+}
+
+/// Fast font database loaded lazily with only core UI/monospace fonts (~2–5 ms vs 300+ ms for full scan).
+fn fast_fontdb() -> &'static Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        #[cfg(target_os = "windows")]
-        {
-            db.set_sans_serif_family("Segoe UI");
-            db.set_serif_family("Times New Roman");
-            db.set_monospace_family("Consolas");
-        }
-        #[cfg(target_os = "macos")]
-        {
-            db.set_sans_serif_family("Helvetica Neue");
-            db.set_serif_family("Times New Roman");
-            db.set_monospace_family("Menlo");
-        }
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        {
-            db.set_sans_serif_family("DejaVu Sans");
-            db.set_serif_family("DejaVu Serif");
-            db.set_monospace_family("DejaVu Sans Mono");
-        }
+        load_core_system_fonts(&mut db);
         Arc::new(db)
     })
+}
+
+/// Extended font database adding CJK/Unicode system fonts, initialized only when an SVG contains non-ASCII text.
+fn extended_fontdb() -> &'static Arc<usvg::fontdb::Database> {
+    static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        load_core_system_fonts(&mut db);
+        load_extended_unicode_fonts(&mut db);
+        Arc::new(db)
+    })
+}
+
+fn shared_fontdb_for_svg(svg: &str) -> &'static Arc<usvg::fontdb::Database> {
+    if svg.is_ascii() {
+        fast_fontdb()
+    } else {
+        extended_fontdb()
+    }
 }
 
 fn rgb_hex(c: RgbColor) -> String {
@@ -245,10 +456,20 @@ pub fn compile_mermaid(source: &str, palette: &ThemePalette) -> Result<CompiledM
         });
     }
 
-    let (diagram, _meta) = mermaid_svg::parse_with_meta(source).map_err(map_parse_error)?;
+    let (diagram, meta) = mermaid_svg::parse_with_meta(source).map_err(map_parse_error)?;
     let diagram_kind = diagram_kind_label(&diagram);
     let theme = mermaid_theme_for_palette(palette);
-    let svg = mermaid_svg::render_with(source, &theme).map_err(|err| match err {
+    let has_preamble_overrides = meta.theme.is_some()
+        || !meta.theme_variables.is_empty()
+        || meta.font_family.is_some()
+        || meta.font_size.is_some()
+        || meta.use_max_width.is_some();
+    let svg = if has_preamble_overrides {
+        mermaid_svg::render_with(source, &theme)
+    } else {
+        mermaid_svg::render_diagram_with(&diagram, &theme)
+    }
+    .map_err(|err| match err {
         mermaid_svg::RenderError::Parse(pe) => map_parse_error(pe),
         other => MermaidError {
             message: other.to_string(),
@@ -305,9 +526,9 @@ pub fn validate_mermaid(source: &str) -> Result<String, ParseDiagnostic> {
     }
 }
 
-fn make_usvg_options() -> usvg::Options<'static> {
+fn make_usvg_options(svg: &str) -> usvg::Options<'static> {
     let mut opts = usvg::Options::default();
-    opts.fontdb = Arc::clone(shared_fontdb());
+    opts.fontdb = Arc::clone(shared_fontdb_for_svg(svg));
     #[cfg(target_os = "windows")]
     {
         opts.font_family = "Segoe UI".to_owned();
@@ -323,13 +544,62 @@ fn make_usvg_options() -> usvg::Options<'static> {
     opts
 }
 
+fn extract_svg_attr<'a>(open_tag: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = open_tag.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0;
+    while i + name_bytes.len() + 2 < bytes.len() {
+        if &bytes[i..i + name_bytes.len()] == name_bytes
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && bytes[i + name_bytes.len()] == b'='
+        {
+            let quote = bytes[i + name_bytes.len() + 1];
+            if quote == b'"' || quote == b'\'' {
+                let start = i + name_bytes.len() + 2;
+                if let Some(rel_end) = open_tag[start..].find(quote as char) {
+                    return Some(&open_tag[start..start + rel_end]);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_svg_number(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim().trim_end_matches("px").trim();
+    if trimmed.ends_with('%') {
+        return None;
+    }
+    let val = trimmed.parse::<f32>().ok()?;
+    (val.is_finite() && val > 0.0).then_some(val)
+}
+
+/// Fast O(1) probe of `<svg width="..." height="..." viewBox="...">` without invoking `usvg`.
 fn probe_svg_size(svg: &str) -> Option<Vec2> {
-    let opts = make_usvg_options();
-    let tree = usvg::Tree::from_str(svg, &opts).ok()?;
-    let sz = tree.size();
-    let w = sz.width().max(1.0);
-    let h = sz.height().max(1.0);
-    Some(Vec2::new(w, h))
+    let start = svg.find("<svg")?;
+    let end = svg[start..].find('>')? + start;
+    let open_tag = &svg[start..end];
+
+    if let (Some(w), Some(h)) = (
+        extract_svg_attr(open_tag, "width").and_then(parse_svg_number),
+        extract_svg_attr(open_tag, "height").and_then(parse_svg_number),
+    ) {
+        return Some(Vec2::new(w.max(1.0), h.max(1.0)));
+    }
+
+    if let Some(vb) = extract_svg_attr(open_tag, "viewBox") {
+        let nums: Vec<f32> = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f32>().ok())
+            .collect();
+        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+            return Some(Vec2::new(nums[2].max(1.0), nums[3].max(1.0)));
+        }
+    }
+
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -340,7 +610,7 @@ pub struct RasterizedSvg {
 
 /// Rasterize an SVG string into a premultiplied RGBA `egui::ColorImage` at `scale`.
 pub fn rasterize_svg(svg: &str, scale: f32) -> Result<RasterizedSvg, String> {
-    let opts = make_usvg_options();
+    let opts = make_usvg_options(svg);
     let tree = usvg::Tree::from_str(svg, &opts).map_err(|e| format!("SVG parse error: {e}"))?;
     let sz = tree.size();
     let nat_w = sz.width().max(1.0);
@@ -379,7 +649,7 @@ fn quantize_scale(scale: f32) -> u16 {
 
 #[derive(Clone)]
 struct CachedMermaidAsset {
-    svg: String,
+    svg: Arc<String>,
     diagram_kind: &'static str,
     natural_size: Vec2,
     texture: Option<TextureHandle>,
@@ -413,13 +683,57 @@ impl Default for InlinePanZoom {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BlockDebounce {
+    code_hash: u64,
+    theme_id: String,
+    scale_q: u16,
+    ready_at: Instant,
+}
+
 /// Bounded cache and per-block UI state for embedded Mermaid blocks in Markdown preview.
-#[derive(Debug, Default)]
+///
+/// Compilation (`mermaid-svg`) and CPU rasterization (`resvg`) run asynchronously on a
+/// shared background worker with typing/zoom debouncing so the editor stays 60+ FPS.
 pub struct MermaidRenderCache {
+    owner_id: u64,
+    tx: mpsc::Sender<RenderJobResult>,
+    rx: mpsc::Receiver<RenderJobResult>,
     assets: HashMap<(u64, String), Result<CachedMermaidAsset, MermaidError>>,
     last_valid_by_block: HashMap<usize, CachedMermaidAsset>,
+    last_error_by_block: HashMap<usize, MermaidError>,
+    debounce_by_block: HashMap<usize, BlockDebounce>,
+    in_flight_by_block: HashMap<usize, (u64, String, u16)>,
     show_source_blocks: HashSet<usize>,
     inline_pan_zoom: HashMap<usize, InlinePanZoom>,
+}
+
+impl std::fmt::Debug for MermaidRenderCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MermaidRenderCache")
+            .field("owner_id", &self.owner_id)
+            .field("assets_len", &self.assets.len())
+            .field("last_valid_len", &self.last_valid_by_block.len())
+            .finish()
+    }
+}
+
+impl Default for MermaidRenderCache {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            owner_id: next_owner_id(),
+            tx,
+            rx,
+            assets: HashMap::new(),
+            last_valid_by_block: HashMap::new(),
+            last_error_by_block: HashMap::new(),
+            debounce_by_block: HashMap::new(),
+            in_flight_by_block: HashMap::new(),
+            show_source_blocks: HashSet::new(),
+            inline_pan_zoom: HashMap::new(),
+        }
+    }
 }
 
 impl MermaidRenderCache {
@@ -429,60 +743,180 @@ impl MermaidRenderCache {
 
     pub fn clear_block_states(&mut self) {
         self.last_valid_by_block.clear();
+        self.last_error_by_block.clear();
+        self.debounce_by_block.clear();
+        self.in_flight_by_block.clear();
         self.show_source_blocks.clear();
         self.inline_pan_zoom.clear();
     }
 
-    fn get_or_compile(
-        &mut self,
-        ctx: &egui::Context,
-        code: &str,
-        palette: &ThemePalette,
-        desired_scale: f32,
-    ) -> Result<&CachedMermaidAsset, MermaidError> {
-        let code_hash = hash_str(code);
-        let key = (code_hash, palette.id.clone());
-        let scale_q = quantize_scale(desired_scale);
+    fn poll_completed(&mut self, ctx: &egui::Context) -> Vec<usize> {
+        let mut updated_blocks = Vec::new();
+        while let Ok(res) = self.rx.try_recv() {
+            let WorkerSlot::Block(owner, block_idx) = res.slot else {
+                continue;
+            };
+            if owner != self.owner_id {
+                continue;
+            }
+            if self
+                .in_flight_by_block
+                .get(&block_idx)
+                .is_some_and(|(h, tid, sq)| {
+                    *h == res.code_hash && tid == &res.theme_id && *sq == res.scale_q
+                })
+            {
+                self.in_flight_by_block.remove(&block_idx);
+            }
 
-        if !self.assets.contains_key(&key) {
             if self.assets.len() >= MAX_CACHE_ENTRIES {
                 self.assets.clear();
             }
-            let compiled = compile_mermaid(code, palette).map(|c| CachedMermaidAsset {
-                svg: c.svg,
-                diagram_kind: c.diagram_kind,
-                natural_size: c.natural_size,
-                texture: None,
-                texture_scale_q: 0,
-                raster_error: None,
-            });
-            self.assets.insert(key.clone(), compiled);
+
+            let key = (res.code_hash, res.theme_id.clone());
+            match res.outcome {
+                Ok(payload) => {
+                    let (texture, raster_error) = match payload.image {
+                        Ok(img) => {
+                            let tex_name = format!(
+                                "mermaid_{:x}_{}_{}",
+                                res.code_hash, res.theme_id, res.scale_q
+                            );
+                            (
+                                Some(ctx.load_texture(tex_name, img, TextureOptions::LINEAR)),
+                                None,
+                            )
+                        }
+                        Err(e) => (None, Some(e)),
+                    };
+                    let asset = CachedMermaidAsset {
+                        svg: payload.svg,
+                        diagram_kind: payload.diagram_kind,
+                        natural_size: payload.natural_size,
+                        texture,
+                        texture_scale_q: res.scale_q,
+                        raster_error,
+                    };
+                    self.assets.insert(key, Ok(asset.clone()));
+                    self.last_valid_by_block.insert(block_idx, asset);
+                    self.last_error_by_block.remove(&block_idx);
+                }
+                Err(err) => {
+                    self.assets.insert(key, Err(err.clone()));
+                    self.last_error_by_block.insert(block_idx, err);
+                }
+            }
+            updated_blocks.push(block_idx);
+        }
+        updated_blocks
+    }
+
+    fn resolve_block(
+        &mut self,
+        ctx: &egui::Context,
+        block_idx: usize,
+        code: &str,
+        palette: &ThemePalette,
+        desired_scale: f32,
+    ) -> (Option<CachedMermaidAsset>, Option<MermaidError>, bool) {
+        let code_hash = hash_str(code);
+        let scale_q = quantize_scale(desired_scale);
+        let key = (code_hash, palette.id.clone());
+
+        // Fast path: already cached for this exact (code_hash, theme_id).
+        let mut need_reraster = false;
+        if let Some(entry) = self.assets.get(&key) {
+            match entry {
+                Ok(asset) => {
+                    let cloned = asset.clone();
+                    self.last_valid_by_block.insert(block_idx, cloned.clone());
+                    self.last_error_by_block.remove(&block_idx);
+                    if asset.texture.is_some() && asset.texture_scale_q >= scale_q {
+                        self.debounce_by_block.remove(&block_idx);
+                        return (Some(cloned), None, false);
+                    }
+                    need_reraster = true;
+                }
+                Err(err) => {
+                    let err_cloned = err.clone();
+                    self.last_error_by_block.insert(block_idx, err_cloned.clone());
+                    self.debounce_by_block.remove(&block_idx);
+                    let fallback = self.last_valid_by_block.get(&block_idx).cloned();
+                    return (fallback, Some(err_cloned), false);
+                }
+            }
         }
 
-        let entry = self.assets.get_mut(&key).expect("entry inserted above");
-        match entry {
-            Ok(asset) => {
-                if asset.texture.is_none() || asset.texture_scale_q < scale_q {
-                    let render_scale = scale_q as f32 / 4.0;
-                    match rasterize_svg(&asset.svg, render_scale) {
-                        Ok(raster) => {
-                            asset.natural_size = raster.natural_size;
-                            let tex_name = format!("mermaid_{code_hash:x}_{}_{scale_q}", palette.id);
-                            let handle =
-                                ctx.load_texture(tex_name, raster.image, TextureOptions::LINEAR);
-                            asset.texture = Some(handle);
-                            asset.texture_scale_q = scale_q;
-                            asset.raster_error = None;
-                        }
-                        Err(err) => {
-                            asset.raster_error = Some(err);
-                        }
+        // Schedule off-thread compile + rasterize with smart debounce.
+        let desired_job = (code_hash, palette.id.clone(), scale_q);
+        let already_in_flight = self
+            .in_flight_by_block
+            .get(&block_idx)
+            .is_some_and(|cur| *cur == desired_job);
+
+        if !already_in_flight {
+            let now = Instant::now();
+            let has_existing = self.last_valid_by_block.contains_key(&block_idx)
+                || self.last_error_by_block.contains_key(&block_idx);
+            let delay = if !has_existing {
+                Duration::ZERO
+            } else if need_reraster {
+                ZOOM_DEBOUNCE
+            } else {
+                EDIT_DEBOUNCE
+            };
+
+            let should_submit = if delay.is_zero() {
+                self.debounce_by_block.remove(&block_idx);
+                true
+            } else {
+                let entry = self.debounce_by_block.entry(block_idx).or_insert_with(|| {
+                    BlockDebounce {
+                        code_hash,
+                        theme_id: palette.id.clone(),
+                        scale_q,
+                        ready_at: now + delay,
                     }
+                });
+                if entry.code_hash != code_hash
+                    || entry.theme_id != palette.id
+                    || entry.scale_q != scale_q
+                {
+                    let theme_only = entry.code_hash == code_hash && entry.theme_id != palette.id;
+                    entry.code_hash = code_hash;
+                    entry.theme_id = palette.id.clone();
+                    entry.scale_q = scale_q;
+                    entry.ready_at = if theme_only { now } else { now + delay };
                 }
-                Ok(asset)
+                if now >= entry.ready_at {
+                    self.debounce_by_block.remove(&block_idx);
+                    true
+                } else {
+                    ctx.request_repaint_after(entry.ready_at.saturating_duration_since(now));
+                    false
+                }
+            };
+
+            if should_submit {
+                self.in_flight_by_block.insert(block_idx, desired_job);
+                MermaidWorker::global().submit(
+                    WorkerSlot::Block(self.owner_id, block_idx),
+                    RenderJob {
+                        code_hash,
+                        theme_id: palette.id.clone(),
+                        scale_q,
+                        source: code.to_owned(),
+                        palette: palette.clone(),
+                        ctx: ctx.clone(),
+                        reply: self.tx.clone(),
+                    },
+                );
             }
-            Err(err) => Err(err.clone()),
         }
+
+        let fallback = self.last_valid_by_block.get(&block_idx).cloned();
+        let err = self.last_error_by_block.get(&block_idx).cloned();
+        (fallback, err, true)
     }
 }
 
@@ -493,6 +927,12 @@ pub(crate) fn render_mermaid_block(
     code: &str,
     ctx: &mut RenderContext<'_>,
 ) {
+    for finished_idx in ctx.mermaid.poll_completed(ui.ctx()) {
+        if let Some(slot) = ctx.block_heights.get_mut(finished_idx) {
+            *slot = None;
+        }
+    }
+
     let bg = ctx.palette.preview.code_block_bg.to_color32();
     let border = ctx.palette.preview.code_block_border.to_color32();
     let radius = ctx.zoom.scaled(6.0).round() as u8;
@@ -510,22 +950,9 @@ pub(crate) fn render_mermaid_block(
     let ppp = ui.ctx().pixels_per_point();
     let desired_raster_scale = (ppp * ctx.zoom.factor * view_state.zoom.max(1.0)).clamp(1.0, 3.5);
 
-    // Compile/rasterize (or fetch from cache)
-    let compile_res = ctx
-        .mermaid
-        .get_or_compile(ui.ctx(), code, ctx.palette, desired_raster_scale)
-        .cloned();
-
-    let (active_asset, active_error) = match compile_res {
-        Ok(asset) => {
-            ctx.mermaid.last_valid_by_block.insert(block_idx, asset.clone());
-            (Some(asset), None)
-        }
-        Err(err) => {
-            let fallback = ctx.mermaid.last_valid_by_block.get(&block_idx).cloned();
-            (fallback, Some(err))
-        }
-    };
+    let (active_asset, active_error, is_pending) =
+        ctx.mermaid
+            .resolve_block(ui.ctx(), block_idx, code, ctx.palette, desired_raster_scale);
 
     let mut toggle_source = false;
     let mut new_view_state = view_state;
@@ -594,7 +1021,7 @@ pub(crate) fn render_mermaid_block(
                         );
                         if export_btn.clicked() {
                             ctx.actions.push(PreviewAction::ExportMermaidSvg {
-                                svg: asset.svg.clone(),
+                                svg: (*asset.svg).clone(),
                                 suggested_name: format!(
                                     "mermaid-{}.svg",
                                     asset.diagram_kind.to_ascii_lowercase().replace(' ', "-")
@@ -707,7 +1134,7 @@ pub(crate) fn render_mermaid_block(
                 ui.add_space(ctx.zoom.scaled(6.0));
             }
 
-            if showing_source || active_asset.is_none() {
+            if showing_source || (active_asset.is_none() && !is_pending) {
                 render_mermaid_source_view(ui, block_idx, code, ctx);
             } else if let Some(asset) = &active_asset {
                 if let Some(tex) = &asset.texture {
@@ -759,6 +1186,22 @@ pub(crate) fn render_mermaid_block(
                     );
                     render_mermaid_source_view(ui, block_idx, code, ctx);
                 }
+            } else {
+                // First render still running off-thread: show a lightweight placeholder
+                let avail_w = ui.available_width().max(120.0);
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(avail_w, ctx.zoom.scaled(INLINE_MIN_VIEWPORT_H)),
+                    Sense::hover(),
+                );
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, CornerRadius::same(4), ctx.palette.preview.bg.to_color32());
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "…",
+                    FontId::proportional(scaled_font(ctx.zoom, 16.0)),
+                    ctx.palette.ui.text_muted.to_color32(),
+                );
             }
         });
 
@@ -834,48 +1277,57 @@ fn render_mermaid_source_view(
     ctx: &mut RenderContext<'_>,
 ) {
     let code_font = FontId::monospace(scaled_font(ctx.zoom, 14.0));
-    let highlighted =
-        ctx.syntax
-            .highlight_lines_with_palette(code, Some("mermaid"), ctx.palette);
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    for (line_idx, spans) in highlighted.iter().enumerate() {
-        if line_idx > 0 {
-            job.append(
-                "\n",
-                0.0,
-                egui::text::TextFormat {
-                    font_id: code_font.clone(),
-                    color: ctx.palette.preview.text.to_color32(),
-                    ..Default::default()
-                },
-            );
-        }
-        if spans.is_empty() {
-            job.append(
-                " ",
-                0.0,
-                egui::text::TextFormat {
-                    font_id: code_font.clone(),
-                    color: ctx.palette.preview.text.to_color32(),
-                    ..Default::default()
-                },
-            );
-        } else {
-            for (color, text) in spans {
+    let mut hasher = DefaultHasher::new();
+    (0x4D4D_u64, block_idx, code).hash(&mut hasher);
+    let cache_key = hasher.finish();
+
+    let galley = if let Some(cached_job) = ctx.block_jobs.get(&cache_key) {
+        ui.fonts_mut(|f| f.layout_job(cached_job.clone()))
+    } else {
+        let highlighted =
+            ctx.syntax
+                .highlight_lines_with_palette(code, Some("mermaid"), ctx.palette);
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        for (line_idx, spans) in highlighted.iter().enumerate() {
+            if line_idx > 0 {
                 job.append(
-                    text,
+                    "\n",
                     0.0,
                     egui::text::TextFormat {
                         font_id: code_font.clone(),
-                        color: *color,
+                        color: ctx.palette.preview.text.to_color32(),
                         ..Default::default()
                     },
                 );
             }
+            if spans.is_empty() {
+                job.append(
+                    " ",
+                    0.0,
+                    egui::text::TextFormat {
+                        font_id: code_font.clone(),
+                        color: ctx.palette.preview.text.to_color32(),
+                        ..Default::default()
+                    },
+                );
+            } else {
+                for (color, text) in spans {
+                    job.append(
+                        text,
+                        0.0,
+                        egui::text::TextFormat {
+                            font_id: code_font.clone(),
+                            color: *color,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
         }
-    }
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
+        ctx.block_jobs.insert(cache_key, job.clone());
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
     egui::ScrollArea::horizontal()
         .id_salt(("mymd_mermaid_src_scroll", block_idx))
         .show(ui, |ui| {
@@ -931,12 +1383,12 @@ fn paint_dot_grid(
     scale: f32,
     border_color: Color32,
 ) {
-    let spacing = (24.0 * scale).clamp(12.0, 48.0);
+    let spacing = (28.0 * scale).clamp(24.0, 56.0);
     let dot_color = Color32::from_rgba_unmultiplied(
         border_color.r(),
         border_color.g(),
         border_color.b(),
-        70,
+        65,
     );
     let origin = rect.center() + pan;
     let start_x = rect.left() + (origin.x - rect.left()).rem_euclid(spacing);
@@ -967,13 +1419,50 @@ pub enum StandaloneMermaidAction {
 }
 
 /// Interactive preview cache & pan/zoom canvas for standalone `.mmd` / `.mermaid` files.
-#[derive(Debug, Default)]
+///
+/// Live edits and zoom re-rasterization run asynchronously off the UI thread with
+/// debouncing so editing stays smooth at 60+ FPS even on large diagrams.
 pub struct StandaloneMermaidPreview {
+    owner_id: u64,
+    tx: mpsc::Sender<RenderJobResult>,
+    rx: mpsc::Receiver<RenderJobResult>,
     cache_key: Option<(u64, String)>,
+    rendered_key: Option<(u64, String, u16)>,
+    in_flight_key: Option<(u64, String, u16)>,
+    debounce: Option<BlockDebounce>,
     last_valid: Option<CachedMermaidAsset>,
     last_error: Option<MermaidError>,
     canvas: MermaidCanvasState,
     status_text: Option<String>,
+}
+
+impl std::fmt::Debug for StandaloneMermaidPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandaloneMermaidPreview")
+            .field("owner_id", &self.owner_id)
+            .field("has_valid", &self.last_valid.is_some())
+            .field("has_error", &self.last_error.is_some())
+            .finish()
+    }
+}
+
+impl Default for StandaloneMermaidPreview {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            owner_id: next_owner_id(),
+            tx,
+            rx,
+            cache_key: None,
+            rendered_key: None,
+            in_flight_key: None,
+            debounce: None,
+            last_valid: None,
+            last_error: None,
+            canvas: MermaidCanvasState::default(),
+            status_text: None,
+        }
+    }
 }
 
 impl StandaloneMermaidPreview {
@@ -982,7 +1471,14 @@ impl StandaloneMermaidPreview {
     }
 
     pub fn reset(&mut self) {
+        self.owner_id = next_owner_id();
+        let (tx, rx) = mpsc::channel();
+        self.tx = tx;
+        self.rx = rx;
         self.cache_key = None;
+        self.rendered_key = None;
+        self.in_flight_key = None;
+        self.debounce = None;
         self.last_valid = None;
         self.last_error = None;
         self.canvas = MermaidCanvasState::default();
@@ -1019,7 +1515,7 @@ impl StandaloneMermaidPreview {
                     compiled.natural_size.y.round() as u32
                 ));
                 self.last_valid = Some(CachedMermaidAsset {
-                    svg: compiled.svg,
+                    svg: Arc::new(compiled.svg),
                     diagram_kind: compiled.diagram_kind,
                     natural_size: compiled.natural_size,
                     texture: None,
@@ -1040,6 +1536,156 @@ impl StandaloneMermaidPreview {
         }
     }
 
+    fn poll_completed(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.rx.try_recv() {
+            if res.slot != WorkerSlot::Standalone(self.owner_id) {
+                continue;
+            }
+            let finished_key = (res.code_hash, res.theme_id.clone(), res.scale_q);
+            if self.in_flight_key.as_ref() == Some(&finished_key) {
+                self.in_flight_key = None;
+            }
+            self.rendered_key = Some(finished_key);
+
+            let had_prev = self.last_valid.is_some();
+            match res.outcome {
+                Ok(payload) => {
+                    self.status_text = Some(format!(
+                        "{} · {}×{}",
+                        payload.diagram_kind,
+                        payload.natural_size.x.round() as u32,
+                        payload.natural_size.y.round() as u32
+                    ));
+                    let (texture, raster_error) = match payload.image {
+                        Ok(img) => {
+                            let tex_name = format!(
+                                "mermaid_standalone_{:x}_{}_{}",
+                                res.code_hash, res.theme_id, res.scale_q
+                            );
+                            (
+                                Some(ctx.load_texture(tex_name, img, TextureOptions::LINEAR)),
+                                None,
+                            )
+                        }
+                        Err(e) => (None, Some(e)),
+                    };
+                    self.last_valid = Some(CachedMermaidAsset {
+                        svg: payload.svg,
+                        diagram_kind: payload.diagram_kind,
+                        natural_size: payload.natural_size,
+                        texture,
+                        texture_scale_q: res.scale_q,
+                        raster_error,
+                    });
+                    self.last_error = None;
+                    if !had_prev {
+                        self.canvas.pending_fit = true;
+                    }
+                }
+                Err(err) => {
+                    self.last_error = Some(err);
+                    if !had_prev {
+                        self.status_text = Some("Mermaid syntax error".to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    fn schedule_async_render(
+        &mut self,
+        ctx: &egui::Context,
+        source: &str,
+        revision: u64,
+        palette: &ThemePalette,
+        target_scale_q: u16,
+    ) {
+        let code_hash = hash_str(source);
+        let needs_compile = self
+            .rendered_key
+            .as_ref()
+            .is_none_or(|(h, tid, _)| *h != code_hash || tid != &palette.id);
+        let needs_reraster = !needs_compile
+            && self.last_valid.as_ref().is_some_and(|a| {
+                a.texture.is_none() || a.texture_scale_q < target_scale_q
+            });
+
+        if !needs_compile && !needs_reraster {
+            self.debounce = None;
+            self.cache_key = Some((revision, palette.id.clone()));
+            return;
+        }
+
+        let desired = (code_hash, palette.id.clone(), target_scale_q);
+        if self.in_flight_key.as_ref() == Some(&desired) {
+            return;
+        }
+
+        let now = Instant::now();
+        let has_no_texture = self
+            .last_valid
+            .as_ref()
+            .is_none_or(|a| a.texture.is_none());
+        let is_first = has_no_texture && self.last_error.is_none();
+        let theme_changed_only = self
+            .rendered_key
+            .as_ref()
+            .is_some_and(|(h, tid, _)| *h == code_hash && tid != &palette.id);
+
+        let delay = if is_first || theme_changed_only {
+            Duration::ZERO
+        } else if needs_reraster {
+            ZOOM_DEBOUNCE
+        } else {
+            EDIT_DEBOUNCE
+        };
+
+        let should_submit = if delay.is_zero() {
+            self.debounce = None;
+            true
+        } else {
+            let entry = self.debounce.get_or_insert_with(|| BlockDebounce {
+                code_hash,
+                theme_id: palette.id.clone(),
+                scale_q: target_scale_q,
+                ready_at: now + delay,
+            });
+            if entry.code_hash != code_hash
+                || entry.theme_id != palette.id
+                || entry.scale_q != target_scale_q
+            {
+                entry.code_hash = code_hash;
+                entry.theme_id = palette.id.clone();
+                entry.scale_q = target_scale_q;
+                entry.ready_at = now + delay;
+            }
+            if now >= entry.ready_at {
+                self.debounce = None;
+                true
+            } else {
+                ctx.request_repaint_after(entry.ready_at.saturating_duration_since(now));
+                false
+            }
+        };
+
+        if should_submit {
+            self.cache_key = Some((revision, palette.id.clone()));
+            self.in_flight_key = Some(desired);
+            MermaidWorker::global().submit(
+                WorkerSlot::Standalone(self.owner_id),
+                RenderJob {
+                    code_hash,
+                    theme_id: palette.id.clone(),
+                    scale_q: target_scale_q,
+                    source: source.to_owned(),
+                    palette: palette.clone(),
+                    ctx: ctx.clone(),
+                    reply: self.tx.clone(),
+                },
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -1052,7 +1698,12 @@ impl StandaloneMermaidPreview {
         i18n: &I18n,
     ) -> Vec<StandaloneMermaidAction> {
         let mut actions = Vec::new();
-        self.ensure_compiled(source, revision, palette);
+        self.poll_completed(ui.ctx());
+
+        let ppp = ui.ctx().pixels_per_point();
+        let eff_scale = self.canvas.canvas_zoom * zoom.factor;
+        let target_scale_q = quantize_scale((ppp * eff_scale).clamp(1.0, 3.5));
+        self.schedule_async_render(ui.ctx(), source, revision, palette, target_scale_q);
 
         // Diagnostic error banner with Jump-to-line button (keeps last valid diagram visible below).
         if let Some(err) = &self.last_error {
@@ -1101,7 +1752,7 @@ impl StandaloneMermaidPreview {
             ui.add_space(zoom.scaled(6.0).round());
         }
 
-        let Some(asset) = self.last_valid.as_mut() else {
+        let Some(asset) = self.last_valid.as_ref() else {
             let avail = ui.available_size().max(Vec2::new(120.0, 80.0));
             let resp = ui
                 .allocate_ui(avail, |ui| {
@@ -1157,40 +1808,17 @@ impl StandaloneMermaidPreview {
             return actions;
         };
 
+        let nat_size = asset.natural_size;
+        let hud_svg = Arc::clone(&asset.svg);
+        let hud_kind = asset.diagram_kind;
+        let tex_id = asset.texture.as_ref().map(TextureHandle::id);
+
         let avail = ui.available_size().max(Vec2::new(100.0, 100.0));
         let (canvas_rect, canvas_resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
 
         if self.canvas.pending_fit {
-            self.canvas
-                .fit_to_rect(canvas_rect, asset.natural_size, zoom.factor);
+            self.canvas.fit_to_rect(canvas_rect, nat_size, zoom.factor);
             self.canvas.pending_fit = false;
-        }
-
-        // Rasterize texture at crisp resolution for current zoom * DPI.
-        let ppp = ui.ctx().pixels_per_point();
-        let eff_scale = self.canvas.canvas_zoom * zoom.factor;
-        let target_scale_q = quantize_scale((ppp * eff_scale).clamp(1.0, 3.5));
-        if asset.texture.is_none() || asset.texture_scale_q < target_scale_q {
-            let r_scale = target_scale_q as f32 / 4.0;
-            match rasterize_svg(&asset.svg, r_scale) {
-                Ok(raster) => {
-                    asset.natural_size = raster.natural_size;
-                    let tex_name = format!(
-                        "mermaid_standalone_{revision}_{}_{target_scale_q}",
-                        palette.id
-                    );
-                    asset.texture = Some(ui.ctx().load_texture(
-                        tex_name,
-                        raster.image,
-                        TextureOptions::LINEAR,
-                    ));
-                    asset.texture_scale_q = target_scale_q;
-                    asset.raster_error = None;
-                }
-                Err(err) => {
-                    asset.raster_error = Some(err);
-                }
-            }
         }
 
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
@@ -1227,11 +1855,11 @@ impl StandaloneMermaidPreview {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
             if canvas_resp.double_clicked() {
-                self.canvas
-                    .fit_to_rect(canvas_rect, asset.natural_size, zoom.factor);
+                self.canvas.fit_to_rect(canvas_rect, nat_size, zoom.factor);
             }
         }
 
+        let eff_scale = self.canvas.canvas_zoom * zoom.factor;
         // Paint canvas background, dot grid, and diagram texture
         {
             let painter = ui.painter_at(canvas_rect);
@@ -1244,11 +1872,11 @@ impl StandaloneMermaidPreview {
                 palette.ui.border.to_color32(),
             );
 
-            if let Some(tex) = &asset.texture {
-                let draw_size = asset.natural_size * eff_scale;
+            if let Some(tid) = tex_id {
+                let draw_size = nat_size * eff_scale;
                 let img_rect = Rect::from_center_size(canvas_rect.center() + self.canvas.pan, draw_size);
                 painter.image(
-                    tex.id(),
+                    tid,
                     img_rect,
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     Color32::WHITE,
@@ -1257,9 +1885,6 @@ impl StandaloneMermaidPreview {
         }
 
         // Floating HUD in bottom-right corner
-        let hud_svg = asset.svg.clone();
-        let hud_kind = asset.diagram_kind;
-        let nat_size = asset.natural_size;
         let mut hud_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("mymd_mermaid_standalone_hud")
@@ -1288,7 +1913,7 @@ impl StandaloneMermaidPreview {
                     .clicked()
                 {
                     actions.push(StandaloneMermaidAction::ExportSvg {
-                        svg: hud_svg.clone(),
+                        svg: (*hud_svg).clone(),
                         suggested_name: format!(
                             "mermaid-{}.svg",
                             hud_kind.to_ascii_lowercase().replace(' ', "-")
@@ -1464,25 +2089,86 @@ pub enum ExpandedMermaidModalAction {
 }
 
 /// Full-viewport interactive pan/zoom modal opened from an embedded Markdown Mermaid block.
-#[derive(Debug)]
 pub struct ExpandedMermaidModal {
     pub title: String,
     pub code: String,
+    owner_id: u64,
+    tx: mpsc::Sender<RenderJobResult>,
+    rx: mpsc::Receiver<RenderJobResult>,
     theme_id: String,
+    in_flight_key: Option<(u64, String, u16)>,
+    debounce: Option<BlockDebounce>,
     asset: Option<CachedMermaidAsset>,
     error: Option<MermaidError>,
     canvas: MermaidCanvasState,
 }
 
+impl std::fmt::Debug for ExpandedMermaidModal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpandedMermaidModal")
+            .field("title", &self.title)
+            .field("theme_id", &self.theme_id)
+            .finish()
+    }
+}
+
 impl ExpandedMermaidModal {
     pub fn new(title: String, code: String) -> Self {
+        let (tx, rx) = mpsc::channel();
         Self {
             title,
             code,
+            owner_id: next_owner_id(),
+            tx,
+            rx,
             theme_id: String::new(),
+            in_flight_key: None,
+            debounce: None,
             asset: None,
             error: None,
             canvas: MermaidCanvasState::default(),
+        }
+    }
+
+    fn poll_completed(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.rx.try_recv() {
+            if res.slot != WorkerSlot::Modal(self.owner_id) {
+                continue;
+            }
+            let finished = (res.code_hash, res.theme_id.clone(), res.scale_q);
+            if self.in_flight_key.as_ref() == Some(&finished) {
+                self.in_flight_key = None;
+            }
+            match res.outcome {
+                Ok(payload) => {
+                    let (texture, raster_error) = match payload.image {
+                        Ok(img) => {
+                            let tex_name = format!(
+                                "mermaid_modal_{:x}_{}_{}",
+                                res.code_hash, res.theme_id, res.scale_q
+                            );
+                            (
+                                Some(ctx.load_texture(tex_name, img, TextureOptions::LINEAR)),
+                                None,
+                            )
+                        }
+                        Err(e) => (None, Some(e)),
+                    };
+                    self.asset = Some(CachedMermaidAsset {
+                        svg: payload.svg,
+                        diagram_kind: payload.diagram_kind,
+                        natural_size: payload.natural_size,
+                        texture,
+                        texture_scale_q: res.scale_q,
+                        raster_error,
+                    });
+                    self.error = None;
+                }
+                Err(e) => {
+                    self.asset = None;
+                    self.error = Some(e);
+                }
+            }
         }
     }
 
@@ -1492,23 +2178,62 @@ impl ExpandedMermaidModal {
         palette: &ThemePalette,
         i18n: &I18n,
     ) -> Option<ExpandedMermaidModalAction> {
-        if self.theme_id != palette.id {
-            self.theme_id = palette.id.clone();
-            match compile_mermaid(&self.code, palette) {
-                Ok(c) => {
-                    self.asset = Some(CachedMermaidAsset {
-                        svg: c.svg,
-                        diagram_kind: c.diagram_kind,
-                        natural_size: c.natural_size,
-                        texture: None,
-                        texture_scale_q: 0,
-                        raster_error: None,
+        self.poll_completed(ctx);
+
+        let code_hash = hash_str(&self.code);
+        let ppp = ctx.pixels_per_point();
+        let target_q = quantize_scale((ppp * self.canvas.canvas_zoom).clamp(1.0, 3.5));
+        let theme_changed = self.theme_id != palette.id;
+        let needs_work = theme_changed
+            || (self.asset.is_none() && self.error.is_none())
+            || self
+                .asset
+                .as_ref()
+                .is_some_and(|a| a.texture.is_none() || a.texture_scale_q < target_q);
+
+        if needs_work {
+            let desired = (code_hash, palette.id.clone(), target_q);
+            if self.in_flight_key.as_ref() != Some(&desired) {
+                let immediate = theme_changed || self.asset.is_none();
+                let now = Instant::now();
+                let should_submit = if immediate {
+                    self.debounce = None;
+                    true
+                } else {
+                    let entry = self.debounce.get_or_insert_with(|| BlockDebounce {
+                        code_hash,
+                        theme_id: palette.id.clone(),
+                        scale_q: target_q,
+                        ready_at: now + ZOOM_DEBOUNCE,
                     });
-                    self.error = None;
-                }
-                Err(e) => {
-                    self.asset = None;
-                    self.error = Some(e);
+                    if entry.scale_q != target_q || entry.theme_id != palette.id {
+                        entry.scale_q = target_q;
+                        entry.theme_id = palette.id.clone();
+                        entry.ready_at = now + ZOOM_DEBOUNCE;
+                    }
+                    if now >= entry.ready_at {
+                        self.debounce = None;
+                        true
+                    } else {
+                        ctx.request_repaint_after(entry.ready_at.saturating_duration_since(now));
+                        false
+                    }
+                };
+                if should_submit {
+                    self.theme_id = palette.id.clone();
+                    self.in_flight_key = Some(desired);
+                    MermaidWorker::global().submit(
+                        WorkerSlot::Modal(self.owner_id),
+                        RenderJob {
+                            code_hash,
+                            theme_id: palette.id.clone(),
+                            scale_q: target_q,
+                            source: self.code.clone(),
+                            palette: palette.clone(),
+                            ctx: ctx.clone(),
+                            reply: self.tx.clone(),
+                        },
+                    );
                 }
             }
         }
@@ -1548,7 +2273,8 @@ impl ExpandedMermaidModal {
                         }
                         if let Some(asset) = &self.asset {
                             if ui.button(i18n.t("mermaid.copy_svg")).clicked() {
-                                action = Some(ExpandedMermaidModalAction::CopySvg(asset.svg.clone()));
+                                action =
+                                    Some(ExpandedMermaidModalAction::CopySvg((*asset.svg).clone()));
                             }
                             if ui
                                 .add(
@@ -1562,7 +2288,7 @@ impl ExpandedMermaidModal {
                                 .clicked()
                             {
                                 action = Some(ExpandedMermaidModalAction::ExportSvg {
-                                    svg: asset.svg.clone(),
+                                    svg: (*asset.svg).clone(),
                                     suggested_name: format!(
                                         "mermaid-{}.svg",
                                         asset.diagram_kind.to_ascii_lowercase().replace(' ', "-")
@@ -1580,31 +2306,27 @@ impl ExpandedMermaidModal {
                     return;
                 }
 
-                let Some(asset) = self.asset.as_mut() else {
+                let Some(asset) = self.asset.as_ref() else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("…")
+                                .size(18.0)
+                                .color(palette.ui.text_muted.to_color32()),
+                        );
+                    });
                     return;
                 };
+
+                let nat_size = asset.natural_size;
+                let tex_id = asset.texture.as_ref().map(TextureHandle::id);
 
                 let canvas_avail = ui.available_size().max(Vec2::new(200.0, 160.0));
                 let (canvas_rect, canvas_resp) =
                     ui.allocate_exact_size(canvas_avail, Sense::click_and_drag());
 
                 if self.canvas.pending_fit {
-                    self.canvas.fit_to_rect(canvas_rect, asset.natural_size, 1.0);
+                    self.canvas.fit_to_rect(canvas_rect, nat_size, 1.0);
                     self.canvas.pending_fit = false;
-                }
-
-                let ppp = ui.ctx().pixels_per_point();
-                let target_q = quantize_scale((ppp * self.canvas.canvas_zoom).clamp(1.0, 3.5));
-                if asset.texture.is_none() || asset.texture_scale_q < target_q {
-                    if let Ok(raster) = rasterize_svg(&asset.svg, target_q as f32 / 4.0) {
-                        asset.natural_size = raster.natural_size;
-                        asset.texture = Some(ui.ctx().load_texture(
-                            format!("mermaid_modal_{}_{target_q}", palette.id),
-                            raster.image,
-                            TextureOptions::LINEAR,
-                        ));
-                        asset.texture_scale_q = target_q;
-                    }
                 }
 
                 let pointer_pos = ui.input(|i| i.pointer.hover_pos());
@@ -1627,7 +2349,7 @@ impl ExpandedMermaidModal {
                     ui.ctx().set_cursor_icon(CursorIcon::Grab);
                 }
                 if canvas_resp.double_clicked() {
-                    self.canvas.fit_to_rect(canvas_rect, asset.natural_size, 1.0);
+                    self.canvas.fit_to_rect(canvas_rect, nat_size, 1.0);
                 }
 
                 {
@@ -1644,14 +2366,14 @@ impl ExpandedMermaidModal {
                         self.canvas.canvas_zoom,
                         palette.ui.border.to_color32(),
                     );
-                    if let Some(tex) = &asset.texture {
-                        let draw_size = asset.natural_size * self.canvas.canvas_zoom;
+                    if let Some(tid) = tex_id {
+                        let draw_size = nat_size * self.canvas.canvas_zoom;
                         let img_rect = Rect::from_center_size(
                             canvas_rect.center() + self.canvas.pan,
                             draw_size,
                         );
                         painter.image(
-                            tex.id(),
+                            tid,
                             img_rect,
                             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                             Color32::WHITE,
@@ -1660,7 +2382,6 @@ impl ExpandedMermaidModal {
                 }
 
                 // Bottom-right zoom HUD inside modal
-                let nat_size = asset.natural_size;
                 let mut hud_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt("mymd_mermaid_modal_hud")
@@ -1781,5 +2502,63 @@ mod tests {
         preview.ensure_compiled("unknownHeader\n  broken", 2, palette);
         assert!(preview.has_error());
         assert!(preview.current_svg().is_some());
+    }
+
+    #[test]
+    fn async_standalone_render_completes_off_thread_without_blocking_ui() {
+        let reg = ThemeRegistry::new_with_builtins();
+        let palette = reg.get("one-dark");
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut preview = StandaloneMermaidPreview::new();
+
+        // First render dispatches immediately to background worker and returns without blocking.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            preview.render(
+                ui,
+                "flowchart LR\n  A[Edit] --> B[Preview]",
+                1,
+                ViewMode::Split,
+                palette,
+                ZoomState::default(),
+                &i18n,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Wait briefly for the background worker to finish compiling + rasterizing.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                preview.render(
+                    ui,
+                    "flowchart LR\n  A[Edit] --> B[Preview]",
+                    1,
+                    ViewMode::Split,
+                    palette,
+                    ZoomState::default(),
+                    &i18n,
+                );
+            });
+            out2.textures_delta.clear();
+            if preview
+                .last_valid
+                .as_ref()
+                .is_some_and(|a| a.texture.is_some())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!preview.has_error());
+        assert!(preview.current_svg().is_some());
+        assert!(
+            preview
+                .last_valid
+                .as_ref()
+                .is_some_and(|a| a.texture.is_some()),
+            "expected background worker to deliver rasterized texture"
+        );
     }
 }
