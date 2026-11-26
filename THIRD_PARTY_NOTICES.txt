@@ -17,8 +17,12 @@ license option (MIT or Apache-2.0).
   https://github.com/emilk/egui
 - image 0.25.10 — MIT OR Apache-2.0
   https://github.com/image-rs/image
+- mermaid-svg 0.7.0 — MIT
+  https://github.com/xmiksay/mermaid
 - pulldown-cmark 0.13.6 — MIT
   https://github.com/raphlinus/pulldown-cmark
+- resvg 0.45.1 — MIT OR Apache-2.0
+  https://github.com/linebender/resvg
 - rfd 0.18.0 — MIT
   https://github.com/PolyMeilex/rfd
 - roxmltree 0.20.0 — MIT OR Apache-2.0

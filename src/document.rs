@@ -2,8 +2,15 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::{slugify_heading, DocumentStats, FileType, HeadingAnchor};
+
+static NEXT_SAVED_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_saved_generation() -> u64 {
+    NEXT_SAVED_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 fn hash_content(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -16,6 +23,8 @@ pub struct Document {
     pub path: Option<PathBuf>,
     pub file_type_override: Option<FileType>,
     pub content: String,
+    saved_content: String,
+    saved_generation: u64,
     saved_len: usize,
     saved_hash: u64,
     content_hash: u64,
@@ -31,6 +40,8 @@ impl Document {
             path: None,
             file_type_override: None,
             content: String::new(),
+            saved_content: String::new(),
+            saved_generation: next_saved_generation(),
             saved_len: 0,
             saved_hash: empty_hash,
             content_hash: empty_hash,
@@ -46,6 +57,8 @@ impl Document {
             path: None,
             file_type_override: Some(file_type),
             content: String::new(),
+            saved_content: String::new(),
+            saved_generation: next_saved_generation(),
             saved_len: 0,
             saved_hash: empty_hash,
             content_hash: empty_hash,
@@ -61,10 +74,13 @@ impl Document {
         let stats = compute_stats(&content);
         let h = hash_content(&content);
         let len = content.len();
+        let saved_content = content.clone();
         Self {
             path: None,
             file_type_override: None,
             content,
+            saved_content,
+            saved_generation: next_saved_generation(),
             saved_len: len,
             saved_hash: h,
             content_hash: h,
@@ -88,10 +104,13 @@ impl Document {
         let stats = compute_stats(&content);
         let h = hash_content(&content);
         let len = content.len();
+        let saved_content = content.clone();
         Ok(Self {
             path: Some(path),
             file_type_override: None,
             content,
+            saved_content,
+            saved_generation: next_saved_generation(),
             saved_len: len,
             saved_hash: h,
             content_hash: h,
@@ -114,10 +133,21 @@ impl Document {
             .map_err(|err| format!("Failed to write '{}': {err}", path.display()))?;
         self.path = Some(path);
         self.file_type_override = None;
+        self.saved_content.clear();
+        self.saved_content.push_str(&self.content);
+        self.saved_generation = next_saved_generation();
         self.saved_len = self.content.len();
         self.content_hash = hash_content(&self.content);
         self.saved_hash = self.content_hash;
         Ok(())
+    }
+
+    pub fn saved_content(&self) -> &str {
+        &self.saved_content
+    }
+
+    pub fn saved_generation(&self) -> u64 {
+        self.saved_generation
     }
 
     pub fn set_content(&mut self, content: String) {

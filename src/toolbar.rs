@@ -83,6 +83,7 @@ pub enum ToolbarItem {
         action: DataToolAction,
     },
     StructuredModeSegmented,
+    ExportMermaidSvgButton,
     CsvHeaderToggle,
     CsvDelimiterPicker,
     ViewModeSegmented,
@@ -411,6 +412,47 @@ const CSV_GROUPS: &[ToolbarGroup] = &[
     },
 ];
 
+const MERMAID_GROUPS: &[ToolbarGroup] = &[
+    ToolbarGroup {
+        items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::DataToolButton {
+                icon: ToolbarIcon::Validate,
+                label_key: "toolbar.data_validate",
+                tooltip_key: "toolbar.mermaid_validate_tooltip",
+                action: DataToolAction::Validate,
+            },
+            ToolbarItem::ExportMermaidSvgButton,
+        ],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[ToolbarItem::LineNumbersToggle],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        items: &[
+            ToolbarItem::ThemePicker,
+            ToolbarItem::ThemeModeToggle,
+            ToolbarItem::LanguagePicker,
+            ToolbarItem::AboutButton,
+        ],
+        tight_spacing: false,
+        separator_after: false,
+    },
+];
+
 const PLAIN_TEXT_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
         items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
@@ -439,6 +481,10 @@ pub fn toolbar_profile_for(file_type: FileType) -> ToolbarProfile {
         FileType::Markdown => ToolbarProfile {
             file_type,
             groups: MARKDOWN_GROUPS,
+        },
+        FileType::Mermaid => ToolbarProfile {
+            file_type,
+            groups: MERMAID_GROUPS,
         },
         FileType::Json => ToolbarProfile {
             file_type,
@@ -475,6 +521,7 @@ pub enum ToolbarAction {
     Edit(EditAction),
     Format(FormatAction),
     DataTool(DataToolAction),
+    ExportMermaidSvg,
     SetStructuredViewMode(StructuredViewMode),
     ToggleCsvHeader,
     SetCsvDelimiter(CsvDelimiter),
@@ -708,6 +755,24 @@ pub fn render_top_toolbar(
                             &mut actions,
                         );
                     }
+                    ToolbarItem::ExportMermaidSvgButton => {
+                        if render_icon_label_pill(
+                            ui,
+                            ToolbarIcon::Diagram,
+                            14.5,
+                            i18n.t("mermaid.export_svg"),
+                            12.5,
+                            active_palette.ui.bg_elevated.to_color32(),
+                            Stroke::new(1.0, active_palette.ui.border.to_color32()),
+                            active_palette.ui.text_primary.to_color32(),
+                            CornerRadius::same(6),
+                        )
+                        .on_hover_text(i18n.t("toolbar.mermaid_export_svg_tooltip"))
+                        .clicked()
+                        {
+                            actions.push(ToolbarAction::ExportMermaidSvg);
+                        }
+                    }
                     ToolbarItem::CsvHeaderToggle => {
                         if toggle_chip(
                             ui,
@@ -898,6 +963,7 @@ fn render_file_menu(
             ui.set_min_width(180.0);
             for (key, ft) in [
                 ("file_menu.new_markdown", FileType::Markdown),
+                ("file_menu.new_mermaid", FileType::Mermaid),
                 ("file_menu.new_json", FileType::Json),
                 ("file_menu.new_xml", FileType::Xml),
                 ("file_menu.new_csv", FileType::Csv),
@@ -1253,6 +1319,17 @@ fn render_edit_menu(
                 ui.separator();
                 if ui.button(i18n.t("edit_menu.validate_csv")).clicked() {
                     actions.push(ToolbarAction::DataTool(DataToolAction::Validate));
+                    ui.close();
+                }
+            }
+            FileType::Mermaid => {
+                ui.separator();
+                if ui.button(i18n.t("edit_menu.validate")).clicked() {
+                    actions.push(ToolbarAction::DataTool(DataToolAction::Validate));
+                    ui.close();
+                }
+                if ui.button(i18n.t("mermaid.export_svg_menu")).clicked() {
+                    actions.push(ToolbarAction::ExportMermaidSvg);
                     ui.close();
                 }
             }
@@ -2617,6 +2694,7 @@ pub fn render_status_bar(
                 ui.set_min_width(140.0);
                 for ft in [
                     FileType::Markdown,
+                    FileType::Mermaid,
                     FileType::Json,
                     FileType::Xml,
                     FileType::Csv,

@@ -92,6 +92,8 @@ pub fn is_markdown_or_text_ext(path: &Path) -> bool {
                     | "mdown"
                     | "mkd"
                     | "mdx"
+                    | "mmd"
+                    | "mermaid"
                     | "txt"
                     | "rst"
                     | "org"

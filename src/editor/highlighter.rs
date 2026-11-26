@@ -1,13 +1,924 @@
 use egui::epaint::text::VariationCoords;
-use egui::text::{LayoutJob, TextFormat};
+use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
 use egui::{Color32, FontId, Stroke};
 
 use crate::model::{CsvDelimiter, FileType, ThemePalette, ZoomState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceKind {
+    Generic,
+    Mermaid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FenceState {
     ch: char,
     len: usize,
+    kind: FenceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CsvLineState {
+    in_quotes: bool,
+    col_idx: usize,
+    at_field_start: bool,
+    is_header: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JsonLineState {
+    in_string: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineState {
+    None,
+    Markdown { fence: Option<FenceState> },
+    Mermaid,
+    Xml(XmlState),
+    Csv(CsvLineState),
+    Json(JsonLineState),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RelativeSpan {
+    /// Byte offset relative to the start of this line.
+    start: u32,
+    /// Byte offset relative to the start of this line (exclusive).
+    end: u32,
+    /// Index into `StyleTable::formats`.
+    format_idx: u16,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLine {
+    /// Byte length of this line including its trailing `\r\n` or `\n` (if any).
+    byte_len: usize,
+    /// Lexer state entering this line.
+    state_in: LineState,
+    /// Lexer state exiting this line.
+    state_out: LineState,
+    /// For JSON: first non-ASCII-whitespace byte on this line, if any.
+    first_non_ws: Option<u8>,
+    /// For JSON: whether a closed string on this line peeked past EOL for `:`.
+    depends_on_next_non_ws: bool,
+    /// Highlighted spans with byte offsets relative to this line's start.
+    spans: Vec<RelativeSpan>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StyleTable {
+    formats: Vec<TextFormat>,
+}
+
+impl StyleTable {
+    fn intern(&mut self, fmt: TextFormat) -> u16 {
+        if let Some(idx) = self.formats.iter().position(|f| *f == fmt) {
+            return idx as u16;
+        }
+        let idx = self.formats.len();
+        self.formats.push(fmt);
+        idx as u16
+    }
+
+    fn get(&self, idx: u16) -> &TextFormat {
+        &self.formats[idx as usize]
+    }
+
+    fn clear(&mut self) {
+        self.formats.clear();
+    }
+}
+
+struct LineSpanEmitter<'a> {
+    table: &'a mut StyleTable,
+    spans: &'a mut Vec<RelativeSpan>,
+    cursor: usize,
+}
+
+impl<'a> LineSpanEmitter<'a> {
+    fn new(table: &'a mut StyleTable, spans: &'a mut Vec<RelativeSpan>) -> Self {
+        Self {
+            table,
+            spans,
+            cursor: 0,
+        }
+    }
+
+    fn push_id(&mut self, len: usize, format_idx: u16) {
+        if len == 0 {
+            return;
+        }
+        let start = self.cursor as u32;
+        let end = (self.cursor + len) as u32;
+        self.cursor += len;
+        if let Some(last) = self.spans.last_mut()
+            && last.format_idx == format_idx
+            && last.end == start
+        {
+            last.end = end;
+            return;
+        }
+        self.spans.push(RelativeSpan {
+            start,
+            end,
+            format_idx,
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MermaidStyleIds {
+    base: u16,
+    comment: u16,
+    directive: u16,
+    header: u16,
+    keyword: u16,
+    direction: u16,
+    arrow: u16,
+    string: u16,
+    number: u16,
+    bracket: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MarkdownStyleIds {
+    base: u16,
+    punct: u16,
+    code_fence: u16,
+    code_block: u16,
+    blockquote: u16,
+    list_marker: u16,
+    heading_hash: [u16; 4],
+    heading_text: [u16; 4],
+    mermaid_fenced: MermaidStyleIds,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JsonStyleIds {
+    base: u16,
+    punct: u16,
+    key: u16,
+    str_val: u16,
+    escape: u16,
+    num: u16,
+    bool_val: u16,
+    null_val: u16,
+    error: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct XmlStyleIds {
+    base: u16,
+    punct: u16,
+    comment: u16,
+    code_fence: u16,
+    pi: u16,
+    tag_name: u16,
+    attr_name: u16,
+    attr_val: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CsvStyleIds {
+    base: u16,
+    punct: u16,
+    body_cols: [u16; 6],
+    header_cols: [u16; 6],
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LangStyleIds {
+    PlainText { base: u16 },
+    Markdown(MarkdownStyleIds),
+    Mermaid(MermaidStyleIds),
+    Json(JsonStyleIds),
+    Xml(XmlStyleIds),
+    Csv(CsvStyleIds),
+}
+
+impl Default for LangStyleIds {
+    fn default() -> Self {
+        Self::PlainText { base: 0 }
+    }
+}
+
+/// Statistics from the most recent `IncrementalHighlighter::build_layout_job` call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HighlightStats {
+    pub total_lines: usize,
+    pub relexed_lines: usize,
+    pub was_incremental: bool,
+}
+
+/// Per-line incremental diff syntax highlighter for Markdown, JSON, XML, CSV, and PlainText.
+///
+/// Retains per-line tokenized spans and cross-line lexer states (`FenceState`, `XmlState`,
+/// `CsvLineState`, `JsonLineState`). When text changes, computes the minimal changed line
+/// range via byte prefix/suffix diffing, re-lexes only the affected lines, and propagates
+/// cross-line lexer state forward until convergence.
+#[derive(Debug, Clone, Default)]
+pub struct IncrementalHighlighter {
+    text: String,
+    file_type: FileType,
+    csv_delimiter: CsvDelimiter,
+    resolved_csv_delim: u8,
+    csv_has_header: bool,
+    theme_id: String,
+    zoom_percent: u32,
+    styles: StyleTable,
+    lang_ids: LangStyleIds,
+    lines: Vec<CachedLine>,
+    total_spans: usize,
+    last_stats: HighlightStats,
+    initialized: bool,
+}
+
+impl IncrementalHighlighter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last_stats(&self) -> HighlightStats {
+        self.last_stats
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_layout_job(
+        &mut self,
+        text: &str,
+        file_type: FileType,
+        csv_delimiter: CsvDelimiter,
+        csv_has_header: bool,
+        wrap_width: f32,
+        palette: &ThemePalette,
+        zoom: ZoomState,
+    ) -> LayoutJob {
+        let zoom_percent = zoom.percent();
+        let resolved_csv_delim = if file_type == FileType::Csv {
+            csv_delimiter
+                .as_byte()
+                .unwrap_or_else(|| crate::structured::csv::detect_csv_delimiter(text))
+        } else {
+            b','
+        };
+
+        let config_matches = self.initialized
+            && self.file_type == file_type
+            && self.csv_delimiter == csv_delimiter
+            && self.resolved_csv_delim == resolved_csv_delim
+            && self.csv_has_header == csv_has_header
+            && self.theme_id == palette.id
+            && self.zoom_percent == zoom_percent;
+
+        if file_type == FileType::PlainText {
+            if !config_matches {
+                self.reinit_styles(
+                    file_type,
+                    csv_delimiter,
+                    resolved_csv_delim,
+                    csv_has_header,
+                    palette,
+                    zoom,
+                );
+            }
+            let same_text = config_matches && self.text == text;
+            if !same_text {
+                self.text.clear();
+                self.text.push_str(text);
+            }
+            self.lines.clear();
+            self.total_spans = 1;
+            self.last_stats = HighlightStats {
+                total_lines: if text.is_empty() { 0 } else { 1 },
+                relexed_lines: usize::from(!same_text && !text.is_empty()),
+                was_incremental: config_matches,
+            };
+            let base_id = match self.lang_ids {
+                LangStyleIds::PlainText { base } => base,
+                _ => 0,
+            };
+            let mut job = new_layout_job(wrap_width);
+            job.append(text, 0.0, self.styles.get(base_id).clone());
+            return job;
+        }
+
+        if !config_matches {
+            self.reinit_styles(
+                file_type,
+                csv_delimiter,
+                resolved_csv_delim,
+                csv_has_header,
+                palette,
+                zoom,
+            );
+            self.full_lex(text, palette, zoom);
+            return self.materialize_layout_job(wrap_width);
+        }
+
+        if self.text == text {
+            self.last_stats = HighlightStats {
+                total_lines: self.lines.len(),
+                relexed_lines: 0,
+                was_incremental: true,
+            };
+            return self.materialize_layout_job(wrap_width);
+        }
+
+        if self.text.is_empty() || text.is_empty() {
+            self.full_lex(text, palette, zoom);
+            return self.materialize_layout_job(wrap_width);
+        }
+
+        self.incremental_lex(text, palette, zoom);
+        self.materialize_layout_job(wrap_width)
+    }
+
+    fn reinit_styles(
+        &mut self,
+        file_type: FileType,
+        csv_delimiter: CsvDelimiter,
+        resolved_csv_delim: u8,
+        csv_has_header: bool,
+        palette: &ThemePalette,
+        zoom: ZoomState,
+    ) {
+        self.file_type = file_type;
+        self.csv_delimiter = csv_delimiter;
+        self.resolved_csv_delim = resolved_csv_delim;
+        self.csv_has_header = csv_has_header;
+        self.theme_id.clear();
+        self.theme_id.push_str(&palette.id);
+        self.zoom_percent = zoom.percent();
+        self.styles.clear();
+        self.lang_ids = init_lang_styles(&mut self.styles, file_type, palette, zoom);
+        self.initialized = true;
+    }
+
+    fn full_lex(&mut self, text: &str, palette: &ThemePalette, zoom: ZoomState) {
+        self.text.clear();
+        self.text.push_str(text);
+        self.lines.clear();
+        self.total_spans = 0;
+
+        if text.is_empty() {
+            self.last_stats = HighlightStats {
+                total_lines: 0,
+                relexed_lines: 0,
+                was_incremental: false,
+            };
+            return;
+        }
+
+        let mut state = initial_line_state(self.file_type, self.csv_has_header);
+        let mut line_start = 0usize;
+        while line_start < text.len() {
+            let line_end = match text[line_start..].find('\n') {
+                Some(rel) => line_start + rel + 1,
+                None => text.len(),
+            };
+            let cached = lex_single_line(
+                &text[line_start..line_end],
+                &text[line_end..],
+                &mut state,
+                self.resolved_csv_delim,
+                &mut self.styles,
+                self.lang_ids,
+                palette,
+                zoom,
+            );
+            self.total_spans += cached.spans.len();
+            self.lines.push(cached);
+            line_start = line_end;
+        }
+
+        self.last_stats = HighlightStats {
+            total_lines: self.lines.len(),
+            relexed_lines: self.lines.len(),
+            was_incremental: false,
+        };
+    }
+
+    fn incremental_lex(&mut self, new_text: &str, palette: &ThemePalette, zoom: ZoomState) {
+        let old_b = self.text.as_bytes();
+        let new_b = new_text.as_bytes();
+        let old_len = old_b.len();
+        let new_len = new_b.len();
+
+        let prefix = old_b
+            .iter()
+            .zip(new_b.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let max_suffix = old_len.min(new_len) - prefix;
+        let suffix = old_b[old_len - max_suffix..]
+            .iter()
+            .rev()
+            .zip(new_b[new_len - max_suffix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let old_edit_end = old_len - suffix;
+
+        // 1. Locate `start_line` and `start_byte`: the first line affected by the edit.
+        let mut start_line = self.lines.len();
+        let mut start_byte = old_len;
+        let mut offset = 0usize;
+        for (i, line) in self.lines.iter().enumerate() {
+            let line_end = offset + line.byte_len;
+            if prefix < line_end {
+                start_line = i;
+                start_byte = offset;
+                break;
+            }
+            if prefix == line_end && i + 1 == self.lines.len() {
+                if old_b[line_end - 1] == b'\n' {
+                    start_line = self.lines.len();
+                    start_byte = line_end;
+                } else {
+                    start_line = i;
+                    start_byte = offset;
+                }
+                break;
+            }
+            offset = line_end;
+        }
+
+        // For JSON, if an edit starts after a line whose closed string peeked across `\n`
+        // for `:`, extend `start_line` back to that line (skipping blank lines).
+        if self.file_type == FileType::Json && start_line > 0 {
+            let mut prev = start_line;
+            while prev > 0 && self.lines[prev - 1].first_non_ws.is_none() {
+                prev -= 1;
+            }
+            if prev > 0 && self.lines[prev - 1].depends_on_next_non_ws {
+                let target = prev - 1;
+                for line in &self.lines[target..start_line] {
+                    start_byte -= line.byte_len;
+                }
+                start_line = target;
+            }
+        }
+
+        // 2. Locate `old_end_line` (exclusive) and `old_suffix_byte` / `new_suffix_byte`
+        //    such that `old_text[old_suffix_byte..] == new_text[new_suffix_byte..]` and
+        //    `new_suffix_byte` begins at a valid line boundary in `new_text`.
+        let mut old_end_line = start_line;
+        let mut old_suffix_byte = start_byte;
+        let new_suffix_byte = loop {
+            let tail_len = old_len - old_suffix_byte;
+            if old_suffix_byte >= old_edit_end && new_len >= tail_len {
+                let candidate_new = new_len - tail_len;
+                let valid_boundary = candidate_new >= start_byte
+                    && (old_end_line == self.lines.len()
+                        || candidate_new == 0
+                        || new_b[candidate_new - 1] == b'\n');
+                if valid_boundary {
+                    break candidate_new;
+                }
+            }
+            if old_end_line >= self.lines.len() {
+                break new_len;
+            }
+            old_suffix_byte += self.lines[old_end_line].byte_len;
+            old_end_line += 1;
+        };
+
+        // 3. Re-lex lines in `new_text[start_byte..new_suffix_byte]`.
+        let mut state = if start_line == 0 {
+            initial_line_state(self.file_type, self.csv_has_header)
+        } else {
+            self.lines[start_line - 1].state_out
+        };
+
+        let mut replacement = Vec::new();
+        let mut relexed_lines = 0usize;
+        let mut pos = start_byte;
+        while pos < new_suffix_byte {
+            let line_end = match new_text[pos..new_suffix_byte].find('\n') {
+                Some(rel) => pos + rel + 1,
+                None => new_suffix_byte,
+            };
+            let cached = lex_single_line(
+                &new_text[pos..line_end],
+                &new_text[line_end..],
+                &mut state,
+                self.resolved_csv_delim,
+                &mut self.styles,
+                self.lang_ids,
+                palette,
+                zoom,
+            );
+            replacement.push(cached);
+            relexed_lines += 1;
+            pos = line_end;
+        }
+
+        // 4. Splice replacement lines into `self.lines` and update `total_spans`.
+        let removed_spans: usize = self.lines[start_line..old_end_line]
+            .iter()
+            .map(|l| l.spans.len())
+            .sum();
+        let added_spans: usize = replacement.iter().map(|l| l.spans.len()).sum();
+        let inserted_count = replacement.len();
+        self.total_spans = self.total_spans - removed_spans + added_spans;
+        self.lines.splice(start_line..old_end_line, replacement);
+
+        // 5. Propagate cross-line lexer state forward until convergence.
+        let mut idx = start_line + inserted_count;
+        let mut byte_offset = new_suffix_byte;
+        while idx < self.lines.len() {
+            if self.lines[idx].state_in == state {
+                break;
+            }
+            let line_len = self.lines[idx].byte_len;
+            let line_end = byte_offset + line_len;
+            let old_span_count = self.lines[idx].spans.len();
+            let updated = lex_single_line(
+                &new_text[byte_offset..line_end],
+                &new_text[line_end..],
+                &mut state,
+                self.resolved_csv_delim,
+                &mut self.styles,
+                self.lang_ids,
+                palette,
+                zoom,
+            );
+            self.total_spans = self.total_spans - old_span_count + updated.spans.len();
+            self.lines[idx] = updated;
+            relexed_lines += 1;
+            byte_offset = line_end;
+            idx += 1;
+        }
+
+        // 6. Patch cached source text in-place.
+        self.text
+            .replace_range(start_byte..old_suffix_byte, &new_text[start_byte..new_suffix_byte]);
+        debug_assert_eq!(self.text, new_text);
+
+        self.last_stats = HighlightStats {
+            total_lines: self.lines.len(),
+            relexed_lines,
+            was_incremental: true,
+        };
+    }
+
+    fn materialize_layout_job(&self, wrap_width: f32) -> LayoutJob {
+        let mut job = new_layout_job(wrap_width);
+        if self.text.is_empty() {
+            let base_fmt = self.styles.get(0).clone();
+            job.append("", 0.0, base_fmt);
+            return job;
+        }
+
+        job.text = self.text.clone();
+        job.sections = Vec::with_capacity(self.total_spans);
+
+        let mut line_offset = 0usize;
+        for line in &self.lines {
+            for span in &line.spans {
+                let start = line_offset + span.start as usize;
+                let end = line_offset + span.end as usize;
+                job.sections.push(LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: ByteIndex(start)..ByteIndex(end),
+                    format: self.styles.get(span.format_idx).clone(),
+                });
+            }
+            line_offset += line.byte_len;
+        }
+
+        job
+    }
+}
+
+fn initial_line_state(file_type: FileType, csv_has_header: bool) -> LineState {
+    match file_type {
+        FileType::PlainText => LineState::None,
+        FileType::Markdown => LineState::Markdown { fence: None },
+        FileType::Mermaid => LineState::Mermaid,
+        FileType::Xml => LineState::Xml(XmlState::Outside),
+        FileType::Csv => LineState::Csv(CsvLineState {
+            in_quotes: false,
+            col_idx: 0,
+            at_field_start: true,
+            is_header: csv_has_header,
+        }),
+        FileType::Json => LineState::Json(JsonLineState { in_string: false }),
+    }
+}
+
+fn init_mermaid_styles(
+    table: &mut StyleTable,
+    palette: &ThemePalette,
+    base_size: f32,
+    background: Color32,
+    expand_bg: f32,
+) -> MermaidStyleIds {
+    let mk = |color: Color32, bold: bool, italics: bool| TextFormat {
+        font_id: FontId::monospace(base_size),
+        color,
+        background,
+        expand_bg,
+        italics,
+        coords: if bold { bold_coords() } else { Default::default() },
+        ..Default::default()
+    };
+    MermaidStyleIds {
+        base: table.intern(mk(palette.editor.text.to_color32(), false, false)),
+        comment: table.intern(mk(palette.editor.blockquote.to_color32(), false, true)),
+        directive: table.intern(mk(palette.editor.code_fence.to_color32(), false, false)),
+        header: table.intern(mk(palette.editor.heading.to_color32(), true, false)),
+        keyword: table.intern(mk(palette.editor.italic.to_color32(), true, false)),
+        direction: table.intern(mk(palette.editor.link_text.to_color32(), true, false)),
+        arrow: table.intern(mk(palette.editor.bold.to_color32(), true, false)),
+        string: table.intern(mk(palette.editor.inline_code_fg.to_color32(), false, false)),
+        number: table.intern(mk(palette.editor.list_marker.to_color32(), false, false)),
+        bracket: table.intern(mk(palette.editor.punctuation.to_color32(), false, false)),
+    }
+}
+
+fn init_lang_styles(
+    table: &mut StyleTable,
+    file_type: FileType,
+    palette: &ThemePalette,
+    zoom: ZoomState,
+) -> LangStyleIds {
+    let base_size = base_font_size(zoom);
+    let base_fmt = base_text_format(palette, base_size);
+    let base = table.intern(base_fmt);
+
+    match file_type {
+        FileType::PlainText => LangStyleIds::PlainText { base },
+        FileType::Markdown => {
+            let punct = table.intern(punctuation_format(palette, base_size));
+            let code_fence = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.code_fence.to_color32(),
+                ..Default::default()
+            });
+            let code_block = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.inline_code_fg.to_color32(),
+                background: subtle_code_bg(palette),
+                expand_bg: 1.0,
+                ..Default::default()
+            });
+            let blockquote = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.blockquote.to_color32(),
+                italics: true,
+                ..Default::default()
+            });
+            let list_marker = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.list_marker.to_color32(),
+                ..Default::default()
+            });
+            let heading_sizes = [
+                zoom.scaled(19.0).round().max(9.0),
+                zoom.scaled(17.0).round().max(9.0),
+                zoom.scaled(15.5).round().max(9.0),
+                base_size,
+            ];
+            let mut heading_hash = [0u16; 4];
+            let mut heading_text = [0u16; 4];
+            for i in 0..4 {
+                heading_hash[i] = table.intern(TextFormat {
+                    font_id: FontId::monospace(heading_sizes[i]),
+                    color: palette.editor.punctuation.to_color32(),
+                    coords: bold_coords(),
+                    ..Default::default()
+                });
+                heading_text[i] = table.intern(TextFormat {
+                    font_id: FontId::monospace(heading_sizes[i]),
+                    color: palette.editor.heading.to_color32(),
+                    coords: bold_coords(),
+                    ..Default::default()
+                });
+            }
+            let mermaid_fenced = init_mermaid_styles(
+                table,
+                palette,
+                base_size,
+                subtle_code_bg(palette),
+                1.0,
+            );
+            LangStyleIds::Markdown(MarkdownStyleIds {
+                base,
+                punct,
+                code_fence,
+                code_block,
+                blockquote,
+                list_marker,
+                heading_hash,
+                heading_text,
+                mermaid_fenced,
+            })
+        }
+        FileType::Mermaid => LangStyleIds::Mermaid(init_mermaid_styles(
+            table,
+            palette,
+            base_size,
+            Color32::TRANSPARENT,
+            0.0,
+        )),
+        FileType::Json => {
+            let punct = table.intern(punctuation_format(palette, base_size));
+            let key = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.heading.to_color32(),
+                coords: bold_coords(),
+                ..Default::default()
+            });
+            let str_val = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.inline_code_fg.to_color32(),
+                ..Default::default()
+            });
+            let escape = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.code_fence.to_color32(),
+                ..Default::default()
+            });
+            let num = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.list_marker.to_color32(),
+                ..Default::default()
+            });
+            let bool_val = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.italic.to_color32(),
+                italics: false,
+                ..Default::default()
+            });
+            let null_val = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.bold.to_color32(),
+                ..Default::default()
+            });
+            let danger_color = palette.ui.danger.to_color32();
+            let error = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: danger_color,
+                underline: Stroke::new(1.0, danger_color),
+                ..Default::default()
+            });
+            LangStyleIds::Json(JsonStyleIds {
+                base,
+                punct,
+                key,
+                str_val,
+                escape,
+                num,
+                bool_val,
+                null_val,
+                error,
+            })
+        }
+        FileType::Xml => {
+            let punct = table.intern(punctuation_format(palette, base_size));
+            let comment = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.blockquote.to_color32(),
+                italics: true,
+                ..Default::default()
+            });
+            let code_fence = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.code_fence.to_color32(),
+                ..Default::default()
+            });
+            let pi = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.italic.to_color32(),
+                ..Default::default()
+            });
+            let tag_name = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.heading.to_color32(),
+                coords: bold_coords(),
+                ..Default::default()
+            });
+            let attr_name = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.bold.to_color32(),
+                ..Default::default()
+            });
+            let attr_val = table.intern(TextFormat {
+                font_id: FontId::monospace(base_size),
+                color: palette.editor.inline_code_fg.to_color32(),
+                ..Default::default()
+            });
+            LangStyleIds::Xml(XmlStyleIds {
+                base,
+                punct,
+                comment,
+                code_fence,
+                pi,
+                tag_name,
+                attr_name,
+                attr_val,
+            })
+        }
+        FileType::Csv => {
+            let punct = table.intern(punctuation_format(palette, base_size));
+            let mut body_cols = [0u16; 6];
+            let mut header_cols = [0u16; 6];
+            for col in 0..6 {
+                body_cols[col] = table.intern(csv_cell_format(palette, base_size, col, false));
+                header_cols[col] = table.intern(csv_cell_format(palette, base_size, col, true));
+            }
+            LangStyleIds::Csv(CsvStyleIds {
+                base,
+                punct,
+                body_cols,
+                header_cols,
+            })
+        }
+    }
+}
+
+fn split_line_ending(full_line: &str) -> (&str, &str) {
+    if let Some(without_nl) = full_line.strip_suffix('\n') {
+        if let Some(without_crlf) = without_nl.strip_suffix('\r') {
+            (without_crlf, "\r\n")
+        } else {
+            (without_nl, "\n")
+        }
+    } else {
+        (full_line, "")
+    }
+}
+
+fn first_non_ascii_ws_byte(s: &str) -> Option<u8> {
+    s.bytes().find(|b| !b.is_ascii_whitespace())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lex_single_line(
+    full_line: &str,
+    after_line: &str,
+    state: &mut LineState,
+    csv_delim: u8,
+    styles: &mut StyleTable,
+    lang_ids: LangStyleIds,
+    palette: &ThemePalette,
+    _zoom: ZoomState,
+) -> CachedLine {
+    let state_in = *state;
+    let mut spans = Vec::with_capacity(4);
+    let mut emitter = LineSpanEmitter::new(styles, &mut spans);
+    let mut first_non_ws = None;
+    let mut depends_on_next_non_ws = false;
+
+    match (&mut *state, lang_ids) {
+        (LineState::Markdown { fence }, LangStyleIds::Markdown(ids)) => {
+            let (line, nl) = split_line_ending(full_line);
+            highlight_markdown_line(&mut emitter, line, fence, palette, &ids);
+            if !nl.is_empty() {
+                emitter.push_id(nl.len(), ids.base);
+            }
+        }
+        (LineState::Mermaid, LangStyleIds::Mermaid(ids)) => {
+            let (line, nl) = split_line_ending(full_line);
+            highlight_mermaid_line(&mut emitter, line, &ids);
+            if !nl.is_empty() {
+                emitter.push_id(nl.len(), ids.base);
+            }
+        }
+        (LineState::Xml(xml_state), LangStyleIds::Xml(ids)) => {
+            let (line, nl) = split_line_ending(full_line);
+            highlight_xml_line(&mut emitter, line, xml_state, &ids);
+            if !nl.is_empty() {
+                emitter.push_id(nl.len(), ids.base);
+            }
+        }
+        (LineState::Csv(csv_state), LangStyleIds::Csv(ids)) => {
+            let (line, nl) = split_line_ending(full_line);
+            highlight_csv_line(&mut emitter, line, nl, csv_state, csv_delim, &ids);
+        }
+        (LineState::Json(json_state), LangStyleIds::Json(ids)) => {
+            first_non_ws = first_non_ascii_ws_byte(full_line);
+            depends_on_next_non_ws =
+                highlight_json_line(&mut emitter, full_line, after_line, json_state, &ids);
+        }
+        _ => {
+            emitter.push_id(full_line.len(), 0);
+        }
+    }
+
+    debug_assert_eq!(emitter.cursor, full_line.len());
+
+    CachedLine {
+        byte_len: full_line.len(),
+        state_in,
+        state_out: *state,
+        first_non_ws,
+        depends_on_next_non_ws,
+        spans,
+    }
 }
 
 fn bold_coords() -> VariationCoords {
@@ -55,28 +966,16 @@ pub fn build_layout_job(
     palette: &ThemePalette,
     zoom: ZoomState,
 ) -> LayoutJob {
-    match file_type {
-        FileType::Markdown => build_markdown_layout_job(text, wrap_width, palette, zoom),
-        FileType::PlainText => build_plain_text_layout_job(text, wrap_width, palette, zoom),
-        FileType::Json => build_json_layout_job(text, wrap_width, palette, zoom),
-        FileType::Xml => build_xml_layout_job(text, wrap_width, palette, zoom),
-        FileType::Csv => {
-            build_csv_layout_job(text, csv_delimiter, csv_has_header, wrap_width, palette, zoom)
-        }
-    }
-}
-
-fn build_plain_text_layout_job(
-    text: &str,
-    wrap_width: f32,
-    palette: &ThemePalette,
-    zoom: ZoomState,
-) -> LayoutJob {
-    let base_size = base_font_size(zoom);
-    let base_fmt = base_text_format(palette, base_size);
-    let mut job = new_layout_job(wrap_width);
-    job.append(text, 0.0, base_fmt);
-    job
+    let mut hl = IncrementalHighlighter::new();
+    hl.build_layout_job(
+        text,
+        file_type,
+        csv_delimiter,
+        csv_has_header,
+        wrap_width,
+        palette,
+        zoom,
+    )
 }
 
 /// Build an `egui::text::LayoutJob` with pure-Rust line-aware Markdown syntax highlighting.
@@ -89,159 +988,110 @@ pub fn build_markdown_layout_job(
     palette: &ThemePalette,
     zoom: ZoomState,
 ) -> LayoutJob {
-    let base_size = base_font_size(zoom);
-    let base_fmt = base_text_format(palette, base_size);
-
-    let mut job = new_layout_job(wrap_width);
-
-    if text.is_empty() {
-        job.append("", 0.0, base_fmt);
-        return job;
-    }
-
-    let mut fence: Option<FenceState> = None;
-    let mut line_start = 0usize;
-
-    while line_start < text.len() {
-        let line_end = match text[line_start..].find('\n') {
-            Some(rel) => line_start + rel + 1,
-            None => text.len(),
-        };
-
-        let full_line = &text[line_start..line_end];
-        let (line, nl) = if let Some(without_nl) = full_line.strip_suffix('\n') {
-            if let Some(without_crlf) = without_nl.strip_suffix('\r') {
-                (without_crlf, "\r\n")
-            } else {
-                (without_nl, "\n")
-            }
-        } else {
-            (full_line, "")
-        };
-
-        highlight_line(&mut job, line, &mut fence, palette, zoom, base_size, &base_fmt);
-
-        if !nl.is_empty() {
-            job.append(nl, 0.0, base_fmt.clone());
-        }
-
-        line_start = line_end;
-    }
-
-    job
+    build_layout_job(
+        text,
+        FileType::Markdown,
+        CsvDelimiter::Auto,
+        true,
+        wrap_width,
+        palette,
+        zoom,
+    )
 }
 
-fn highlight_line(
-    job: &mut LayoutJob,
+fn highlight_mermaid_line(
+    emitter: &mut LineSpanEmitter<'_>,
+    line: &str,
+    ids: &MermaidStyleIds,
+) {
+    use crate::preview::syntax::{MermaidTokenKind, scan_mermaid_tokens};
+    scan_mermaid_tokens(line, |len, kind| {
+        let id = match kind {
+            MermaidTokenKind::Plain => ids.base,
+            MermaidTokenKind::Comment => ids.comment,
+            MermaidTokenKind::Directive => ids.directive,
+            MermaidTokenKind::Header => ids.header,
+            MermaidTokenKind::Keyword => ids.keyword,
+            MermaidTokenKind::Direction => ids.direction,
+            MermaidTokenKind::Arrow => ids.arrow,
+            MermaidTokenKind::String => ids.string,
+            MermaidTokenKind::Number => ids.number,
+            MermaidTokenKind::Bracket => ids.bracket,
+        };
+        emitter.push_id(len, id);
+    });
+}
+
+fn highlight_markdown_line(
+    emitter: &mut LineSpanEmitter<'_>,
     line: &str,
     fence: &mut Option<FenceState>,
     palette: &ThemePalette,
-    zoom: ZoomState,
-    base_size: f32,
-    base_fmt: &TextFormat,
+    ids: &MarkdownStyleIds,
 ) {
     if let Some(active_fence) = *fence {
         if is_closing_fence(line, active_fence) {
-            let fence_fmt = TextFormat {
-                font_id: FontId::monospace(base_size),
-                color: palette.editor.code_fence.to_color32(),
-                ..Default::default()
-            };
-            job.append(line, 0.0, fence_fmt);
+            emitter.push_id(line.len(), ids.code_fence);
             *fence = None;
+        } else if active_fence.kind == FenceKind::Mermaid {
+            highlight_mermaid_line(emitter, line, &ids.mermaid_fenced);
         } else {
-            let code_fmt = TextFormat {
-                font_id: FontId::monospace(base_size),
-                color: palette.editor.inline_code_fg.to_color32(),
-                background: subtle_code_bg(palette),
-                expand_bg: 1.0,
-                ..Default::default()
-            };
-            job.append(line, 0.0, code_fmt);
+            emitter.push_id(line.len(), ids.code_block);
         }
         return;
     }
 
     if let Some(opened) = parse_opening_fence(line) {
-        let fence_fmt = TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.code_fence.to_color32(),
-            ..Default::default()
-        };
-        job.append(line, 0.0, fence_fmt);
+        emitter.push_id(line.len(), ids.code_fence);
         *fence = Some(opened);
         return;
     }
 
     if is_horizontal_rule(line) {
-        job.append(line, 0.0, punctuation_format(palette, base_size));
+        emitter.push_id(line.len(), ids.punct);
         return;
     }
 
     if let Some((prefix_end, level)) = parse_atx_heading(line) {
-        let heading_size = match level {
-            1 => zoom.scaled(19.0).round().max(9.0),
-            2 => zoom.scaled(17.0).round().max(9.0),
-            3 => zoom.scaled(15.5).round().max(9.0),
-            _ => base_size,
+        let bucket = match level {
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            _ => 3,
         };
-        let hash_fmt = TextFormat {
-            font_id: FontId::monospace(heading_size),
-            color: palette.editor.punctuation.to_color32(),
-            coords: bold_coords(),
-            ..Default::default()
-        };
-        let heading_fmt = TextFormat {
-            font_id: FontId::monospace(heading_size),
-            color: palette.editor.heading.to_color32(),
-            coords: bold_coords(),
-            ..Default::default()
-        };
-        job.append(&line[..prefix_end], 0.0, hash_fmt);
+        emitter.push_id(prefix_end, ids.heading_hash[bucket]);
         if prefix_end < line.len() {
-            highlight_inline(job, &line[prefix_end..], &heading_fmt, palette);
+            highlight_inline(emitter, &line[prefix_end..], ids.heading_text[bucket], palette);
         }
         return;
     }
 
     if let Some(prefix_end) = parse_blockquote_prefix(line) {
-        let punct_fmt = punctuation_format(palette, base_size);
-        let quote_fmt = TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.blockquote.to_color32(),
-            italics: true,
-            ..Default::default()
-        };
-        job.append(&line[..prefix_end], 0.0, punct_fmt);
+        emitter.push_id(prefix_end, ids.punct);
         if prefix_end < line.len() {
-            highlight_inline(job, &line[prefix_end..], &quote_fmt, palette);
+            highlight_inline(emitter, &line[prefix_end..], ids.blockquote, palette);
         }
         return;
     }
 
     if let Some((indent_end, marker_end, checkbox_end)) = parse_list_prefix(line) {
         if indent_end > 0 {
-            job.append(&line[..indent_end], 0.0, base_fmt.clone());
+            emitter.push_id(indent_end, ids.base);
         }
-        let marker_fmt = TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.list_marker.to_color32(),
-            ..Default::default()
-        };
-        job.append(&line[indent_end..marker_end], 0.0, marker_fmt.clone());
+        emitter.push_id(marker_end - indent_end, ids.list_marker);
         let content_start = if let Some(cb_end) = checkbox_end {
-            job.append(&line[marker_end..cb_end], 0.0, marker_fmt);
+            emitter.push_id(cb_end - marker_end, ids.list_marker);
             cb_end
         } else {
             marker_end
         };
         if content_start < line.len() {
-            highlight_inline(job, &line[content_start..], base_fmt, palette);
+            highlight_inline(emitter, &line[content_start..], ids.base, palette);
         }
         return;
     }
 
-    highlight_inline(job, line, base_fmt, palette);
+    highlight_inline(emitter, line, ids.base, palette);
 }
 
 fn subtle_code_bg(palette: &ThemePalette) -> Color32 {
@@ -273,7 +1123,19 @@ fn parse_opening_fence(line: &str) -> Option<FenceState> {
     if first == '`' && info.contains('`') {
         return None;
     }
-    Some(FenceState { ch: first, len })
+    let lang_token = info.split_whitespace().next().unwrap_or("");
+    let kind = if lang_token.eq_ignore_ascii_case("mermaid")
+        || lang_token.eq_ignore_ascii_case("mmd")
+    {
+        FenceKind::Mermaid
+    } else {
+        FenceKind::Generic
+    };
+    Some(FenceState {
+        ch: first,
+        len,
+        kind,
+    })
 }
 
 fn is_closing_fence(line: &str, fence: FenceState) -> bool {
@@ -406,18 +1268,12 @@ fn parse_list_prefix(line: &str) -> Option<(usize, usize, Option<usize>)> {
 }
 
 fn highlight_inline(
-    job: &mut LayoutJob,
+    emitter: &mut LineSpanEmitter<'_>,
     s: &str,
-    base_fmt: &TextFormat,
+    base_fmt_id: u16,
     palette: &ThemePalette,
 ) {
-    let font_size = base_fmt.font_id.size;
-    let punct_fmt = TextFormat {
-        font_id: base_fmt.font_id.clone(),
-        color: palette.editor.punctuation.to_color32(),
-        ..base_fmt.clone()
-    };
-
+    let mut cached_punct_id: Option<u16> = None;
     let mut pos = 0usize;
     let mut plain_start = 0usize;
 
@@ -436,32 +1292,33 @@ fn highlight_inline(
             let tick_len = bytes.iter().take_while(|&&b| b == b'`').count();
             if let Some(close_rel) = find_closing_backticks(&rest[tick_len..], tick_len) {
                 if plain_start < pos {
-                    job.append(&s[plain_start..pos], 0.0, base_fmt.clone());
+                    emitter.push_id(pos - plain_start, base_fmt_id);
                 }
+                let font_size = emitter.table.get(base_fmt_id).font_id.size;
                 let code_bg = palette.editor.inline_code_bg.to_color32();
-                let code_delim_fmt = TextFormat {
+                let code_delim_id = emitter.table.intern(TextFormat {
                     font_id: FontId::monospace(font_size),
                     color: palette.editor.punctuation.to_color32(),
                     background: code_bg,
                     expand_bg: 1.0,
                     ..Default::default()
-                };
-                let code_fg_fmt = TextFormat {
+                });
+                let code_fg_id = emitter.table.intern(TextFormat {
                     font_id: FontId::monospace(font_size),
                     color: palette.editor.inline_code_fg.to_color32(),
                     background: code_bg,
                     expand_bg: 1.0,
                     ..Default::default()
-                };
+                });
                 let content_start = pos + tick_len;
                 let content_end = content_start + close_rel;
                 let span_end = content_end + tick_len;
 
-                job.append(&s[pos..content_start], 0.0, code_delim_fmt.clone());
+                emitter.push_id(content_start - pos, code_delim_id);
                 if content_start < content_end {
-                    job.append(&s[content_start..content_end], 0.0, code_fg_fmt);
+                    emitter.push_id(content_end - content_start, code_fg_id);
                 }
-                job.append(&s[content_end..span_end], 0.0, code_delim_fmt);
+                emitter.push_id(span_end - content_end, code_delim_id);
 
                 pos = span_end;
                 plain_start = pos;
@@ -475,19 +1332,27 @@ fn highlight_inline(
         if bytes[0] == b'[' || (bytes[0] == b'!' && bytes.get(1) == Some(&b'[')) {
             if let Some(link) = parse_inline_link(rest) {
                 if plain_start < pos {
-                    job.append(&s[plain_start..pos], 0.0, base_fmt.clone());
+                    emitter.push_id(pos - plain_start, base_fmt_id);
                 }
-                let link_text_fmt = TextFormat {
+                let base_fmt = emitter.table.get(base_fmt_id).clone();
+                let punct_id = *cached_punct_id.get_or_insert_with(|| {
+                    emitter.table.intern(TextFormat {
+                        font_id: base_fmt.font_id.clone(),
+                        color: palette.editor.punctuation.to_color32(),
+                        ..base_fmt.clone()
+                    })
+                });
+                let link_text_id = emitter.table.intern(TextFormat {
                     font_id: base_fmt.font_id.clone(),
                     color: palette.editor.link_text.to_color32(),
                     underline: Stroke::new(1.0, palette.editor.link_text.to_color32()),
                     ..base_fmt.clone()
-                };
-                let link_url_fmt = TextFormat {
+                });
+                let link_url_id = emitter.table.intern(TextFormat {
                     font_id: base_fmt.font_id.clone(),
                     color: palette.editor.link_url.to_color32(),
-                    ..base_fmt.clone()
-                };
+                    ..base_fmt
+                });
 
                 let open_end = pos + link.open_len;
                 let text_end = pos + link.text_end;
@@ -495,15 +1360,15 @@ fn highlight_inline(
                 let url_end = pos + link.url_end;
                 let total_end = pos + link.total_len;
 
-                job.append(&s[pos..open_end], 0.0, punct_fmt.clone());
+                emitter.push_id(open_end - pos, punct_id);
                 if open_end < text_end {
-                    job.append(&s[open_end..text_end], 0.0, link_text_fmt);
+                    emitter.push_id(text_end - open_end, link_text_id);
                 }
-                job.append(&s[text_end..url_start], 0.0, punct_fmt.clone());
+                emitter.push_id(url_start - text_end, punct_id);
                 if url_start < url_end {
-                    job.append(&s[url_start..url_end], 0.0, link_url_fmt);
+                    emitter.push_id(url_end - url_start, link_url_id);
                 }
-                job.append(&s[url_end..total_end], 0.0, punct_fmt.clone());
+                emitter.push_id(total_end - url_end, punct_id);
 
                 pos = total_end;
                 plain_start = pos;
@@ -515,22 +1380,30 @@ fn highlight_inline(
         if rest.starts_with("~~") {
             if let Some(close_rel) = find_delimited_span(&rest[2..], "~~", false) {
                 if plain_start < pos {
-                    job.append(&s[plain_start..pos], 0.0, base_fmt.clone());
+                    emitter.push_id(pos - plain_start, base_fmt_id);
                 }
+                let base_fmt = emitter.table.get(base_fmt_id).clone();
+                let punct_id = *cached_punct_id.get_or_insert_with(|| {
+                    emitter.table.intern(TextFormat {
+                        font_id: base_fmt.font_id.clone(),
+                        color: palette.editor.punctuation.to_color32(),
+                        ..base_fmt.clone()
+                    })
+                });
                 let strike_color = palette.editor.strikethrough.to_color32();
-                let strike_fmt = TextFormat {
+                let strike_id = emitter.table.intern(TextFormat {
                     font_id: base_fmt.font_id.clone(),
                     color: strike_color,
                     strikethrough: Stroke::new(1.0, strike_color),
-                    ..base_fmt.clone()
-                };
+                    ..base_fmt
+                });
                 let inner_start = pos + 2;
                 let inner_end = inner_start + close_rel;
                 let span_end = inner_end + 2;
 
-                job.append(&s[pos..inner_start], 0.0, punct_fmt.clone());
-                job.append(&s[inner_start..inner_end], 0.0, strike_fmt);
-                job.append(&s[inner_end..span_end], 0.0, punct_fmt.clone());
+                emitter.push_id(inner_start - pos, punct_id);
+                emitter.push_id(inner_end - inner_start, strike_id);
+                emitter.push_id(span_end - inner_end, punct_id);
 
                 pos = span_end;
                 plain_start = pos;
@@ -546,21 +1419,29 @@ fn highlight_inline(
             let check_word_boundary = delim == "__";
             if let Some(close_rel) = find_delimited_span(&rest[2..], delim, check_word_boundary) {
                 if plain_start < pos {
-                    job.append(&s[plain_start..pos], 0.0, base_fmt.clone());
+                    emitter.push_id(pos - plain_start, base_fmt_id);
                 }
-                let bold_fmt = TextFormat {
+                let base_fmt = emitter.table.get(base_fmt_id).clone();
+                let punct_id = *cached_punct_id.get_or_insert_with(|| {
+                    emitter.table.intern(TextFormat {
+                        font_id: base_fmt.font_id.clone(),
+                        color: palette.editor.punctuation.to_color32(),
+                        ..base_fmt.clone()
+                    })
+                });
+                let bold_id = emitter.table.intern(TextFormat {
                     font_id: base_fmt.font_id.clone(),
                     color: palette.editor.bold.to_color32(),
                     coords: bold_coords(),
-                    ..base_fmt.clone()
-                };
+                    ..base_fmt
+                });
                 let inner_start = pos + 2;
                 let inner_end = inner_start + close_rel;
                 let span_end = inner_end + 2;
 
-                job.append(&s[pos..inner_start], 0.0, punct_fmt.clone());
-                job.append(&s[inner_start..inner_end], 0.0, bold_fmt);
-                job.append(&s[inner_end..span_end], 0.0, punct_fmt.clone());
+                emitter.push_id(inner_start - pos, punct_id);
+                emitter.push_id(inner_end - inner_start, bold_id);
+                emitter.push_id(span_end - inner_end, punct_id);
 
                 pos = span_end;
                 plain_start = pos;
@@ -577,21 +1458,29 @@ fn highlight_inline(
             if let Some(close_rel) = find_single_emphasis(&rest[1..], bytes[0], check_word_boundary)
             {
                 if plain_start < pos {
-                    job.append(&s[plain_start..pos], 0.0, base_fmt.clone());
+                    emitter.push_id(pos - plain_start, base_fmt_id);
                 }
-                let italic_fmt = TextFormat {
+                let base_fmt = emitter.table.get(base_fmt_id).clone();
+                let punct_id = *cached_punct_id.get_or_insert_with(|| {
+                    emitter.table.intern(TextFormat {
+                        font_id: base_fmt.font_id.clone(),
+                        color: palette.editor.punctuation.to_color32(),
+                        ..base_fmt.clone()
+                    })
+                });
+                let italic_id = emitter.table.intern(TextFormat {
                     font_id: base_fmt.font_id.clone(),
                     color: palette.editor.italic.to_color32(),
                     italics: true,
-                    ..base_fmt.clone()
-                };
+                    ..base_fmt
+                });
                 let inner_start = pos + 1;
                 let inner_end = inner_start + close_rel;
                 let span_end = inner_end + 1;
 
-                job.append(&s[pos..inner_start], 0.0, punct_fmt.clone());
-                job.append(&s[inner_start..inner_end], 0.0, italic_fmt);
-                job.append(&s[inner_end..span_end], 0.0, punct_fmt.clone());
+                emitter.push_id(inner_start - pos, punct_id);
+                emitter.push_id(inner_end - inner_start, italic_id);
+                emitter.push_id(span_end - inner_end, punct_id);
 
                 pos = span_end;
                 plain_start = pos;
@@ -603,7 +1492,7 @@ fn highlight_inline(
     }
 
     if plain_start < s.len() {
-        job.append(&s[plain_start..], 0.0, base_fmt.clone());
+        emitter.push_id(s.len() - plain_start, base_fmt_id);
     }
 }
 
@@ -749,64 +1638,71 @@ fn parse_inline_link(rest: &str) -> Option<ParsedInlineLink> {
     None
 }
 
-fn build_json_layout_job(
+fn emit_json_string_body(
+    emitter: &mut LineSpanEmitter<'_>,
     text: &str,
-    wrap_width: f32,
-    palette: &ThemePalette,
-    zoom: ZoomState,
-) -> LayoutJob {
-    let base_size = base_font_size(zoom);
-    let base_fmt = base_text_format(palette, base_size);
-    let mut job = new_layout_job(wrap_width);
-
-    if text.is_empty() {
-        job.append("", 0.0, base_fmt);
-        return job;
-    }
-
-    let punct_fmt = punctuation_format(palette, base_size);
-    let key_fmt = TextFormat {
-        font_id: FontId::monospace(base_size),
-        color: palette.editor.heading.to_color32(),
-        coords: bold_coords(),
-        ..Default::default()
-    };
-    let str_fmt = TextFormat {
-        font_id: FontId::monospace(base_size),
-        color: palette.editor.inline_code_fg.to_color32(),
-        ..Default::default()
-    };
-    let escape_fmt = TextFormat {
-        font_id: FontId::monospace(base_size),
-        color: palette.editor.code_fence.to_color32(),
-        ..Default::default()
-    };
-    let num_fmt = TextFormat {
-        font_id: FontId::monospace(base_size),
-        color: palette.editor.list_marker.to_color32(),
-        ..Default::default()
-    };
-    let bool_fmt = TextFormat {
-        font_id: FontId::monospace(base_size),
-        color: palette.editor.italic.to_color32(),
-        italics: false,
-        ..Default::default()
-    };
-    let null_fmt = TextFormat {
-        font_id: FontId::monospace(base_size),
-        color: palette.editor.bold.to_color32(),
-        ..Default::default()
-    };
-    let danger_color = palette.ui.danger.to_color32();
-    let error_fmt = TextFormat {
-        font_id: FontId::monospace(base_size),
-        color: danger_color,
-        underline: Stroke::new(1.0, danger_color),
-        ..Default::default()
-    };
-
+    body_start: usize,
+    content_end: usize,
+    body_id: u16,
+    escape_id: u16,
+) {
     let bytes = text.as_bytes();
+    let mut i = body_start;
+    let mut seg_start = i;
+    while i < content_end {
+        if bytes[i] == b'\\' {
+            if seg_start < i {
+                emitter.push_id(i - seg_start, body_id);
+            }
+            let esc_len = if i + 1 >= content_end {
+                1
+            } else if bytes[i + 1] == b'u'
+                && i + 6 <= content_end
+                && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+            {
+                6
+            } else {
+                1 + text[i + 1..content_end]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8)
+            };
+            emitter.push_id(esc_len, escape_id);
+            i += esc_len;
+            seg_start = i;
+        } else {
+            i += text[i..content_end]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+        }
+    }
+    if seg_start < content_end {
+        emitter.push_id(content_end - seg_start, body_id);
+    }
+}
+
+fn highlight_json_line(
+    emitter: &mut LineSpanEmitter<'_>,
+    full_line: &str,
+    after_line: &str,
+    state: &mut JsonLineState,
+    ids: &JsonStyleIds,
+) -> bool {
+    let bytes = full_line.as_bytes();
     let mut pos = 0usize;
+    let mut depends_on_next_non_ws = false;
+
+    if state.in_string {
+        let (token_end, is_closed) = scan_json_string_from(full_line, 0);
+        let content_end = if is_closed { token_end - 1 } else { token_end };
+        emit_json_string_body(emitter, full_line, 0, content_end, ids.str_val, ids.escape);
+        if is_closed {
+            emitter.push_id(token_end - content_end, ids.str_val);
+            state.in_string = false;
+        }
+        pos = token_end;
+    }
 
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -816,68 +1712,42 @@ fn build_json_layout_job(
             while end < bytes.len() && bytes[end].is_ascii_whitespace() {
                 end += 1;
             }
-            job.append(&text[pos..end], 0.0, base_fmt.clone());
+            emitter.push_id(end - pos, ids.base);
             pos = end;
             continue;
         }
 
         if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
-            job.append(&text[pos..pos + 1], 0.0, punct_fmt.clone());
+            emitter.push_id(1, ids.punct);
             pos += 1;
             continue;
         }
 
         if b == b'"' {
-            let (token_end, is_closed) = scan_json_string(text, pos);
+            let (token_end, is_closed) = scan_json_string_from(full_line, pos + 1);
             let is_key = if is_closed {
                 let mut look = token_end;
                 while look < bytes.len() && bytes[look].is_ascii_whitespace() {
                     look += 1;
                 }
-                bytes.get(look) == Some(&b':')
+                if look < bytes.len() {
+                    bytes[look] == b':'
+                } else {
+                    depends_on_next_non_ws = true;
+                    first_non_ascii_ws_byte(after_line) == Some(b':')
+                }
             } else {
+                state.in_string = true;
                 false
             };
 
-            let body_fmt = if is_key { &key_fmt } else { &str_fmt };
+            let body_id = if is_key { ids.key } else { ids.str_val };
             let content_end = if is_closed { token_end - 1 } else { token_end };
 
-            job.append(&text[pos..pos + 1], 0.0, body_fmt.clone());
-            let mut i = pos + 1;
-            let mut seg_start = i;
-            while i < content_end {
-                if bytes[i] == b'\\' {
-                    if seg_start < i {
-                        job.append(&text[seg_start..i], 0.0, body_fmt.clone());
-                    }
-                    let esc_len = if i + 1 >= content_end {
-                        1
-                    } else if bytes[i + 1] == b'u'
-                        && i + 6 <= content_end
-                        && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
-                    {
-                        6
-                    } else {
-                        1 + text[i + 1..content_end]
-                            .chars()
-                            .next()
-                            .map_or(1, char::len_utf8)
-                    };
-                    job.append(&text[i..i + esc_len], 0.0, escape_fmt.clone());
-                    i += esc_len;
-                    seg_start = i;
-                } else {
-                    i += text[i..content_end]
-                        .chars()
-                        .next()
-                        .map_or(1, char::len_utf8);
-                }
-            }
-            if seg_start < content_end {
-                job.append(&text[seg_start..content_end], 0.0, body_fmt.clone());
-            }
+            emitter.push_id(1, body_id);
+            emit_json_string_body(emitter, full_line, pos + 1, content_end, body_id, ids.escape);
             if is_closed {
-                job.append(&text[content_end..token_end], 0.0, body_fmt.clone());
+                emitter.push_id(token_end - content_end, body_id);
             }
             pos = token_end;
             continue;
@@ -912,34 +1782,35 @@ fn build_json_layout_job(
                     }
                 }
             }
-            job.append(&text[pos..end], 0.0, num_fmt.clone());
+            emitter.push_id(end - pos, ids.num);
             pos = end;
             continue;
         }
 
-        if let Some(ch) = text[pos..].chars().next() {
+        if let Some(ch) = full_line[pos..].chars().next() {
             if is_json_ident_char(ch) {
                 let prev_is_ident = pos > 0
-                    && text[..pos]
+                    && full_line[..pos]
                         .chars()
                         .next_back()
                         .is_some_and(is_json_ident_char);
                 let mut end = pos + ch.len_utf8();
-                while let Some(next_ch) = text[end..].chars().next() {
+                while let Some(next_ch) = full_line[end..].chars().next() {
                     if is_json_ident_char(next_ch) {
                         end += next_ch.len_utf8();
                     } else {
                         break;
                     }
                 }
-                let ident = &text[pos..end];
-                if !prev_is_ident && (ident == "true" || ident == "false") {
-                    job.append(ident, 0.0, bool_fmt.clone());
+                let ident = &full_line[pos..end];
+                let style_id = if !prev_is_ident && (ident == "true" || ident == "false") {
+                    ids.bool_val
                 } else if !prev_is_ident && ident == "null" {
-                    job.append(ident, 0.0, null_fmt.clone());
+                    ids.null_val
                 } else {
-                    job.append(ident, 0.0, error_fmt.clone());
-                }
+                    ids.error
+                };
+                emitter.push_id(end - pos, style_id);
                 pos = end;
                 continue;
             }
@@ -955,7 +1826,7 @@ fn build_json_layout_job(
                 {
                     break;
                 }
-                let Some(next_ch) = text[end..].chars().next() else {
+                let Some(next_ch) = full_line[end..].chars().next() else {
                     break;
                 };
                 if is_json_ident_char(next_ch) {
@@ -963,21 +1834,21 @@ fn build_json_layout_job(
                 }
                 end += next_ch.len_utf8();
             }
-            job.append(&text[pos..end], 0.0, error_fmt.clone());
+            emitter.push_id(end - pos, ids.error);
             pos = end;
         }
     }
 
-    job
+    depends_on_next_non_ws
 }
 
 fn is_json_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-fn scan_json_string(text: &str, start: usize) -> (usize, bool) {
+fn scan_json_string_from(text: &str, start: usize) -> (usize, bool) {
     let bytes = text.as_bytes();
-    let mut i = start + 1;
+    let mut i = start;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => {
@@ -1008,106 +1879,11 @@ enum XmlState {
     },
 }
 
-struct XmlFormats {
-    base: TextFormat,
-    punct: TextFormat,
-    comment: TextFormat,
-    code_fence: TextFormat,
-    pi: TextFormat,
-    tag_name: TextFormat,
-    attr_name: TextFormat,
-    attr_val: TextFormat,
-}
-
-fn build_xml_layout_job(
-    text: &str,
-    wrap_width: f32,
-    palette: &ThemePalette,
-    zoom: ZoomState,
-) -> LayoutJob {
-    let base_size = base_font_size(zoom);
-    let base_fmt = base_text_format(palette, base_size);
-    let mut job = new_layout_job(wrap_width);
-
-    if text.is_empty() {
-        job.append("", 0.0, base_fmt);
-        return job;
-    }
-
-    let fmts = XmlFormats {
-        base: base_fmt.clone(),
-        punct: punctuation_format(palette, base_size),
-        comment: TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.blockquote.to_color32(),
-            italics: true,
-            ..Default::default()
-        },
-        code_fence: TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.code_fence.to_color32(),
-            ..Default::default()
-        },
-        pi: TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.italic.to_color32(),
-            ..Default::default()
-        },
-        tag_name: TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.heading.to_color32(),
-            coords: bold_coords(),
-            ..Default::default()
-        },
-        attr_name: TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.bold.to_color32(),
-            ..Default::default()
-        },
-        attr_val: TextFormat {
-            font_id: FontId::monospace(base_size),
-            color: palette.editor.inline_code_fg.to_color32(),
-            ..Default::default()
-        },
-    };
-
-    let mut state = XmlState::Outside;
-    let mut line_start = 0usize;
-
-    while line_start < text.len() {
-        let line_end = match text[line_start..].find('\n') {
-            Some(rel) => line_start + rel + 1,
-            None => text.len(),
-        };
-
-        let full_line = &text[line_start..line_end];
-        let (line, nl) = if let Some(without_nl) = full_line.strip_suffix('\n') {
-            if let Some(without_crlf) = without_nl.strip_suffix('\r') {
-                (without_crlf, "\r\n")
-            } else {
-                (without_nl, "\n")
-            }
-        } else {
-            (full_line, "")
-        };
-
-        highlight_xml_line(&mut job, line, &mut state, &fmts);
-
-        if !nl.is_empty() {
-            job.append(nl, 0.0, base_fmt.clone());
-        }
-
-        line_start = line_end;
-    }
-
-    job
-}
-
 fn highlight_xml_line(
-    job: &mut LayoutJob,
+    emitter: &mut LineSpanEmitter<'_>,
     line: &str,
     state: &mut XmlState,
-    fmts: &XmlFormats,
+    ids: &XmlStyleIds,
 ) {
     let bytes = line.as_bytes();
     let mut pos = 0usize;
@@ -1118,75 +1894,75 @@ fn highlight_xml_line(
             XmlState::Comment => {
                 if let Some(rel) = rest.find("-->") {
                     let end = pos + rel + 3;
-                    job.append(&line[pos..end], 0.0, fmts.comment.clone());
+                    emitter.push_id(end - pos, ids.comment);
                     pos = end;
                     *state = XmlState::Outside;
                 } else {
-                    job.append(rest, 0.0, fmts.comment.clone());
+                    emitter.push_id(rest.len(), ids.comment);
                     pos = bytes.len();
                 }
             }
             XmlState::CData => {
                 if let Some(rel) = rest.find("]]>") {
                     if rel > 0 {
-                        job.append(&rest[..rel], 0.0, fmts.code_fence.clone());
+                        emitter.push_id(rel, ids.code_fence);
                     }
-                    job.append(&rest[rel..rel + 3], 0.0, fmts.punct.clone());
+                    emitter.push_id(3, ids.punct);
                     pos += rel + 3;
                     *state = XmlState::Outside;
                 } else {
-                    job.append(rest, 0.0, fmts.code_fence.clone());
+                    emitter.push_id(rest.len(), ids.code_fence);
                     pos = bytes.len();
                 }
             }
             XmlState::ProcessingInstruction => {
                 if let Some(rel) = rest.find("?>") {
                     let end = pos + rel + 2;
-                    job.append(&line[pos..end], 0.0, fmts.pi.clone());
+                    emitter.push_id(end - pos, ids.pi);
                     pos = end;
                     *state = XmlState::Outside;
                 } else {
-                    job.append(rest, 0.0, fmts.pi.clone());
+                    emitter.push_id(rest.len(), ids.pi);
                     pos = bytes.len();
                 }
             }
             XmlState::Declaration => {
                 if let Some(rel) = rest.find('>') {
                     let end = pos + rel + 1;
-                    job.append(&line[pos..end], 0.0, fmts.code_fence.clone());
+                    emitter.push_id(end - pos, ids.code_fence);
                     pos = end;
                     *state = XmlState::Outside;
                 } else {
-                    job.append(rest, 0.0, fmts.code_fence.clone());
+                    emitter.push_id(rest.len(), ids.code_fence);
                     pos = bytes.len();
                 }
             }
             XmlState::Outside => {
                 if rest.starts_with("<!--") {
-                    job.append(&line[pos..pos + 4], 0.0, fmts.comment.clone());
+                    emitter.push_id(4, ids.comment);
                     pos += 4;
                     *state = XmlState::Comment;
                 } else if rest.starts_with("<![CDATA[") {
-                    job.append(&line[pos..pos + 9], 0.0, fmts.punct.clone());
+                    emitter.push_id(9, ids.punct);
                     pos += 9;
                     *state = XmlState::CData;
                 } else if rest.starts_with("<?") {
-                    job.append(&line[pos..pos + 2], 0.0, fmts.pi.clone());
+                    emitter.push_id(2, ids.pi);
                     pos += 2;
                     *state = XmlState::ProcessingInstruction;
                 } else if rest.starts_with("<!") {
-                    job.append(&line[pos..pos + 2], 0.0, fmts.code_fence.clone());
+                    emitter.push_id(2, ids.code_fence);
                     pos += 2;
                     *state = XmlState::Declaration;
                 } else if rest.starts_with("</") {
-                    job.append(&line[pos..pos + 2], 0.0, fmts.punct.clone());
+                    emitter.push_id(2, ids.punct);
                     pos += 2;
                     *state = XmlState::InTag {
                         need_name: true,
                         attr_quote: None,
                     };
                 } else if bytes[pos] == b'<' {
-                    job.append(&line[pos..pos + 1], 0.0, fmts.punct.clone());
+                    emitter.push_id(1, ids.punct);
                     pos += 1;
                     *state = XmlState::InTag {
                         need_name: true,
@@ -1194,14 +1970,14 @@ fn highlight_xml_line(
                     };
                 } else if bytes[pos] == b'&' {
                     if let Some(ent_len) = parse_xml_entity(rest) {
-                        job.append(&line[pos..pos + ent_len], 0.0, fmts.code_fence.clone());
+                        emitter.push_id(ent_len, ids.code_fence);
                         pos += ent_len;
                     } else {
                         let mut end = pos + 1;
                         while end < bytes.len() && bytes[end] != b'<' && bytes[end] != b'&' {
                             end += line[end..].chars().next().map_or(1, char::len_utf8);
                         }
-                        job.append(&line[pos..end], 0.0, fmts.base.clone());
+                        emitter.push_id(end - pos, ids.base);
                         pos = end;
                     }
                 } else {
@@ -1209,7 +1985,7 @@ fn highlight_xml_line(
                     while end < bytes.len() && bytes[end] != b'<' && bytes[end] != b'&' {
                         end += line[end..].chars().next().map_or(1, char::len_utf8);
                     }
-                    job.append(&line[pos..end], 0.0, fmts.base.clone());
+                    emitter.push_id(end - pos, ids.base);
                     pos = end;
                 }
             }
@@ -1223,9 +1999,9 @@ fn highlight_xml_line(
                 while i < bytes.len() {
                     if bytes[i] == q {
                         if seg_start < i {
-                            job.append(&line[seg_start..i], 0.0, fmts.attr_val.clone());
+                            emitter.push_id(i - seg_start, ids.attr_val);
                         }
-                        job.append(&line[i..i + 1], 0.0, fmts.attr_val.clone());
+                        emitter.push_id(1, ids.attr_val);
                         i += 1;
                         closed = true;
                         break;
@@ -1233,9 +2009,9 @@ fn highlight_xml_line(
                     if bytes[i] == b'&' {
                         if let Some(ent_len) = parse_xml_entity(&line[i..]) {
                             if seg_start < i {
-                                job.append(&line[seg_start..i], 0.0, fmts.attr_val.clone());
+                                emitter.push_id(i - seg_start, ids.attr_val);
                             }
-                            job.append(&line[i..i + ent_len], 0.0, fmts.code_fence.clone());
+                            emitter.push_id(ent_len, ids.code_fence);
                             i += ent_len;
                             seg_start = i;
                             continue;
@@ -1244,7 +2020,7 @@ fn highlight_xml_line(
                     i += line[i..].chars().next().map_or(1, char::len_utf8);
                 }
                 if !closed && seg_start < i {
-                    job.append(&line[seg_start..i], 0.0, fmts.attr_val.clone());
+                    emitter.push_id(i - seg_start, ids.attr_val);
                 }
                 pos = i;
                 if closed {
@@ -1263,18 +2039,18 @@ fn highlight_xml_line(
                     while end < bytes.len() && bytes[end].is_ascii_whitespace() {
                         end += 1;
                     }
-                    job.append(&line[pos..end], 0.0, fmts.base.clone());
+                    emitter.push_id(end - pos, ids.base);
                     pos = end;
                 } else if rest.starts_with("/>") {
-                    job.append(&line[pos..pos + 2], 0.0, fmts.punct.clone());
+                    emitter.push_id(2, ids.punct);
                     pos += 2;
                     *state = XmlState::Outside;
                 } else if bytes[pos] == b'>' {
-                    job.append(&line[pos..pos + 1], 0.0, fmts.punct.clone());
+                    emitter.push_id(1, ids.punct);
                     pos += 1;
                     *state = XmlState::Outside;
                 } else if bytes[pos] == b'=' {
-                    job.append(&line[pos..pos + 1], 0.0, fmts.punct.clone());
+                    emitter.push_id(1, ids.punct);
                     pos += 1;
                     *state = XmlState::InTag {
                         need_name: false,
@@ -1282,7 +2058,7 @@ fn highlight_xml_line(
                     };
                 } else if bytes[pos] == b'"' || bytes[pos] == b'\'' {
                     let q = bytes[pos];
-                    job.append(&line[pos..pos + 1], 0.0, fmts.attr_val.clone());
+                    emitter.push_id(1, ids.attr_val);
                     pos += 1;
                     *state = XmlState::InTag {
                         need_name: false,
@@ -1292,7 +2068,7 @@ fn highlight_xml_line(
                     // Unclosed tag followed by a new `<` — recover cleanly.
                     *state = XmlState::Outside;
                 } else if bytes[pos] == b'/' {
-                    job.append(&line[pos..pos + 1], 0.0, fmts.punct.clone());
+                    emitter.push_id(1, ids.punct);
                     pos += 1;
                 } else {
                     let mut end = pos;
@@ -1305,12 +2081,12 @@ fn highlight_xml_line(
                         }
                         end += line[end..].chars().next().map_or(1, char::len_utf8);
                     }
-                    let fmt = if need_name {
-                        &fmts.tag_name
+                    let style_id = if need_name {
+                        ids.tag_name
                     } else {
-                        &fmts.attr_name
+                        ids.attr_name
                     };
-                    job.append(&line[pos..end], 0.0, fmt.clone());
+                    emitter.push_id(end - pos, style_id);
                     pos = end;
                     *state = XmlState::InTag {
                         need_name: false,
@@ -1398,41 +2174,31 @@ fn csv_cell_format(
     fmt
 }
 
-fn build_csv_layout_job(
-    text: &str,
-    csv_delimiter: CsvDelimiter,
-    csv_has_header: bool,
-    wrap_width: f32,
-    palette: &ThemePalette,
-    zoom: ZoomState,
-) -> LayoutJob {
-    let base_size = base_font_size(zoom);
-    let base_fmt = base_text_format(palette, base_size);
-    let punct_fmt = punctuation_format(palette, base_size);
-    let mut job = new_layout_job(wrap_width);
-
-    if text.is_empty() {
-        job.append("", 0.0, base_fmt);
-        return job;
+fn csv_cell_style_id(ids: &CsvStyleIds, col_idx: usize, is_header: bool) -> u16 {
+    if is_header {
+        ids.header_cols[col_idx % 6]
+    } else {
+        ids.body_cols[col_idx % 6]
     }
+}
 
-    let delim = csv_delimiter
-        .as_byte()
-        .unwrap_or_else(|| crate::structured::csv::detect_csv_delimiter(text));
-    let bytes = text.as_bytes();
+fn highlight_csv_line(
+    emitter: &mut LineSpanEmitter<'_>,
+    line: &str,
+    nl: &str,
+    state: &mut CsvLineState,
+    delim: u8,
+    ids: &CsvStyleIds,
+) {
+    let bytes = line.as_bytes();
     let mut pos = 0usize;
-    let mut row_idx = 0usize;
-    let mut col_idx = 0usize;
-    let mut in_quotes = false;
-    let mut at_field_start = true;
 
     while pos < bytes.len() {
-        if in_quotes {
+        if state.in_quotes {
             if bytes[pos] == b'"' {
                 if bytes.get(pos + 1) == Some(&b'"') {
                     // Escaped `""` inside quoted field -> scan full quoted text run including `""`
-                    let fmt =
-                        csv_cell_format(palette, base_size, col_idx, csv_has_header && row_idx == 0);
+                    let style_id = csv_cell_style_id(ids, state.col_idx, state.is_header);
                     let mut end = pos + 2;
                     while end < bytes.len() {
                         if bytes[end] == b'"' {
@@ -1442,29 +2208,17 @@ fn build_csv_layout_job(
                             }
                             break;
                         }
-                        if bytes[end] == b'\n'
-                            || (bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n'))
-                        {
-                            break;
-                        }
-                        end += text[end..].chars().next().map_or(1, char::len_utf8);
+                        end += line[end..].chars().next().map_or(1, char::len_utf8);
                     }
-                    job.append(&text[pos..end], 0.0, fmt);
+                    emitter.push_id(end - pos, style_id);
                     pos = end;
                 } else {
-                    job.append(&text[pos..pos + 1], 0.0, punct_fmt.clone());
+                    emitter.push_id(1, ids.punct);
                     pos += 1;
-                    in_quotes = false;
+                    state.in_quotes = false;
                 }
-            } else if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
-                job.append(&text[pos..pos + 2], 0.0, base_fmt.clone());
-                pos += 2;
-            } else if bytes[pos] == b'\n' {
-                job.append(&text[pos..pos + 1], 0.0, base_fmt.clone());
-                pos += 1;
             } else {
-                let fmt =
-                    csv_cell_format(palette, base_size, col_idx, csv_has_header && row_idx == 0);
+                let style_id = csv_cell_style_id(ids, state.col_idx, state.is_header);
                 let mut end = pos;
                 while end < bytes.len() {
                     if bytes[end] == b'"' {
@@ -1474,57 +2228,44 @@ fn build_csv_layout_job(
                         }
                         break;
                     }
-                    if bytes[end] == b'\n'
-                        || (bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n'))
-                    {
-                        break;
-                    }
-                    end += text[end..].chars().next().map_or(1, char::len_utf8);
+                    end += line[end..].chars().next().map_or(1, char::len_utf8);
                 }
-                job.append(&text[pos..end], 0.0, fmt);
+                emitter.push_id(end - pos, style_id);
                 pos = end;
             }
-        } else if at_field_start && bytes[pos] == b'"' {
-            job.append(&text[pos..pos + 1], 0.0, punct_fmt.clone());
+        } else if state.at_field_start && bytes[pos] == b'"' {
+            emitter.push_id(1, ids.punct);
             pos += 1;
-            in_quotes = true;
-            at_field_start = false;
+            state.in_quotes = true;
+            state.at_field_start = false;
         } else if bytes[pos] == delim {
-            job.append(&text[pos..pos + 1], 0.0, punct_fmt.clone());
+            emitter.push_id(1, ids.punct);
             pos += 1;
-            col_idx += 1;
-            at_field_start = true;
-        } else if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
-            job.append(&text[pos..pos + 2], 0.0, base_fmt.clone());
-            pos += 2;
-            row_idx += 1;
-            col_idx = 0;
-            at_field_start = true;
-        } else if bytes[pos] == b'\n' {
-            job.append(&text[pos..pos + 1], 0.0, base_fmt.clone());
-            pos += 1;
-            row_idx += 1;
-            col_idx = 0;
-            at_field_start = true;
+            state.col_idx += 1;
+            state.at_field_start = true;
         } else {
-            let fmt = csv_cell_format(palette, base_size, col_idx, csv_has_header && row_idx == 0);
+            let style_id = csv_cell_style_id(ids, state.col_idx, state.is_header);
             let mut end = pos;
             while end < bytes.len() {
-                if bytes[end] == delim
-                    || bytes[end] == b'\n'
-                    || (bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n'))
-                {
+                if bytes[end] == delim {
                     break;
                 }
-                end += text[end..].chars().next().map_or(1, char::len_utf8);
+                end += line[end..].chars().next().map_or(1, char::len_utf8);
             }
-            job.append(&text[pos..end], 0.0, fmt);
+            emitter.push_id(end - pos, style_id);
             pos = end;
-            at_field_start = false;
+            state.at_field_start = false;
         }
     }
 
-    job
+    if !nl.is_empty() {
+        emitter.push_id(nl.len(), ids.base);
+        if !state.in_quotes {
+            state.is_header = false;
+            state.col_idx = 0;
+            state.at_field_start = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1969,5 +2710,293 @@ Trailing line without newline";
             ZoomState::default(),
         );
         assert_layout_job_contiguous("", &empty_job);
+    }
+
+    fn assert_jobs_equivalent(text: &str, incremental: &LayoutJob, full: &LayoutJob) {
+        assert_layout_job_contiguous(text, incremental);
+        assert_layout_job_contiguous(text, full);
+        assert_eq!(incremental.sections, full.sections);
+    }
+
+    #[test]
+    fn incremental_markdown_relexes_only_dirty_and_propagated_lines() {
+        let palette = dummy_palette();
+        let zoom = ZoomState::default();
+        let mut hl = IncrementalHighlighter::new();
+
+        let mut lines: Vec<String> = (0..200)
+            .map(|i| format!("Line {i}: **bold** and `code_{i}` 🚀\n"))
+            .collect();
+        let text0: String = lines.concat();
+        let job0 = hl.build_layout_job(
+            &text0,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            600.0,
+            &palette,
+            zoom,
+        );
+        assert_eq!(hl.last_stats().total_lines, 200);
+        assert_eq!(hl.last_stats().relexed_lines, 200);
+        assert!(!hl.last_stats().was_incremental);
+        assert_layout_job_contiguous(&text0, &job0);
+
+        // Wrap-width-only change re-lexes 0 lines.
+        let job_wrap = hl.build_layout_job(
+            &text0,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        assert_eq!(hl.last_stats().relexed_lines, 0);
+        assert!(hl.last_stats().was_incremental);
+        assert!((job_wrap.wrap.max_width - 900.0).abs() < f32::EPSILON);
+
+        // Single-line edit in the middle re-lexes only 1 line.
+        lines[100] = "Line 100: **edited** *italic* [link](https://example.com) 中文\n".to_owned();
+        let text1: String = lines.concat();
+        let job1 = hl.build_layout_job(
+            &text1,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        let full1 = build_markdown_layout_job(&text1, 900.0, &palette, zoom);
+        assert_eq!(hl.last_stats().relexed_lines, 1);
+        assert!(hl.last_stats().was_incremental);
+        assert_jobs_equivalent(&text1, &job1, &full1);
+
+        // Splitting a line with `\n` re-lexes only 2 lines.
+        lines[50] = "Split first half\nSplit second half\n".to_owned();
+        let text2: String = lines.concat();
+        let job2 = hl.build_layout_job(
+            &text2,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        let full2 = build_markdown_layout_job(&text2, 900.0, &palette, zoom);
+        assert_eq!(hl.last_stats().relexed_lines, 2);
+        assert_jobs_equivalent(&text2, &job2, &full2);
+
+        // Joining two lines (deleting `\n`) re-lexes only 1 line.
+        lines[50] = "Split first halfSplit second half\n".to_owned();
+        let text3: String = lines.concat();
+        let job3 = hl.build_layout_job(
+            &text3,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        let full3 = build_markdown_layout_job(&text3, 900.0, &palette, zoom);
+        assert_eq!(hl.last_stats().relexed_lines, 1);
+        assert_jobs_equivalent(&text3, &job3, &full3);
+
+        // Opening and closing a fenced code block propagates only through the closing fence.
+        lines[20] = "```rust\n".to_owned();
+        lines[25] = "```\n".to_owned();
+        let text4: String = lines.concat();
+        let job4 = hl.build_layout_job(
+            &text4,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        let full4 = build_markdown_layout_job(&text4, 900.0, &palette, zoom);
+        assert_eq!(hl.last_stats().relexed_lines, 6);
+        assert_jobs_equivalent(&text4, &job4, &full4);
+
+        // Toggling the opening fence off propagates ONLY lines 20..=25 (6 lines), not lines 26..200.
+        lines[20] = "plain line 20\n".to_owned();
+        let text5: String = lines.concat();
+        let job5 = hl.build_layout_job(
+            &text5,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        let full5 = build_markdown_layout_job(&text5, 900.0, &palette, zoom);
+        // Line 25 is now an opening fence (` ``` `), so state diverges onward from 25; restore 25 too:
+        assert_jobs_equivalent(&text5, &job5, &full5);
+
+        lines[25] = "plain line 25\n".to_owned();
+        let text6: String = lines.concat();
+        let job6 = hl.build_layout_job(
+            &text6,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        let full6 = build_markdown_layout_job(&text6, 900.0, &palette, zoom);
+        assert_jobs_equivalent(&text6, &job6, &full6);
+
+        // Put back a bounded fence on 20..=25, then delete a line inside it -> at most 1 line
+        // re-lexed (0 when the removed line doesn't share a prefix with the next line).
+        lines[20] = "```rust\n".to_owned();
+        lines[22] = "fn unique_body() {}\n".to_owned();
+        lines[25] = "```\n".to_owned();
+        let text7: String = lines.concat();
+        let _ = hl.build_layout_job(
+            &text7,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        lines.remove(22);
+        let text8: String = lines.concat();
+        let job8 = hl.build_layout_job(
+            &text8,
+            FileType::Markdown,
+            CsvDelimiter::Auto,
+            true,
+            900.0,
+            &palette,
+            zoom,
+        );
+        let full8 = build_markdown_layout_job(&text8, 900.0, &palette, zoom);
+        assert_eq!(hl.last_stats().relexed_lines, 0);
+        assert_jobs_equivalent(&text8, &job8, &full8);
+    }
+
+    #[test]
+    fn incremental_xml_json_csv_match_full_across_multiline_state_and_edge_edits() {
+        let palette = dummy_palette();
+        let zoom = ZoomState::default();
+
+        // --- XML ---
+        let mut xml_hl = IncrementalHighlighter::new();
+        let xml_steps = [
+            "<root>\n  <a id=\"1\">one</a>\n  <b>two</b>\n  <c>three</c>\n</root>",
+            "<root>\n  <!-- <a id=\"1\">one</a>\n  <b>two</b>\n  <c>three</c> -->\n</root>",
+            "<root>\n  <!-- <a id=\"1\">one</a>\n  <b>edited</b>\n  <c>three</c> -->\n</root>",
+            "<root>\n  <a id=\"1\">one</a>\n  <b>edited</b>\n  <c>three</c>\n</root>",
+            "<root>\r\n  <tag attr=\"multi\r\nline &amp; 🚀\"/>\r\n</root>",
+            "<root>\n  <tag attr=\"single &amp; 🚀\"/>\n</root>",
+            "",
+            "<a/>",
+        ];
+        for (idx, step) in xml_steps.iter().enumerate() {
+            let inc = xml_hl.build_layout_job(
+                step,
+                FileType::Xml,
+                CsvDelimiter::Auto,
+                true,
+                700.0,
+                &palette,
+                zoom,
+            );
+            let full = build_layout_job(
+                step,
+                FileType::Xml,
+                CsvDelimiter::Auto,
+                true,
+                700.0,
+                &palette,
+                zoom,
+            );
+            assert_jobs_equivalent(step, &inc, &full);
+            if idx == 2 {
+                assert_eq!(xml_hl.last_stats().relexed_lines, 1);
+            }
+        }
+
+        // --- JSON (including cross-line `"key"\n:` lookahead and multiline unclosed strings) ---
+        let mut json_hl = IncrementalHighlighter::new();
+        let json_steps = [
+            "{\n  \"a\": 1,\n  \"b\"\n  : true,\n  \"c\": \"hi\"\n}",
+            // Remove `:` on line 3 -> line 2 (`"b"`) must turn from key to string!
+            "{\n  \"a\": 1,\n  \"b\"\n  , true,\n  \"c\": \"hi\"\n}",
+            // Put `:` back -> line 2 (`"b"`) must turn back into key!
+            "{\n  \"a\": 1,\n  \"b\"\n  : true,\n  \"c\": \"hi\"\n}",
+            // Edit inside line 4 only -> re-lexes only 1 line.
+            "{\n  \"a\": 1,\n  \"b\"\n  : true,\n  \"c\": \"hello\\n🚀\"\n}",
+            // Unclosed multiline string with escaped EOL.
+            "{\n  \"a\": \"open\\\nstill string\"\n}",
+            // Close the string on line 1.
+            "{\n  \"a\": \"closed\",\n  \"b\": null\n}",
+        ];
+        for (idx, step) in json_steps.iter().enumerate() {
+            let inc = json_hl.build_layout_job(
+                step,
+                FileType::Json,
+                CsvDelimiter::Auto,
+                true,
+                700.0,
+                &palette,
+                zoom,
+            );
+            let full = build_layout_job(
+                step,
+                FileType::Json,
+                CsvDelimiter::Auto,
+                true,
+                700.0,
+                &palette,
+                zoom,
+            );
+            assert_jobs_equivalent(step, &inc, &full);
+            if idx == 3 {
+                assert_eq!(json_hl.last_stats().relexed_lines, 1);
+            }
+        }
+
+        // --- CSV (including multiline quoted cell propagation and CRLF/EOF edits) ---
+        let mut csv_hl = IncrementalHighlighter::new();
+        let csv_steps = [
+            "h0,h1,h2\r\na,b,c\r\nd,e,f\r\ng,h,i",
+            "h0,h1,h2\r\na,\"b\r\nd,e\",f\r\ng,h,i",
+            "h0,h1,h2\r\na,\"b\r\nd,e\",f\r\ng,edited,i",
+            "h0,h1,h2\r\na,\"b\r\nd,e\",f\r\ng,edited,i_tail",
+            "h0;h1;h2\n1;2;3\n4;5;6",
+        ];
+        for (idx, step) in csv_steps.iter().enumerate() {
+            let inc = csv_hl.build_layout_job(
+                step,
+                FileType::Csv,
+                CsvDelimiter::Auto,
+                true,
+                700.0,
+                &palette,
+                zoom,
+            );
+            let full = build_layout_job(
+                step,
+                FileType::Csv,
+                CsvDelimiter::Auto,
+                true,
+                700.0,
+                &palette,
+                zoom,
+            );
+            assert_jobs_equivalent(step, &inc, &full);
+            if idx == 2 || idx == 3 {
+                assert_eq!(csv_hl.last_stats().relexed_lines, 1);
+            }
+        }
     }
 }

@@ -8,6 +8,9 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     ".mdown",
     ".mkd",
     ".mdx",
+    // Mermaid
+    ".mmd",
+    ".mermaid",
     // JSON
     ".json",
     ".geojson",

@@ -8,6 +8,10 @@ use egui::{
     Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
+use crate::editor::diff::{
+    LineDiffKind, SourceDiffIndex, blend_diff_bg, diff_bar_color, diff_bg_pattern_shape,
+    diff_delete_color, paint_diff_bar, paint_diff_deletion_ribbon,
+};
 use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{DiagramBadgeKind, DiagramGraph, DiagramNode, StructuredMenuContext};
@@ -269,6 +273,7 @@ impl DiagramViewState {
         graph: &DiagramGraph,
         doc_version: u64,
         menu_ctx: StructuredMenuContext,
+        diff: Option<&SourceDiffIndex>,
         palette: &ThemePalette,
         zoom: ZoomState,
         i18n: &I18n,
@@ -555,6 +560,31 @@ impl DiagramViewState {
             );
             let card_hovered = pointer_pos.is_some_and(|p| screen_rect.contains(p)) && !pointer_over_hud;
 
+            let has_window_hidden = !is_collapsed && card.window_hidden_children > 0;
+            let card_has_direct_deletion = diff.is_some_and(|d| {
+                let (ns, ne) = d.line_span_for_bytes(node.byte_offset, node.byte_end);
+                if !d.has_deletion_in_line_range(ns + 1, ne) {
+                    return false;
+                }
+                if is_collapsed || has_window_hidden || node.children.is_empty() {
+                    return true;
+                }
+                // Check if any deletion boundary inside this card lies outside its visible child cards.
+                d.line_diff
+                    .deleted_boundaries
+                    .iter()
+                    .copied()
+                    .filter(|&b| b > ns && b <= ne)
+                    .any(|b| {
+                        !node.children.iter().any(|child_id| {
+                            self.layout.cards.get(child_id).is_some_and(|cc| {
+                                let child = &graph.nodes[cc.node_idx];
+                                let (cs, ce) = d.line_span_for_bytes(child.byte_offset, child.byte_end);
+                                b > cs && b <= ce
+                            })
+                        })
+                    })
+            });
             paint_diagram_card(
                 cards_ui.painter(),
                 node,
@@ -568,6 +598,9 @@ impl DiagramViewState {
                     None
                 },
                 card_hovered,
+                is_collapsed || has_window_hidden,
+                card_has_direct_deletion,
+                diff,
                 palette,
                 i18n,
             );
@@ -1355,6 +1388,7 @@ fn prop_index_at_screen_y(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn paint_diagram_card(
     painter: &egui::Painter,
     node: &DiagramNode,
@@ -1364,28 +1398,74 @@ fn paint_diagram_card(
     is_selected: bool,
     selected_prop_idx: Option<usize>,
     is_hovered: bool,
+    has_hidden_descendants: bool,
+    card_has_direct_deletion: bool,
+    diff: Option<&SourceDiffIndex>,
     palette: &ThemePalette,
     i18n: &I18n,
 ) {
     let glyph_scale = scale / TEXT_RASTER_SCALE;
     let rounding = CornerRadius::same((6.0 * scale).round().clamp(3.0, 12.0) as u8);
+
+    // Compute per-card and per-property diff status against last-saved source baseline.
+    let (card_diff_kind, card_has_deleted) = if let Some(d) = diff {
+        let full = d.status_for_byte_range(node.byte_offset, node.byte_end);
+        let head = d.status_for_line(d.line_of_byte(node.byte_offset));
+        let any_prop_changed = node.props.iter().any(|p| {
+            p.byte_end > p.byte_offset
+                && d.status_for_byte_range(p.byte_offset, p.byte_end).kind
+                    != LineDiffKind::Unchanged
+        });
+        let kind = if full.kind == LineDiffKind::Added {
+            LineDiffKind::Added
+        } else if head != LineDiffKind::Unchanged
+            || any_prop_changed
+            || (has_hidden_descendants && full.kind != LineDiffKind::Unchanged)
+        {
+            LineDiffKind::Modified
+        } else {
+            LineDiffKind::Unchanged
+        };
+        (kind, card_has_direct_deletion)
+    } else {
+        (LineDiffKind::Unchanged, false)
+    };
+
     let border_color = if is_selected {
         palette.ui.accent.to_color32()
+    } else if let Some(diff_c) = diff_bar_color(card_diff_kind, palette) {
+        diff_c
+    } else if card_has_deleted {
+        diff_delete_color(palette)
     } else if is_hovered {
         blend_color(palette.ui.border.to_color32(), palette.ui.accent.to_color32(), 0.55)
     } else {
         palette.ui.border.to_color32()
     };
-    let border_w = if is_selected { 2.0 } else { 1.0 };
+    let border_w = if is_selected || card_diff_kind != LineDiffKind::Unchanged || card_has_deleted {
+        2.0
+    } else {
+        1.0
+    };
 
     // 1. Fill card background first; paint outer border stroke LAST so header/zebra fills never split it.
-    painter.rect_filled(screen_rect, rounding, palette.ui.bg_elevated.to_color32());
+    let card_bg = if card_diff_kind == LineDiffKind::Added {
+        blend_diff_bg(palette.ui.bg_elevated.to_color32(), card_diff_kind, palette, 0.14)
+    } else {
+        palette.ui.bg_elevated.to_color32()
+    };
+    painter.rect_filled(screen_rect, rounding, card_bg);
 
     // 2. Fill header background.
     let header_h = card.header_h * scale;
     let header_rect = Rect::from_min_size(screen_rect.min, Vec2::new(screen_rect.width(), header_h));
     let badge_tint = badge_kind_color(node.badge_kind, palette);
-    let header_bg = blend_color(palette.ui.bg_toolbar.to_color32(), badge_tint, 0.20);
+    let base_header_bg = blend_color(palette.ui.bg_toolbar.to_color32(), badge_tint, 0.20);
+    let header_bg = if card_diff_kind != LineDiffKind::Unchanged {
+        blend_diff_bg(base_header_bg, card_diff_kind, palette, 0.28)
+    } else {
+        base_header_bg
+    };
     let header_rounding = CornerRadius {
         nw: rounding.nw,
         ne: rounding.ne,
@@ -1401,17 +1481,57 @@ fn paint_diagram_card(
         },
     };
     painter.rect_filled(header_rect, header_rounding, header_bg);
+    if card_diff_kind != LineDiffKind::Unchanged {
+        let inset_hdr = header_rect.shrink2(Vec2::new(border_w, 0.0));
+        if let Some(shape) = diff_bg_pattern_shape(
+            painter.ctx(),
+            inset_hdr,
+            screen_rect.min,
+            card_diff_kind,
+            palette,
+        ) {
+            painter.add(shape);
+        }
+        let strip_w = (4.5 * scale).clamp(3.0, 6.0);
+        let strip = Rect::from_min_size(
+            Pos2::new(header_rect.left() + border_w, header_rect.top() + border_w),
+            Vec2::new(strip_w, (header_h - border_w).max(1.0)),
+        );
+        paint_diff_bar(painter, strip, screen_rect.min, card_diff_kind, palette);
+    }
 
     // 3. Property rows (matching bottom corner radius when last row is striped).
     let pad_x = card.pad_x * scale;
     let prop_h = card.prop_row_h * scale;
     let mut y = header_rect.bottom();
+    let node_start_line = diff.map(|d| d.line_of_byte(node.byte_offset)).unwrap_or(0);
+    let mut prev_prop_end_line: Option<usize> = None;
 
     for (idx, prop) in node.props.iter().take(card.visible_props).enumerate() {
         let row_rect = Rect::from_min_size(
             Pos2::new(screen_rect.left(), y),
             Vec2::new(screen_rect.width(), prop_h),
         );
+        let prop_diff_kind = if let Some(d) = diff
+            && prop.byte_end > prop.byte_offset
+        {
+            let (p_start, p_end) = d.line_span_for_bytes(prop.byte_offset, prop.byte_end);
+            let del_check_start = prev_prop_end_line.map_or(node_start_line + 1, |pe| pe + 1);
+            if d.has_deletion_in_line_range(del_check_start, p_start) {
+                paint_diff_deletion_ribbon(
+                    painter,
+                    row_rect.left() + border_w,
+                    row_rect.right() - border_w,
+                    row_rect.top(),
+                    None,
+                    palette,
+                );
+            }
+            prev_prop_end_line = Some(p_end);
+            d.status_for_byte_range(prop.byte_offset, prop.byte_end).kind
+        } else {
+            LineDiffKind::Unchanged
+        };
         let is_prop_selected = selected_prop_idx == Some(idx);
         if is_prop_selected || idx % 2 == 1 {
             let is_bottom_row = idx + 1 == card.visible_props && card.overflow_props == 0;
@@ -1431,6 +1551,24 @@ fn paint_diagram_card(
                 palette.preview.table_stripe_bg.to_color32()
             };
             painter.rect_filled(row_rect, row_rounding, fill);
+        }
+        if prop_diff_kind != LineDiffKind::Unchanged {
+            let inset_row = row_rect.shrink2(Vec2::new(border_w, 0.0));
+            if let Some(shape) = diff_bg_pattern_shape(
+                painter.ctx(),
+                inset_row,
+                screen_rect.min,
+                prop_diff_kind,
+                palette,
+            ) {
+                painter.add(shape);
+            }
+            let strip_w = (4.0 * scale).clamp(2.5, 5.5);
+            let strip = Rect::from_min_size(
+                Pos2::new(row_rect.left() + border_w, row_rect.top()),
+                Vec2::new(strip_w, prop_h),
+            );
+            paint_diff_bar(painter, strip, screen_rect.min, prop_diff_kind, palette);
         }
 
         let key_color = palette.editor.heading.to_color32();
@@ -1606,6 +1744,16 @@ fn paint_diagram_card(
     }
 
     // 7. Paint continuous outer card border LAST so nothing overlaps or splits it.
+    if card_has_deleted {
+        paint_diff_deletion_ribbon(
+            painter,
+            screen_rect.left() + border_w,
+            screen_rect.right() - border_w,
+            screen_rect.bottom() - border_w - 1.5,
+            None,
+            palette,
+        );
+    }
     painter.rect_stroke(
         screen_rect,
         rounding,
@@ -2309,7 +2457,7 @@ mod tests {
         let mut state = DiagramViewState::default();
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
             let actions =
-                state.show(ui, &json_graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+                state.show(ui, &json_graph, 1, menu_ctx, None, &palette, ZoomState::default(), &i18n);
             assert!(actions.is_empty());
         });
         assert!(!out1.shapes.is_empty());
@@ -2374,7 +2522,7 @@ mod tests {
         };
         let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
             let actions =
-                state.show(ui, &csv_graph, 2, menu_ctx, &palette, ZoomState::default(), &i18n);
+                state.show(ui, &csv_graph, 2, menu_ctx, None, &palette, ZoomState::default(), &i18n);
             assert!(actions.is_empty());
         });
         assert!(!out2.shapes.is_empty());
@@ -2403,7 +2551,7 @@ mod tests {
 
         state.canvas_zoom = 1.0;
         let mut out_100 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+            state.show(ui, &graph, 1, menu_ctx, None, &palette, ZoomState::default(), &i18n);
         });
         let text_scales_100: Vec<f32> = out_100
             .shapes
@@ -2417,7 +2565,7 @@ mod tests {
 
         state.canvas_zoom = 1.07;
         let mut out_107 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+            state.show(ui, &graph, 1, menu_ctx, None, &palette, ZoomState::default(), &i18n);
         });
         let text_scales_107: Vec<f32> = out_107
             .shapes
@@ -2448,6 +2596,9 @@ mod tests {
                 false,
                 None,
                 false,
+                false,
+                false,
+                None,
                 &palette,
                 &i18n,
             );
@@ -2594,7 +2745,7 @@ mod tests {
 
         let mut state = DiagramViewState::default();
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+            state.show(ui, &graph, 1, menu_ctx, None, &palette, ZoomState::default(), &i18n);
         });
         out1.textures_delta.clear();
         assert_eq!(state.layout.cards.len(), DIAGRAM_WINDOW_MAX_NODES);
@@ -2607,7 +2758,7 @@ mod tests {
         assert_eq!(state.focus_node, Some(1101));
 
         let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &graph, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+            state.show(ui, &graph, 1, menu_ctx, None, &palette, ZoomState::default(), &i18n);
         });
         out2.textures_delta.clear();
         assert_eq!(state.layout.cards.len(), DIAGRAM_WINDOW_MAX_NODES);

@@ -3,6 +3,10 @@ use std::collections::HashSet;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+use crate::editor::diff::{
+    LineDiffKind, SourceDiffIndex, diff_bg_pattern_shape, paint_diff_bar,
+    paint_diff_deletion_ribbon,
+};
 use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{StructuredMenuContext, TreeNode, ValueKind};
@@ -34,6 +38,7 @@ pub(crate) struct FlatTreeRow {
     pub path: String,
     pub copy_value: String,
     pub byte_offset: usize,
+    pub byte_end: usize,
     pub badge: Option<String>,
 }
 
@@ -85,6 +90,7 @@ impl TreeViewState {
         root: Option<&TreeNode>,
         doc_version: u64,
         menu_ctx: StructuredMenuContext,
+        diff: Option<&SourceDiffIndex>,
         palette: &ThemePalette,
         zoom: ZoomState,
         i18n: &I18n,
@@ -154,14 +160,19 @@ impl TreeViewState {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row_idx in range {
                 let row = &self.flat_rows[row_idx];
+                let prev_row = row_idx.checked_sub(1).and_then(|i| self.flat_rows.get(i));
+                let is_last_row = row_idx + 1 == total_rows;
                 render_tree_row(
                     ui,
                     row_idx,
                     row,
+                    prev_row,
+                    is_last_row,
                     row_h,
                     selected_id == Some(row.id),
                     has_filter,
                     menu_ctx,
+                    diff,
                     palette,
                     zoom,
                     i18n,
@@ -424,6 +435,7 @@ fn flatten_expanded(
         path: node.path.clone(),
         copy_value: node.copy_value.clone(),
         byte_offset: node.byte_offset,
+        byte_end: node.byte_end,
         badge: node.badge.clone(),
     });
     if is_expanded {
@@ -464,6 +476,7 @@ fn flatten_filtered(
         path: node.path.clone(),
         copy_value: node.copy_value.clone(),
         byte_offset: node.byte_offset,
+        byte_end: node.byte_end,
         badge: node.badge.clone(),
     });
 
@@ -560,10 +573,13 @@ fn render_tree_row(
     ui: &mut egui::Ui,
     row_idx: usize,
     row: &FlatTreeRow,
+    prev_row: Option<&FlatTreeRow>,
+    is_last_row: bool,
     row_h: f32,
     is_selected: bool,
     has_filter: bool,
     menu_ctx: StructuredMenuContext,
+    diff: Option<&SourceDiffIndex>,
     palette: &ThemePalette,
     zoom: ZoomState,
     i18n: &I18n,
@@ -582,8 +598,47 @@ fn render_tree_row(
         Sense::click(),
     );
 
+    // Compute per-row diff kind (Added / Modified) and deletion indicator.
+    let (diff_kind, diff_full_tint, del_above, del_below) = if let Some(d) = diff {
+        let full = d.status_for_byte_range(row.byte_offset, row.byte_end);
+        let (start_line, end_line) = d.line_span_for_bytes(row.byte_offset, row.byte_end);
+        let head = d.status_for_line(start_line);
+        let (kind, full_tint, inside_del) = if !row.has_children {
+            (full.kind, full.kind != LineDiffKind::Unchanged, full.has_deleted)
+        } else if full.kind == LineDiffKind::Added {
+            (LineDiffKind::Added, true, false)
+        } else if head != LineDiffKind::Unchanged {
+            (head, true, !row.is_expanded && full.has_deleted)
+        } else if !row.is_expanded && full.kind != LineDiffKind::Unchanged {
+            (LineDiffKind::Modified, true, full.has_deleted)
+        } else if row.is_expanded && full.kind != LineDiffKind::Unchanged {
+            (LineDiffKind::Modified, false, false)
+        } else {
+            (LineDiffKind::Unchanged, false, !row.is_expanded && full.has_deleted)
+        };
+
+        let above = if let Some(prev) = prev_row {
+            let (prev_start, prev_end) = d.line_span_for_bytes(prev.byte_offset, prev.byte_end);
+            if prev.depth < row.depth {
+                // `prev` is the parent container; catch deletions before the first child.
+                d.has_deletion_in_line_range(prev_start + 1, start_line)
+            } else if prev.byte_end <= row.byte_offset {
+                // Sibling or end-of-previous-subtree -> catch deletions in the gap.
+                d.has_deletion_in_line_range(prev_end + 1, start_line)
+            } else {
+                false
+            }
+        } else {
+            d.has_deletion_in_line_range(0, start_line)
+        };
+        let trailing_del = is_last_row && d.has_deletion_at_or_after(end_line + 1);
+        (kind, full_tint, above, inside_del || trailing_del)
+    } else {
+        (LineDiffKind::Unchanged, false, false, false)
+    };
+
     let hovered = ui.rect_contains_pointer(row_rect);
-    let row_bg = if is_selected {
+    let base_bg = if is_selected {
         Some(blend_color(
             palette.preview.bg.to_color32(),
             palette.ui.accent.to_color32(),
@@ -603,13 +658,50 @@ fn render_tree_row(
         None
     };
 
-    if let Some(bg) = row_bg {
+    if let Some(bg) = base_bg {
         ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
+    }
+    let pattern_anchor = Pos2::new(row_rect.left(), row_rect.top() - (row_idx as f32) * row_h);
+    if diff_full_tint
+        && let Some(shape) =
+            diff_bg_pattern_shape(ui.ctx(), row_rect, pattern_anchor, diff_kind, palette)
+    {
+        ui.painter().add(shape);
+    }
+    if diff_kind != LineDiffKind::Unchanged {
+        let bar_w = if diff_full_tint { 5.0 } else { 2.5 };
+        let bar_x = if is_selected {
+            row_rect.left() + 3.5
+        } else {
+            row_rect.left()
+        };
+        let bar = Rect::from_min_size(Pos2::new(bar_x, row_rect.top()), Vec2::new(bar_w, row_h));
+        paint_diff_bar(ui.painter(), bar, pattern_anchor, diff_kind, palette);
     }
     if is_selected {
         let bar = Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h));
         ui.painter()
             .rect_filled(bar, CornerRadius::ZERO, palette.ui.accent.to_color32());
+    }
+    if del_above {
+        paint_diff_deletion_ribbon(
+            ui.painter(),
+            row_rect.left(),
+            row_rect.right(),
+            row_rect.top(),
+            Some(row_rect.left()),
+            palette,
+        );
+    }
+    if del_below {
+        paint_diff_deletion_ribbon(
+            ui.painter(),
+            row_rect.left(),
+            row_rect.right(),
+            row_rect.bottom() - 1.5,
+            Some(row_rect.left()),
+            palette,
+        );
     }
 
     let left_pad = zoom.scaled(8.0).round();
@@ -1080,7 +1172,7 @@ mod tests {
         };
         let i18n = I18n::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, Some(&root), 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+            let actions = state.show(ui, Some(&root), 1, menu_ctx, None, &palette, ZoomState::default(), &i18n);
             assert!(actions.is_empty());
         });
         assert!(!output.shapes.is_empty());

@@ -10,12 +10,17 @@ use egui::{
 use crate::config;
 use crate::dnd;
 use crate::document::Document;
+use crate::editor::diff::SourceDiffIndex;
 use crate::editor::{EditorContextAction, EditorState};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::model::{
     AppConfig, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
     FormatAction, PreviewAction, StructuredPreviewAction, StructuredViewMode, ThemePalette,
     ViewMode, ZoomState,
+};
+use crate::preview::mermaid::{
+    ExpandedMermaidModal, ExpandedMermaidModalAction, StandaloneMermaidAction,
+    StandaloneMermaidPreview, compile_mermaid, validate_mermaid,
 };
 use crate::preview::renderer::{ResolvedLink, resolve_link_target};
 use crate::preview::{PreviewCache, PreviewMenuContext};
@@ -62,6 +67,7 @@ enum ScrollSyncSource {
 struct PreviewPaneOutput {
     preview_actions: Vec<PreviewAction>,
     structured_actions: Vec<StructuredPreviewAction>,
+    mermaid_actions: Vec<StandaloneMermaidAction>,
     scroll_y: f32,
     content_h: f32,
     viewport_h: f32,
@@ -78,6 +84,8 @@ pub struct MyMdApp {
     editor: EditorState,
     preview: PreviewCache,
     structured_preview: StructuredPreviewCache,
+    mermaid_preview: StandaloneMermaidPreview,
+    expanded_mermaid: Option<ExpandedMermaidModal>,
     json_view_mode: StructuredViewMode,
     xml_view_mode: StructuredViewMode,
     csv_view_mode: StructuredViewMode,
@@ -108,6 +116,7 @@ pub struct MyMdApp {
     image_loaders_installed: bool,
     file_assoc_registered: bool,
     cached_preview_selection: Option<String>,
+    cached_preview_diff: Option<(u64, u64, std::sync::Arc<SourceDiffIndex>)>,
     pending_clear_undo: bool,
 }
 
@@ -184,6 +193,8 @@ impl MyMdApp {
             editor: EditorState::new(),
             preview: PreviewCache::new(),
             structured_preview: StructuredPreviewCache::new(),
+            mermaid_preview: StandaloneMermaidPreview::new(),
+            expanded_mermaid: None,
             json_view_mode: StructuredViewMode::Tree,
             xml_view_mode: StructuredViewMode::Tree,
             csv_view_mode: StructuredViewMode::Table,
@@ -214,8 +225,28 @@ impl MyMdApp {
             image_loaders_installed: false,
             file_assoc_registered: shell_integration::is_registered(),
             cached_preview_selection: None,
+            cached_preview_diff: None,
             pending_clear_undo: false,
         }
+    }
+
+    fn current_preview_diff(&mut self) -> Option<std::sync::Arc<SourceDiffIndex>> {
+        let key = (self.doc.saved_generation(), self.doc.revision);
+        let hit = self
+            .cached_preview_diff
+            .as_ref()
+            .is_some_and(|(gen_id, rev, _)| *gen_id == key.0 && *rev == key.1);
+        if !hit {
+            let idx = std::sync::Arc::new(SourceDiffIndex::build(
+                self.doc.saved_content(),
+                &self.doc.content,
+            ));
+            self.cached_preview_diff = Some((key.0, key.1, idx));
+        }
+        self.cached_preview_diff
+            .as_ref()
+            .map(|(_, _, idx)| std::sync::Arc::clone(idx))
+            .filter(|idx| !idx.is_empty())
     }
 
     fn active_structured_mode(&self, file_type: FileType) -> StructuredViewMode {
@@ -240,6 +271,8 @@ impl MyMdApp {
         self.editor = EditorState::new();
         self.preview = PreviewCache::new();
         self.structured_preview = StructuredPreviewCache::new();
+        self.mermaid_preview.reset();
+        self.expanded_mermaid = None;
         self.csv_delimiter = CsvDelimiter::Auto;
         self.line_col = (1, 1);
         self.last_editor_scroll_y = 0.0;
@@ -307,6 +340,12 @@ impl MyMdApp {
                 self.pending_preview_scroll_y = Some(y);
                 self.suppress_sync_for_jump = true;
             }
+        } else if file_type == FileType::Mermaid {
+            self.mermaid_preview.ensure_compiled(
+                &self.doc.content,
+                self.doc.revision,
+                &self.active_palette,
+            );
         } else {
             let mode = self.active_structured_mode(file_type);
             self.structured_preview.ensure_parsed_for_mode(
@@ -701,6 +740,7 @@ impl MyMdApp {
                         self.csv_delimiter,
                         self.csv_has_header,
                     ),
+                    FileType::Mermaid => validate_mermaid(&self.doc.content),
                     _ => return,
                 };
                 match result {
@@ -788,6 +828,11 @@ impl MyMdApp {
                 &["md", "markdown", "mdown", "mkd", "mdx"],
             ),
             (
+                FileType::Mermaid,
+                self.i18n.t("dialog.filter_mermaid"),
+                &["mmd", "mermaid"],
+            ),
+            (
                 FileType::Json,
                 self.i18n.t("dialog.filter_json"),
                 &["json", "geojson"],
@@ -868,13 +913,17 @@ impl MyMdApp {
                     .add_filter(
                         self.i18n.t("dialog.filter_supported"),
                         &[
-                            "md", "markdown", "mdown", "mkd", "mdx", "json", "geojson", "xml",
-                            "xhtml", "xsd", "xsl", "xslt", "csv", "tsv", "txt",
+                            "md", "markdown", "mdown", "mkd", "mdx", "mmd", "mermaid", "json",
+                            "geojson", "xml", "xhtml", "xsd", "xsl", "xslt", "csv", "tsv", "txt",
                         ],
                     )
                     .add_filter(
                         self.i18n.t("dialog.filter_markdown"),
                         &["md", "markdown", "mdown", "mkd", "mdx"],
+                    )
+                    .add_filter(
+                        self.i18n.t("dialog.filter_mermaid"),
+                        &["mmd", "mermaid"],
                     )
                     .add_filter(self.i18n.t("dialog.filter_json"), &["json", "geojson"])
                     .add_filter(
@@ -924,8 +973,14 @@ impl MyMdApp {
                     self.doc.set_file_type_override(ft);
                     if ft == FileType::Markdown {
                         self.structured_preview = StructuredPreviewCache::new();
+                        self.mermaid_preview.reset();
+                    } else if ft == FileType::Mermaid {
+                        self.preview = PreviewCache::new();
+                        self.structured_preview = StructuredPreviewCache::new();
+                        self.mermaid_preview.reset();
                     } else {
                         self.preview = PreviewCache::new();
+                        self.mermaid_preview.reset();
                     }
                     let msg = self.i18n.tf(
                         "toast.switched_mode",
@@ -976,6 +1031,7 @@ impl MyMdApp {
                 ToolbarAction::Edit(act) => self.handle_edit_action(ctx, act),
                 ToolbarAction::Format(fmt) => self.apply_format(ctx, fmt),
                 ToolbarAction::DataTool(act) => self.handle_data_tool_action(ctx, act),
+                ToolbarAction::ExportMermaidSvg => self.export_current_mermaid_svg(),
                 ToolbarAction::SetStructuredViewMode(mode) => {
                     self.set_active_structured_mode(self.doc.file_type(), mode);
                 }
@@ -1205,6 +1261,102 @@ impl MyMdApp {
         }
     }
 
+    fn export_current_mermaid_svg(&mut self) {
+        let stem = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("diagram");
+        let suggested = format!("{stem}.svg");
+        if let Some((svg, _)) = self.mermaid_preview.current_svg() {
+            let svg = svg.to_owned();
+            self.export_mermaid_svg_dialog(&svg, &suggested);
+            return;
+        }
+        match compile_mermaid(&self.doc.content, &self.active_palette) {
+            Ok(compiled) => self.export_mermaid_svg_dialog(&compiled.svg, &suggested),
+            Err(err) => {
+                let msg = self
+                    .i18n
+                    .tf("mermaid.parse_error", &[("message", &err.message)]);
+                self.push_toast(msg, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn export_mermaid_svg_dialog(&mut self, svg: &str, suggested_name: &str) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(self.i18n.t("dialog.filter_svg"), &["svg"])
+            .set_file_name(suggested_name);
+        if let Some(dir) = self.doc.base_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(suggested_name)
+            .to_owned();
+        match std::fs::write(&path, svg.as_bytes()) {
+            Ok(()) => {
+                let msg = self
+                    .i18n
+                    .tf("toast.svg_exported", &[("name", &filename)]);
+                self.push_toast(msg, ToastLevel::Success);
+            }
+            Err(err) => {
+                let err_s = err.to_string();
+                let msg = self
+                    .i18n
+                    .tf("toast.svg_export_error", &[("err", &err_s)]);
+                self.push_toast(msg, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn handle_mermaid_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<StandaloneMermaidAction>,
+    ) {
+        for action in actions {
+            match action {
+                StandaloneMermaidAction::JumpToByte(off) => {
+                    if self.config.view_mode == ViewMode::PreviewOnly {
+                        self.config.view_mode = ViewMode::Split;
+                    }
+                    self.editor.jump_to_byte(&self.doc.content, off);
+                    self.suppress_sync_for_jump = true;
+                    ctx.request_repaint();
+                }
+                StandaloneMermaidAction::CopyText { label, text } => {
+                    ctx.copy_text(text);
+                    let msg = self.i18n.tf("toast.copied_item", &[("label", &label)]);
+                    self.push_toast(msg, ToastLevel::Success);
+                }
+                StandaloneMermaidAction::ExportSvg {
+                    svg,
+                    suggested_name,
+                } => {
+                    self.export_mermaid_svg_dialog(&svg, &suggested_name);
+                }
+                StandaloneMermaidAction::Validate => {
+                    self.handle_data_tool_action(ctx, DataToolAction::Validate);
+                }
+                StandaloneMermaidAction::SetViewMode(mode) => {
+                    self.config.view_mode = mode;
+                }
+                StandaloneMermaidAction::ZoomIn => self.config.zoom.zoom_in(),
+                StandaloneMermaidAction::ZoomOut => self.config.zoom.zoom_out(),
+                StandaloneMermaidAction::ZoomReset => self.config.zoom.reset(),
+            }
+        }
+    }
+
     fn handle_preview_actions(&mut self, ctx: &egui::Context, actions: Vec<PreviewAction>) {
         for action in actions {
             match action {
@@ -1256,6 +1408,15 @@ impl MyMdApp {
                     ctx.copy_text(text);
                     let msg = self.i18n.tf("toast.copied_item", &[("label", &label)]);
                     self.push_toast(msg, ToastLevel::Success);
+                }
+                PreviewAction::ExportMermaidSvg {
+                    svg,
+                    suggested_name,
+                } => {
+                    self.export_mermaid_svg_dialog(&svg, &suggested_name);
+                }
+                PreviewAction::ExpandMermaid { code, title } => {
+                    self.expanded_mermaid = Some(ExpandedMermaidModal::new(title, code));
                 }
                 PreviewAction::SetViewMode(mode) => {
                     self.config.view_mode = mode;
@@ -1409,7 +1570,33 @@ impl MyMdApp {
             self.active_palette.preview.bg.to_color32(),
         );
 
+        let preview_diff = self.current_preview_diff();
         let file_type = self.doc.file_type();
+        if file_type == FileType::Mermaid {
+            let mermaid_actions = Frame::new()
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    self.mermaid_preview.render(
+                        ui,
+                        &self.doc.content,
+                        self.doc.revision,
+                        self.config.view_mode,
+                        &self.active_palette,
+                        zoom,
+                        &self.i18n,
+                    )
+                })
+                .inner;
+            return PreviewPaneOutput {
+                preview_actions: Vec::new(),
+                structured_actions: Vec::new(),
+                mermaid_actions,
+                scroll_y: 0.0,
+                content_h: 0.0,
+                viewport_h: 0.0,
+                applied_pending: false,
+            };
+        }
         if file_type != FileType::Markdown {
             let structured_actions = if file_type.supports_preview() {
                 let mode = self.active_structured_mode(file_type);
@@ -1425,6 +1612,7 @@ impl MyMdApp {
                             self.config.view_mode,
                             self.csv_delimiter,
                             self.csv_has_header,
+                            preview_diff.as_deref(),
                             &self.active_palette,
                             zoom,
                             &self.i18n,
@@ -1437,6 +1625,7 @@ impl MyMdApp {
             return PreviewPaneOutput {
                 preview_actions: Vec::new(),
                 structured_actions,
+                mermaid_actions: Vec::new(),
                 scroll_y: 0.0,
                 content_h: 0.0,
                 viewport_h: 0.0,
@@ -1478,6 +1667,7 @@ impl MyMdApp {
                             &self.doc.content,
                             self.doc.revision,
                             self.doc.base_dir(),
+                            preview_diff.as_deref(),
                             &self.active_palette,
                             zoom,
                             &self.i18n,
@@ -1514,6 +1704,7 @@ impl MyMdApp {
         PreviewPaneOutput {
             preview_actions: pane_actions,
             structured_actions: Vec::new(),
+            mermaid_actions: Vec::new(),
             scroll_y,
             content_h,
             viewport_h,
@@ -1574,8 +1765,11 @@ impl eframe::App for MyMdApp {
             });
 
         // 2. Bottom Status Bar
-        let structured_status = if file_type.supports_preview() && file_type != FileType::Markdown
-        {
+        let structured_status = if file_type == FileType::Mermaid {
+            self.mermaid_preview
+                .status_summary()
+                .map(|s| (s, self.mermaid_preview.has_error()))
+        } else if file_type.supports_preview() && file_type != FileType::Markdown {
             self.structured_preview
                 .status_summary()
                 .map(|s| (s, self.structured_preview.has_error()))
@@ -1640,8 +1834,11 @@ impl eframe::App for MyMdApp {
         let mut editor_context_actions = Vec::new();
         let mut preview_actions = Vec::new();
         let mut structured_actions = Vec::new();
+        let mut mermaid_actions = Vec::new();
 
         // 4. Central Content Area
+        self.editor
+            .sync_diff_baseline(self.doc.saved_content(), self.doc.saved_generation());
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
             self.content_pane_rect = Some(avail);
@@ -1680,6 +1877,7 @@ impl eframe::App for MyMdApp {
                     let pane = self.render_preview_pane(ui, self.config.zoom);
                     preview_actions = pane.preview_actions;
                     structured_actions = pane.structured_actions;
+                    mermaid_actions = pane.mermaid_actions;
                     self.last_preview_scroll_y = pane.scroll_y;
                     self.last_preview_content_h = pane.content_h;
                     self.last_preview_viewport_h = pane.viewport_h;
@@ -1819,6 +2017,7 @@ impl eframe::App for MyMdApp {
                         .inner;
                     preview_actions = pane.preview_actions;
                     structured_actions = pane.structured_actions;
+                    mermaid_actions = pane.mermaid_actions;
                     let preview_y = pane.scroll_y;
                     let preview_content_h = pane.content_h;
                     let preview_viewport_h = pane.viewport_h;
@@ -1862,6 +2061,7 @@ impl eframe::App for MyMdApp {
         self.handle_editor_context_actions(&ctx, editor_context_actions);
         self.handle_preview_actions(&ctx, preview_actions);
         self.handle_structured_preview_actions(&ctx, structured_actions);
+        self.handle_mermaid_actions(&ctx, mermaid_actions);
         self.handle_drag_and_drop(&ctx);
 
         // Unsaved-changes modal
@@ -1922,6 +2122,39 @@ impl eframe::App for MyMdApp {
                     }
                     AboutModalAction::Close => {
                         self.show_about_modal = false;
+                    }
+                }
+            }
+        }
+
+        // Expanded Mermaid pan/zoom modal
+        if self.pending_dirty_action.is_none() && !self.show_about_modal {
+            let modal_action = self
+                .expanded_mermaid
+                .as_mut()
+                .and_then(|modal| modal.show(&ctx, &self.active_palette, &self.i18n));
+            if let Some(action) = modal_action {
+                match action {
+                    ExpandedMermaidModalAction::Close => {
+                        self.expanded_mermaid = None;
+                    }
+                    ExpandedMermaidModalAction::CopySource(code) => {
+                        ctx.copy_text(code);
+                        let label = self.i18n.t("mermaid.label_source").to_owned();
+                        let msg = self.i18n.tf("toast.copied_item", &[("label", &label)]);
+                        self.push_toast(msg, ToastLevel::Success);
+                    }
+                    ExpandedMermaidModalAction::CopySvg(svg) => {
+                        ctx.copy_text(svg);
+                        let label = self.i18n.t("mermaid.label_svg").to_owned();
+                        let msg = self.i18n.tf("toast.copied_item", &[("label", &label)]);
+                        self.push_toast(msg, ToastLevel::Success);
+                    }
+                    ExpandedMermaidModalAction::ExportSvg {
+                        svg,
+                        suggested_name,
+                    } => {
+                        self.export_mermaid_svg_dialog(&svg, &suggested_name);
                     }
                 }
             }

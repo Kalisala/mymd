@@ -421,6 +421,7 @@ impl CsvDelimiter {
 pub enum FileType {
     #[default]
     Markdown,
+    Mermaid,
     Json,
     Xml,
     Csv,
@@ -439,6 +440,7 @@ impl FileType {
             .as_deref()
         {
             Some("md" | "markdown" | "mdown" | "mkd" | "mdx") => Self::Markdown,
+            Some("mmd" | "mermaid") => Self::Mermaid,
             Some("json" | "geojson") => Self::Json,
             Some(
                 "xml" | "xhtml" | "xsd" | "xsl" | "xslt" | "plist" | "csproj" | "xaml" | "rss"
@@ -452,6 +454,7 @@ impl FileType {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Markdown => "Markdown",
+            Self::Mermaid => "Mermaid",
             Self::Json => "JSON",
             Self::Xml => "XML",
             Self::Csv => "CSV",
@@ -462,6 +465,7 @@ impl FileType {
     pub fn localized_name<'a>(self, i18n: &'a crate::i18n::I18n) -> &'a str {
         match self {
             Self::Markdown => i18n.t("file_type.markdown"),
+            Self::Mermaid => i18n.t("file_type.mermaid"),
             Self::Json => i18n.t("file_type.json"),
             Self::Xml => i18n.t("file_type.xml"),
             Self::Csv => i18n.t("file_type.csv"),
@@ -472,6 +476,7 @@ impl FileType {
     pub fn default_filename(self) -> &'static str {
         match self {
             Self::Markdown => "Untitled.md",
+            Self::Mermaid => "Untitled.mmd",
             Self::Json => "Untitled.json",
             Self::Xml => "Untitled.xml",
             Self::Csv => "Untitled.csv",
@@ -480,7 +485,10 @@ impl FileType {
     }
 
     pub fn supports_preview(self) -> bool {
-        matches!(self, Self::Markdown | Self::Json | Self::Xml | Self::Csv)
+        matches!(
+            self,
+            Self::Markdown | Self::Mermaid | Self::Json | Self::Xml | Self::Csv
+        )
     }
 
     pub fn supports_outline(self) -> bool {
@@ -503,7 +511,7 @@ impl FileType {
                 StructuredViewMode::Tree,
                 StructuredViewMode::Diagram,
             ],
-            Self::Markdown | Self::PlainText => &[],
+            Self::Markdown | Self::Mermaid | Self::PlainText => &[],
         }
     }
 
@@ -640,6 +648,8 @@ pub enum PreviewAction {
     OpenUrl(String),
     CopyCode(String),
     CopyText { label: String, text: String },
+    ExportMermaidSvg { svg: String, suggested_name: String },
+    ExpandMermaid { code: String, title: String },
     SetViewMode(ViewMode),
     ToggleOutline,
     ToggleScrollSync,

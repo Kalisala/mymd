@@ -8,6 +8,7 @@ pub mod xml;
 
 use egui::{Button, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
+use crate::editor::diff::SourceDiffIndex;
 use crate::i18n::I18n;
 use crate::model::{
     CsvDelimiter, DataToolAction, FileType, StructuredPreviewAction, StructuredViewMode,
@@ -63,7 +64,9 @@ impl StructuredPreviewCache {
                 FileType::Json => json::parse_json_for_mode(text, mode),
                 FileType::Xml => xml::parse_xml_for_mode(text, mode),
                 FileType::Csv => csv::parse_csv_for_mode(text, csv_delimiter, csv_has_header, mode),
-                FileType::Markdown | FileType::PlainText => StructuredParseOutcome::default(),
+                FileType::Markdown | FileType::Mermaid | FileType::PlainText => {
+                    StructuredParseOutcome::default()
+                }
             };
             self.apply_outcome(outcome);
         }
@@ -80,6 +83,7 @@ impl StructuredPreviewCache {
         view_mode: ViewMode,
         csv_delimiter: CsvDelimiter,
         csv_has_header: bool,
+        diff: Option<&SourceDiffIndex>,
         palette: &ThemePalette,
         zoom: ZoomState,
         i18n: &I18n,
@@ -92,7 +96,7 @@ impl StructuredPreviewCache {
             csv_delimiter,
             csv_has_header,
         };
-        self.render_cached(ui, menu_ctx, palette, zoom, i18n)
+        self.render_cached(ui, menu_ctx, diff.filter(|d| !d.is_empty()), palette, zoom, i18n)
     }
 
     pub fn reveal_byte_offset(&mut self, mode: StructuredViewMode, byte_offset: usize) -> bool {
@@ -119,6 +123,7 @@ impl StructuredPreviewCache {
         &mut self,
         ui: &mut egui::Ui,
         menu_ctx: StructuredMenuContext,
+        diff: Option<&SourceDiffIndex>,
         palette: &ThemePalette,
         zoom: ZoomState,
         i18n: &I18n,
@@ -150,6 +155,7 @@ impl StructuredPreviewCache {
                 doc.tree.as_ref(),
                 doc_version,
                 menu_ctx,
+                diff,
                 palette,
                 zoom,
                 i18n,
@@ -159,6 +165,7 @@ impl StructuredPreviewCache {
                 &doc.diagram,
                 doc_version,
                 menu_ctx,
+                diff,
                 palette,
                 zoom,
                 i18n,
@@ -168,6 +175,7 @@ impl StructuredPreviewCache {
                 &doc.tables,
                 doc_version,
                 menu_ctx,
+                diff,
                 palette,
                 zoom,
                 i18n,
@@ -698,6 +706,7 @@ mod tests {
                 ViewMode::Split,
                 CsvDelimiter::Auto,
                 true,
+                None,
                 &palette,
                 ZoomState::default(),
                 &i18n,
@@ -743,6 +752,7 @@ mod tests {
                     ViewMode::Split,
                     CsvDelimiter::Auto,
                     true,
+                    None,
                     &palette,
                     ZoomState::default(),
                     &i18n,
@@ -752,6 +762,66 @@ mod tests {
             output.textures_delta.clear();
         }
         assert_eq!(cache.detected_csv_delimiter(), Some(b','));
+    }
+
+    #[test]
+    fn headless_renders_diff_highlights_across_markdown_tree_diagram_and_table() {
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("one-dark").clone();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+
+        // 1. Markdown preview with modified heading, added list item, edited table row, and deleted block.
+        let md_base = "# Title\n\nOld paragraph.\n\n- item 1\n- item 2\n\n| A | B |\n| - | - |\n| 1 | 2 |\n";
+        let md_cur = "# Title Edited\n\n- item 1\n- item 2\n- item 3 added\n\n| A | B |\n| - | - |\n| 1 | 99 |\n";
+        let md_diff = SourceDiffIndex::build(md_base, md_cur);
+        assert!(!md_diff.is_empty());
+        let mut preview = crate::preview::PreviewCache::new();
+        let mut md_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            preview.render(
+                ui,
+                md_cur,
+                1,
+                None,
+                Some(&md_diff),
+                &palette,
+                ZoomState::default(),
+                &i18n,
+            );
+        });
+        assert!(!md_out.shapes.is_empty());
+        md_out.textures_delta.clear();
+
+        // 2. JSON across Tree, Diagram, and Table modes with added/modified/deleted keys.
+        let json_base = "{\n  \"users\": [\n    {\"name\": \"Alice\", \"age\": 30},\n    {\"name\": \"Bob\", \"age\": 25}\n  ],\n  \"removed\": true\n}";
+        let json_cur = "{\n  \"users\": [\n    {\"name\": \"Alice\", \"age\": 31},\n    {\"name\": \"Cara\", \"age\": 28}\n  ],\n  \"added\": 42\n}";
+        let json_diff = SourceDiffIndex::build(json_base, json_cur);
+        assert!(!json_diff.is_empty());
+        let mut scache = StructuredPreviewCache::new();
+        for mode in [
+            StructuredViewMode::Tree,
+            StructuredViewMode::Diagram,
+            StructuredViewMode::Table,
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                scache.render(
+                    ui,
+                    json_cur,
+                    1,
+                    FileType::Json,
+                    mode,
+                    ViewMode::Split,
+                    CsvDelimiter::Auto,
+                    true,
+                    Some(&json_diff),
+                    &palette,
+                    ZoomState::default(),
+                    &i18n,
+                );
+            });
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

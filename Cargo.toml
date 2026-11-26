@@ -1,6 +1,6 @@
 [package]
 name = "mymd"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["Kai fong Chang"]
 license = "MIT"
@@ -9,9 +9,11 @@ description = "Pure-Rust Markdown viewer and editor with side-by-side preview, d
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard"] }
 egui = "0.37"
-egui_extras = { version = "0.37", default-features = false, features = ["file", "image", "svg"] }
+egui_extras = { version = "0.37", default-features = false, features = ["file", "image", "svg", "svg_text"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+mermaid-svg = "0.7"
 pulldown-cmark = { version = "0.13", default-features = false }
+resvg = { version = "0.45.1", default-features = false, features = ["text", "system-fonts"] }
 rfd = "0.18"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }

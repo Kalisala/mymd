@@ -65,6 +65,20 @@ impl CodeColors {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MermaidTokenKind {
+    Plain,
+    Comment,
+    Directive,
+    Header,
+    Keyword,
+    Direction,
+    Arrow,
+    String,
+    Number,
+    Bracket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LangKind {
     Rust,
     JsTs,
@@ -77,6 +91,7 @@ enum LangKind {
     Shell,
     YamlToml,
     Css,
+    Mermaid,
     Plain,
 }
 
@@ -100,6 +115,7 @@ impl LangKind {
             }
             Some("yaml" | "yml" | "toml" | "ini" | "conf") => Self::YamlToml,
             Some("css" | "scss" | "less") => Self::Css,
+            Some("mermaid" | "mmd") => Self::Mermaid,
             _ => Self::Plain,
         }
     }
@@ -409,7 +425,7 @@ impl LangKind {
                 "important" | "none" | "auto" | "inherit" | "initial" | "flex" | "grid" | "block"
                     | "inline" | "solid" | "relative" | "absolute" | "fixed"
             ),
-            Self::XmlHtml | Self::Plain => false,
+            Self::XmlHtml | Self::Mermaid | Self::Plain => false,
         }
     }
 
@@ -569,6 +585,8 @@ fn compute_highlighted_lines(
             push_span(&mut spans, colors.plain, line);
         } else if lang == LangKind::XmlHtml {
             highlight_xml_line(line, colors, &mut in_block_comment, &mut spans);
+        } else if lang == LangKind::Mermaid {
+            highlight_mermaid_line(line, colors, &mut spans);
         } else {
             highlight_code_line(line, lang, colors, &mut in_block_comment, &mut spans);
         }
@@ -857,6 +875,303 @@ fn highlight_code_line(
         } else {
             let step = line[i..].chars().next().map_or(1, char::len_utf8);
             push_span(spans, colors.plain, &line[i..i + step]);
+            i += step;
+        }
+    }
+}
+
+fn highlight_mermaid_line(line: &str, colors: CodeColors, spans: &mut HighlightedLine) {
+    let mut offset = 0usize;
+    scan_mermaid_tokens(line, |len, kind| {
+        let color = match kind {
+            MermaidTokenKind::Plain => colors.plain,
+            MermaidTokenKind::Comment => colors.comment,
+            MermaidTokenKind::Directive => colors.func,
+            MermaidTokenKind::Header => colors.ty,
+            MermaidTokenKind::Keyword => colors.keyword,
+            MermaidTokenKind::Direction => colors.func,
+            MermaidTokenKind::Arrow => colors.keyword,
+            MermaidTokenKind::String => colors.string,
+            MermaidTokenKind::Number => colors.number,
+            MermaidTokenKind::Bracket => colors.punct,
+        };
+        push_span(spans, color, &line[offset..offset + len]);
+        offset += len;
+    });
+}
+
+fn is_mermaid_header(word: &str) -> bool {
+    matches!(
+        word,
+        "flowchart"
+            | "flowchart-elk"
+            | "flowchart-v2"
+            | "graph"
+            | "sequenceDiagram"
+            | "classDiagram"
+            | "classDiagram-v2"
+            | "stateDiagram"
+            | "stateDiagram-v2"
+            | "erDiagram"
+            | "gantt"
+            | "pie"
+            | "gitGraph"
+            | "journey"
+            | "timeline"
+            | "mindmap"
+            | "sankey-beta"
+            | "sankey"
+            | "quadrantChart"
+            | "xychart-beta"
+            | "xychart"
+            | "radar-beta"
+            | "radar"
+            | "packet-beta"
+            | "packet"
+            | "requirementDiagram"
+            | "C4Context"
+            | "C4Container"
+            | "C4Component"
+            | "C4Dynamic"
+            | "C4Deployment"
+            | "block-beta"
+            | "block"
+            | "architecture-beta"
+            | "architecture"
+            | "kanban"
+            | "treemap-beta"
+            | "treemap"
+            | "zenuml"
+    )
+}
+
+fn is_mermaid_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "subgraph"
+            | "end"
+            | "direction"
+            | "participant"
+            | "actor"
+            | "create"
+            | "destroy"
+            | "activate"
+            | "deactivate"
+            | "note"
+            | "Note"
+            | "over"
+            | "left"
+            | "right"
+            | "of"
+            | "loop"
+            | "alt"
+            | "else"
+            | "opt"
+            | "par"
+            | "and"
+            | "critical"
+            | "option"
+            | "break"
+            | "rect"
+            | "autonumber"
+            | "box"
+            | "class"
+            | "classDef"
+            | "style"
+            | "linkStyle"
+            | "click"
+            | "state"
+            | "section"
+            | "title"
+            | "dateFormat"
+            | "axisFormat"
+            | "excludes"
+            | "includes"
+            | "tickInterval"
+            | "commit"
+            | "branch"
+            | "checkout"
+            | "merge"
+            | "cherry-pick"
+            | "accTitle"
+            | "accDescr"
+            | "as"
+            | "showData"
+            | "x-axis"
+            | "y-axis"
+            | "bar"
+            | "line"
+            | "namespace"
+            | "service"
+            | "group"
+            | "junction"
+            | "columns"
+            | "space"
+            | "Person"
+            | "System"
+            | "Container"
+            | "Component"
+            | "Boundary"
+            | "Rel"
+    )
+}
+
+fn is_mermaid_direction(word: &str) -> bool {
+    matches!(word, "TD" | "TB" | "BT" | "LR" | "RL")
+}
+
+fn match_mermaid_arrow(rest: &str) -> Option<usize> {
+    const ARROWS: &[&str] = &[
+        "||--o{", "}o--||", "||--|{", "}|--||", "||--||", "|o--o|", "}|..|{", "|o..o|",
+        "-.->", "<-->", "<==>", "o--o", "x--x", "-->>", "<|--", "--|>", "..|>", "<|..",
+        "-.-", "-->", "---", "==>", "===", "--o", "--x", "o--", "x--", "->>", "--)",
+        "..", ":::", "*--", "--*", "->", "-x", "-)", "<-",
+    ];
+    for arrow in ARROWS {
+        if rest.starts_with(arrow) {
+            return Some(arrow.len());
+        }
+    }
+    None
+}
+
+/// Tokenize a single Mermaid line into contiguous byte spans covering `0..line.len()`.
+pub(crate) fn scan_mermaid_tokens(line: &str, mut emit: impl FnMut(usize, MermaidTokenKind)) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if b.is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            emit(i - start, MermaidTokenKind::Plain);
+            continue;
+        }
+
+        // Mermaid directive `%%{ ... }%%` or comment `%% ...`
+        if b == b'%' && bytes.get(i + 1) == Some(&b'%') {
+            if bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel_end) = line[i + 3..].find("}%%") {
+                    let end = i + 3 + rel_end + 3;
+                    emit(end - i, MermaidTokenKind::Directive);
+                    i = end;
+                    continue;
+                }
+                emit(bytes.len() - i, MermaidTokenKind::Directive);
+                break;
+            }
+            emit(bytes.len() - i, MermaidTokenKind::Comment);
+            break;
+        }
+
+        // Quoted string literal
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1 + line[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            emit(i - start, MermaidTokenKind::String);
+            continue;
+        }
+
+        // Hex color literal like `#ff9900`
+        if b == b'#'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+        {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            emit(i - start, MermaidTokenKind::Number);
+            continue;
+        }
+
+        // Multi-character Mermaid arrows / relation operators
+        if let Some(arrow_len) = match_mermaid_arrow(&line[i..]) {
+            emit(arrow_len, MermaidTokenKind::Arrow);
+            i += arrow_len;
+            continue;
+        }
+
+        // Numbers (including percentages and decimal/date fragments)
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'.' | b'%'))
+            {
+                i += 1;
+            }
+            emit(i - start, MermaidTokenKind::Number);
+            continue;
+        }
+
+        // Words (allow internal hyphens for diagram names like `stateDiagram-v2`, `x-axis`)
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    i += 1;
+                } else if c == b'-'
+                    && bytes.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+                    && !line[i..].starts_with("-->")
+                    && !line[i..].starts_with("---")
+                    && !line[i..].starts_with("-.->")
+                    && !line[i..].starts_with("->>")
+                    && !line[i..].starts_with("-->>")
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let word = &line[start..i];
+            let kind = if is_mermaid_header(word) {
+                MermaidTokenKind::Header
+            } else if is_mermaid_direction(word) {
+                MermaidTokenKind::Direction
+            } else if is_mermaid_keyword(word) {
+                MermaidTokenKind::Keyword
+            } else {
+                MermaidTokenKind::Plain
+            };
+            emit(i - start, kind);
+            continue;
+        }
+
+        // Brackets / delimiters / punctuation
+        if matches!(
+            b,
+            b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'|' | b':' | b';' | b',' | b'<' | b'>'
+        ) {
+            emit(1, MermaidTokenKind::Bracket);
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_punctuation() {
+            emit(1, MermaidTokenKind::Bracket);
+            i += 1;
+        } else {
+            let step = line[i..].chars().next().map_or(1, char::len_utf8);
+            emit(step, MermaidTokenKind::Plain);
             i += step;
         }
     }

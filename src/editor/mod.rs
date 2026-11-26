@@ -1,3 +1,4 @@
+pub mod diff;
 pub mod highlighter;
 pub mod popup;
 pub mod undo;
@@ -14,6 +15,10 @@ use egui::{
     SurrenderFocusOn, pos2, vec2,
 };
 
+use crate::editor::diff::{
+    LineDiffMap, compute_line_diff, diff_bg_pattern_shape, paint_diff_bar,
+    paint_diff_deletion_ribbon,
+};
 use crate::editor::undo::{
     DiffBuffer, EditKind, TextPatch, UndoStack, classify_interactive_patches,
 };
@@ -41,7 +46,7 @@ pub fn reveal_in_preview_label<'a>(
     i18n: &'a I18n,
 ) -> &'a str {
     match file_type {
-        FileType::Markdown => i18n.t("edit_menu.reveal_in_preview"),
+        FileType::Markdown | FileType::Mermaid => i18n.t("edit_menu.reveal_in_preview"),
         FileType::Json | FileType::Xml | FileType::Csv => match structured_mode {
             StructuredViewMode::Tree => i18n.t("edit_menu.reveal_in_tree"),
             StructuredViewMode::Diagram => i18n.t("edit_menu.reveal_in_diagram"),
@@ -145,6 +150,14 @@ fn hash_str(s: &str) -> u64 {
     hasher.finish()
 }
 
+#[derive(Debug, Clone)]
+struct CachedLineDiff {
+    baseline_gen: u64,
+    text_hash: u64,
+    text_len: usize,
+    map: LineDiffMap,
+}
+
 #[derive(Debug, Default)]
 pub struct EditorState {
     cursor_char: usize,
@@ -167,6 +180,10 @@ pub struct EditorState {
     jump_flash: Option<(usize, Instant)>,
     scroll_popup_to_selected: bool,
     cached_layout_job: Option<CachedEditorLayoutJob>,
+    highlighter: highlighter::IncrementalHighlighter,
+    diff_baseline: String,
+    diff_baseline_gen: Option<u64>,
+    cached_line_diff: Option<CachedLineDiff>,
     cached_text_meta: Option<CachedTextMeta>,
     cached_cursor_pos: Option<CachedCursorPos>,
     undo_stack: UndoStack,
@@ -184,6 +201,18 @@ impl EditorState {
 
     pub fn set_active_structured_mode(&mut self, mode: StructuredViewMode) {
         self.active_structured_mode = mode;
+    }
+
+    /// Synchronize the last-saved document baseline used for visual diff highlighting
+    /// (green = added, amber = modified, red = deleted). `O(1)` when `generation` is unchanged.
+    pub fn sync_diff_baseline(&mut self, saved_content: &str, generation: u64) {
+        if self.diff_baseline_gen == Some(generation) {
+            return;
+        }
+        self.diff_baseline.clear();
+        self.diff_baseline.push_str(saved_content);
+        self.diff_baseline_gen = Some(generation);
+        self.cached_line_diff = None;
     }
 
     fn disable_builtin_text_edit_undoer(&mut self, ctx: &egui::Context) {
@@ -652,7 +681,7 @@ impl EditorState {
         let base_font_size = zoom.scaled(14.5).round().max(8.0);
         let digits = ((line_count as f64).log10().floor() as usize + 1).max(3);
         let gutter_width = if show_line_numbers {
-            (digits as f32) * (base_font_size * 0.62) + 18.0
+            (digits as f32) * (base_font_size * 0.62) + 22.0
         } else {
             0.0
         };
@@ -663,6 +692,10 @@ impl EditorState {
         let popup_open = self.popup_open;
         let before_edit_cursor = self.current_cursor_pair(text);
         let cached_job_slot = &mut self.cached_layout_job;
+        let incremental_highlighter = &mut self.highlighter;
+        let diff_baseline = &self.diff_baseline;
+        let diff_baseline_gen = self.diff_baseline_gen;
+        let cached_line_diff_slot = &mut self.cached_line_diff;
         let mut did_scroll_jump = false;
         let pending_scroll_to_cursor = std::mem::take(&mut self.pending_scroll_to_cursor);
         let jump_flash_alpha = self.jump_flash.and_then(|(line, started)| {
@@ -688,6 +721,7 @@ impl EditorState {
             let min_viewport_h = ui.available_height().max(120.0);
             let mut te_output_opt = None;
             let mut gutter_x_range: Option<(f32, f32)> = None;
+            let diff_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -744,7 +778,7 @@ impl EditorState {
                         return galley;
                     }
 
-                    let job = highlighter::build_layout_job(
+                    let job = incremental_highlighter.build_layout_job(
                         s,
                         file_type,
                         csv_delimiter,
@@ -753,8 +787,8 @@ impl EditorState {
                         palette,
                         zoom,
                     );
-                    let job_arc = Arc::new(job.clone());
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    let job_arc = Arc::clone(&galley.job);
                     let (new_opts, new_size, new_fill) = ui.fonts(|f| {
                         (
                             f.options().clone(),
@@ -816,6 +850,37 @@ impl EditorState {
                 did_scroll_jump = true;
             }
 
+            // Resolve cached per-line visual diff against last-saved baseline using post-edit text.
+            let line_diff_ref: Option<&LineDiffMap> = if let Some(base_gen) = diff_baseline_gen {
+                let post_hash = if recorded_interactive_patches.is_empty() {
+                    text_hash
+                } else {
+                    hash_str(text)
+                };
+                let cache_valid = cached_line_diff_slot.as_ref().is_some_and(|c| {
+                    c.baseline_gen == base_gen && c.text_len == text.len() && c.text_hash == post_hash
+                });
+                if !cache_valid {
+                    let map = compute_line_diff(diff_baseline, text);
+                    *cached_line_diff_slot = Some(CachedLineDiff {
+                        baseline_gen: base_gen,
+                        text_hash: post_hash,
+                        text_len: text.len(),
+                        map,
+                    });
+                }
+                cached_line_diff_slot
+                    .as_ref()
+                    .map(|c| &c.map)
+                    .filter(|m| !m.is_empty())
+            } else {
+                None
+            };
+
+            if let Some(line_diff) = line_diff_ref {
+                paint_diff_background_tints(ui, diff_bg_shape_idx, &te_output, line_diff, palette);
+            }
+
             // Draw subtle jump-to-source flash highlight over the target line.
             if let Some((flash_line, alpha)) = jump_flash_alpha {
                 draw_jump_line_flash(ui, &te_output, flash_line, alpha, palette);
@@ -833,9 +898,14 @@ impl EditorState {
                     &te_output,
                     active_line_for_gutter,
                     cursor_char_snapshot,
+                    line_diff_ref,
                     palette,
                     base_font_size,
                 );
+            }
+
+            if let Some(line_diff) = line_diff_ref {
+                paint_diff_foreground_markers(ui, &te_output, gutter_x_range, line_diff, palette);
             }
 
             te_output
@@ -1591,6 +1661,13 @@ fn render_editor_context_menu(
                 ui.close();
             }
         }
+        FileType::Mermaid => {
+            ui.separator();
+            if ui.button(i18n.t("edit_menu.validate")).clicked() {
+                actions.push(EditorContextAction::DataTool(DataToolAction::Validate));
+                ui.close();
+            }
+        }
         FileType::PlainText => {}
     }
 }
@@ -1655,12 +1732,179 @@ fn draw_jump_line_flash(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VisibleLogicalLine {
+    line_idx: usize,
+    top_y: f32,
+    bot_y: f32,
+}
+
+/// Collect visible logical line vertical spans (merging wrapped visual rows per logical line).
+/// Also returns `(total_seen_lines, last_visible_or_final_bot_y, reached_end)`.
+fn collect_visible_logical_lines(
+    te_output: &egui::text_edit::TextEditOutput,
+    clip: Rect,
+) -> (Vec<VisibleLogicalLine>, usize, f32, bool) {
+    let rows = &te_output.galley.rows;
+    let mut result = Vec::new();
+    if rows.is_empty() {
+        return (result, 0, te_output.galley_pos.y, true);
+    }
+
+    let mut line_idx = 0usize;
+    let mut cur_top: Option<f32> = None;
+    let mut cur_bot = te_output.galley_pos.y;
+    let mut reached_end = true;
+
+    for row in rows {
+        let r_top = te_output.galley_pos.y + row.pos.y;
+        let r_bot = r_top + row.size.y;
+        if cur_top.is_none() {
+            if r_top > clip.bottom() + 6.0 {
+                reached_end = false;
+                break;
+            }
+            cur_top = Some(r_top);
+        }
+        cur_bot = r_bot;
+
+        if row.ends_with_newline {
+            if let Some(t) = cur_top.take()
+                && cur_bot >= clip.top() - 6.0
+            {
+                result.push(VisibleLogicalLine {
+                    line_idx,
+                    top_y: t,
+                    bot_y: cur_bot,
+                });
+            }
+            line_idx += 1;
+        }
+    }
+
+    if let Some(t) = cur_top {
+        if cur_bot >= clip.top() - 6.0 {
+            result.push(VisibleLogicalLine {
+                line_idx,
+                top_y: t,
+                bot_y: cur_bot,
+            });
+        }
+        line_idx += 1;
+    }
+
+    (result, line_idx, cur_bot, reached_end)
+}
+
+/// Paint full-line duo-tone patterned backgrounds BEHIND `TextEdit` text using a pre-reserved `ShapeIdx`.
+fn paint_diff_background_tints(
+    ui: &egui::Ui,
+    bg_shape_idx: egui::layers::ShapeIdx,
+    te_output: &egui::text_edit::TextEditOutput,
+    line_diff: &LineDiffMap,
+    palette: &ThemePalette,
+) {
+    let clip = ui.clip_rect();
+    let editor_rect = te_output.response.rect;
+    let anchor = te_output.galley_pos;
+    let (visible_lines, _, _, _) = collect_visible_logical_lines(te_output, clip);
+
+    let mut shapes = Vec::new();
+    for line in visible_lines {
+        let status = line_diff.status_for_line(line.line_idx);
+        let rect = Rect::from_min_max(
+            pos2(editor_rect.left(), line.top_y),
+            pos2(editor_rect.right(), line.bot_y),
+        );
+        if let Some(shape) = diff_bg_pattern_shape(ui.ctx(), rect, anchor, status, palette) {
+            shapes.push(shape);
+        }
+    }
+
+    if !shapes.is_empty() {
+        ui.painter().set(bg_shape_idx, egui::Shape::Vec(shapes));
+    }
+}
+
+/// Paint crimson deletion ribbons across the editor, plus left-edge patterned bars
+/// when the line-number gutter is hidden.
+fn paint_diff_foreground_markers(
+    ui: &egui::Ui,
+    te_output: &egui::text_edit::TextEditOutput,
+    gutter_x_range: Option<(f32, f32)>,
+    line_diff: &LineDiffMap,
+    palette: &ThemePalette,
+) {
+    let clip = ui.clip_rect();
+    let editor_rect = te_output.response.rect;
+    let anchor = te_output.galley_pos;
+    let painter = ui.painter();
+    let (visible_lines, total_seen, last_bot_y, reached_end) =
+        collect_visible_logical_lines(te_output, clip);
+
+    // When line numbers are hidden, paint left-edge duo-tone vertical bars along `editor_rect.left()`.
+    if gutter_x_range.is_none() {
+        for line in &visible_lines {
+            let status = line_diff.status_for_line(line.line_idx);
+            let bar_rect = Rect::from_min_max(
+                pos2(editor_rect.left(), line.top_y),
+                pos2(editor_rect.left() + 5.0, line.bot_y),
+            );
+            paint_diff_bar(painter, bar_rect, anchor, status, palette);
+        }
+    }
+
+    if line_diff.deleted_boundaries.is_empty() {
+        return;
+    }
+
+    let tri_anchor_x = gutter_x_range.map_or(editor_rect.left(), |(_, gr)| gr - 7.0);
+
+    let paint_deletion_at = |y: f32| {
+        if y < clip.top() - 6.0 || y > clip.bottom() + 6.0 {
+            return;
+        }
+        paint_diff_deletion_ribbon(
+            painter,
+            editor_rect.left(),
+            editor_rect.right(),
+            y,
+            Some(tri_anchor_x),
+            palette,
+        );
+    };
+
+    if visible_lines.is_empty() {
+        if line_diff.has_deletion_at(0) {
+            paint_deletion_at(te_output.galley_pos.y);
+        }
+        return;
+    }
+
+    for line in &visible_lines {
+        if line_diff.has_deletion_at(line.line_idx) {
+            paint_deletion_at(line.top_y);
+        }
+    }
+
+    if reached_end
+        && line_diff
+            .deleted_boundaries
+            .iter()
+            .any(|&b| b >= total_seen)
+    {
+        paint_deletion_at(last_bot_y);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_line_number_gutter(
     ui: &egui::Ui,
     gutter_rect: Rect,
     te_output: &egui::text_edit::TextEditOutput,
     active_line: usize,
     _cursor_char: usize,
+    line_diff: Option<&LineDiffMap>,
     palette: &ThemePalette,
     base_font_size: f32,
 ) {
@@ -1677,18 +1921,33 @@ fn draw_line_number_gutter(
     let gutter_font = FontId::monospace((base_font_size * 0.85).round().max(9.0));
     let normal_color = palette.editor.gutter_text.to_color32();
     let active_color = palette.editor.text.to_color32();
+    let num_right_x = gutter_rect.right() - 10.0;
 
     let rows = &te_output.galley.rows;
     if rows.is_empty() {
         let y = te_output.galley_pos.y;
         painter.text(
-            pos2(gutter_rect.right() - 8.0, y),
+            pos2(num_right_x, y),
             egui::Align2::RIGHT_TOP,
             "1",
             gutter_font,
             active_color,
         );
         return;
+    }
+
+    // Paint continuous vertical duo-tone patterned diff bars along the gutter right edge.
+    if let Some(diff) = line_diff {
+        let anchor = te_output.galley_pos;
+        let (visible_lines, _, _, _) = collect_visible_logical_lines(te_output, clip);
+        for line in visible_lines {
+            let status = diff.status_for_line(line.line_idx);
+            let bar_rect = Rect::from_min_max(
+                pos2(gutter_rect.right() - 5.5, line.top_y),
+                pos2(gutter_rect.right() - 0.5, line.bot_y),
+            );
+            paint_diff_bar(painter, bar_rect, anchor, status, palette);
+        }
     }
 
     let mut line_num = 1usize;
@@ -1705,7 +1964,7 @@ fn draw_line_number_gutter(
                 if line_num == active_line {
                     let active_rect = Rect::from_min_max(
                         pos2(gutter_rect.left(), row_top),
-                        pos2(gutter_rect.right(), row_bottom),
+                        pos2(gutter_rect.right() - 4.5, row_bottom),
                     );
                     painter.rect_filled(
                         active_rect,
@@ -1719,7 +1978,7 @@ fn draw_line_number_gutter(
                     normal_color
                 };
                 painter.text(
-                    pos2(gutter_rect.right() - 8.0, row_top + (row.size.y - gutter_font.size) * 0.5),
+                    pos2(num_right_x, row_top + (row.size.y - gutter_font.size) * 0.5),
                     egui::Align2::RIGHT_TOP,
                     line_num.to_string(),
                     gutter_font.clone(),
@@ -2791,5 +3050,175 @@ mod tests {
         assert_eq!(text, "Hi ok");
         assert!(ed.redo(&ctx, &mut text));
         assert_eq!(text, "Hi ok!");
+    }
+
+    #[test]
+    fn editor_incremental_highlighter_relexes_single_line_on_edit_and_zero_on_resize() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+
+        let mut lines: Vec<String> = (0..1000)
+            .map(|i| format!("- Item {i}: **value** `code_{i}`\n"))
+            .collect();
+        let mut text: String = lines.concat();
+
+        // Frame 1: cold initial highlight of all 1000 lines.
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out1.textures_delta.clear();
+        assert_eq!(ed.highlighter.last_stats().total_lines, 1000);
+        assert_eq!(ed.highlighter.last_stats().relexed_lines, 1000);
+        assert!(!ed.highlighter.last_stats().was_incremental);
+
+        // Frame 2: edit 1 line in the middle -> only 1 line re-lexed!
+        lines[500] = "- Item 500: **updated** *fast*\n".to_owned();
+        text = lines.concat();
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(ed.highlighter.last_stats().was_incremental);
+        assert_eq!(ed.highlighter.last_stats().relexed_lines, 1);
+
+        // Frame 3: resize viewport width without editing text -> 0 lines re-lexed!
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out3.textures_delta.clear();
+        assert!(ed.highlighter.last_stats().was_incremental);
+        assert_eq!(ed.highlighter.last_stats().relexed_lines, 0);
+    }
+
+    #[test]
+    fn editor_visual_line_diff_tracks_edits_and_clears_on_save() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+
+        let saved = "alpha\nbeta\ngamma\ndelta\n";
+        let mut text = saved.to_owned();
+        ed.sync_diff_baseline(saved, 1);
+
+        // Clean state: empty diff map.
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+                &i18n,
+            );
+        });
+        out1.textures_delta.clear();
+        assert!(ed.cached_line_diff.as_ref().unwrap().map.is_empty());
+
+        // Edit: modify line 1 ("beta" -> "beta!"), insert a new line, delete "delta".
+        text = "alpha\nbeta!\ninserted\ngamma\n".to_owned();
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+                &i18n,
+            );
+        });
+        out2.textures_delta.clear();
+        let diff = &ed.cached_line_diff.as_ref().unwrap().map;
+        assert_eq!(diff.status_for_line(0), diff::LineDiffKind::Unchanged);
+        assert_eq!(diff.status_for_line(1), diff::LineDiffKind::Modified);
+        assert_eq!(diff.status_for_line(2), diff::LineDiffKind::Added);
+        assert_eq!(diff.status_for_line(3), diff::LineDiffKind::Unchanged);
+        assert_eq!(diff.deleted_boundaries, vec![4]);
+
+        // Simulate Save: baseline updates with a new generation -> diff clears immediately.
+        ed.sync_diff_baseline(&text, 2);
+        let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ed.show_for_file_type(
+                ui,
+                &mut text,
+                FileType::Markdown,
+                CsvDelimiter::Auto,
+                true,
+                None,
+                &[],
+                &palette,
+                ZoomState::default(),
+                true,
+                &i18n,
+            );
+        });
+        out3.textures_delta.clear();
+        assert!(ed.cached_line_diff.as_ref().unwrap().map.is_empty());
     }
 }

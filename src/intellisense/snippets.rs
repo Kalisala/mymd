@@ -77,6 +77,24 @@ pub const SLASH_SNIPPETS: &[SnippetDef] = &[
         cursor_offset_chars: 4,
     },
     SnippetDef {
+        label: "/mermaid",
+        detail: "Mermaid diagram block",
+        insert_text: "```mermaid\nflowchart TD\n    A[Start] --> B[End]\n```",
+        cursor_offset_chars: 11,
+    },
+    SnippetDef {
+        label: "/flowchart",
+        detail: "Mermaid flowchart block",
+        insert_text: "```mermaid\nflowchart LR\n    A[Start] --> B{Decision}\n    B -->|Yes| C[Done]\n    B -->|No| A\n```",
+        cursor_offset_chars: 11,
+    },
+    SnippetDef {
+        label: "/sequence",
+        detail: "Mermaid sequence diagram block",
+        insert_text: "```mermaid\nsequenceDiagram\n    participant A as Alice\n    participant B as Bob\n    A->>B: Hello!\n    B-->>A: Hi!\n```",
+        cursor_offset_chars: 11,
+    },
+    SnippetDef {
         label: "/todo",
         detail: "Task list checkbox",
         insert_text: "- [ ] ",

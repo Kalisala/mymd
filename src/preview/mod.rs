@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod mermaid;
 pub mod renderer;
 pub mod syntax;
 
@@ -9,9 +10,11 @@ use std::path::Path;
 use egui::text::LayoutJob;
 use egui::Button;
 
+use crate::editor::diff::SourceDiffIndex;
 use crate::i18n::I18n;
 use crate::model::{PreviewAction, ThemePalette, ViewMode, ZoomState};
 use crate::preview::ast::{parse_markdown_with_offsets, Block};
+use crate::preview::mermaid::MermaidRenderCache;
 use crate::preview::renderer::{render_blocks, resolve_image_uri, RenderContext};
 use crate::preview::syntax::SyntaxHighlighter;
 
@@ -75,6 +78,7 @@ pub struct PreviewCache {
     cached_revision: Option<u64>,
     heading_offsets: HashMap<String, f32>,
     syntax: SyntaxHighlighter,
+    mermaid: MermaidRenderCache,
     layout_key: Option<(u64, u32, u32, String, String)>,
     block_heights: Vec<Option<f32>>,
     block_y_offsets: Vec<Option<f32>>,
@@ -152,6 +156,7 @@ impl PreviewCache {
         markdown: &str,
         revision: u64,
         base_dir: Option<&Path>,
+        diff: Option<&SourceDiffIndex>,
         palette: &ThemePalette,
         zoom: ZoomState,
         i18n: &I18n,
@@ -208,6 +213,7 @@ impl PreviewCache {
             i18n,
             zoom,
             syntax: &mut self.syntax,
+            mermaid: &mut self.mermaid,
             heading_offsets: &mut self.heading_offsets,
             heading_byte_offsets: &self.heading_byte_offsets,
             block_ranges: &self.block_ranges,
@@ -221,6 +227,7 @@ impl PreviewCache {
             force_measure_through: self.pending_reveal_block,
             active_block_byte_offset: None,
             hovered_target: &mut hovered_target,
+            diff: diff.filter(|d| !d.is_empty()),
         };
 
         render_blocks(ui, &self.blocks, &mut ctx);
@@ -481,5 +488,43 @@ mod tests {
         let code_off = md.find("let x").unwrap();
         cache.reveal_byte_offset(code_off);
         assert_eq!(cache.highlighted_block, Some(2));
+    }
+
+    #[test]
+    fn preview_renders_deletion_ribbon_between_list_and_heading_with_blank_line() {
+        let base = "- **Zoom**: Adjust editor and preview.\n- **Deleted item**: Gone.\n\nRemoved intro line.\n## Interactive Task List\n";
+        let cur = "- **Zoom**: Adjust editor and preview.\n\n## Interactive Task List\n";
+        let diff = SourceDiffIndex::build(base, cur);
+        assert!(!diff.line_diff.deleted_boundaries.is_empty());
+
+        let mut cache = PreviewCache::new();
+        cache.ensure_parsed(cur, 1);
+        assert_eq!(cache.blocks.len(), 2);
+
+        // Verify list's trimmed line span stops at line 0 (not line 1 blank separator),
+        // so the deletion boundaries at lines 1 and 2 fall cleanly between the list and heading.
+        let list_span = diff.line_span_for_bytes(cache.block_ranges[0].start, cache.block_ranges[0].end);
+        let heading_span = diff.line_span_for_bytes(cache.block_ranges[1].start, cache.block_ranges[1].end);
+        assert_eq!(list_span, (0, 0));
+        assert_eq!(heading_span, (2, 2));
+        assert!(diff.has_deletion_in_line_range(list_span.1 + 1, heading_span.0));
+
+        let palette = crate::editor::highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cache.render(ui, cur, 1, None, Some(&diff), &palette, ZoomState::default(), &i18n);
+        });
+        out.textures_delta.clear();
+
+        let del_color = crate::editor::diff::diff_delete_color(&palette);
+        let has_del_triangle = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Path(p) => p.fill == del_color,
+            _ => false,
+        });
+        assert!(
+            has_del_triangle,
+            "Markdown preview must paint crimson deletion ribbon/triangle between list and heading"
+        );
     }
 }

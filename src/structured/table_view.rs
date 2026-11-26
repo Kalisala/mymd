@@ -2,6 +2,10 @@ use std::cmp::Ordering;
 
 use egui::{Align2, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+use crate::editor::diff::{
+    LineDiffKind, SourceDiffIndex, blend_diff_bg, diff_bg_pattern_shape, paint_diff_bar,
+    paint_diff_deletion_ribbon,
+};
 use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{StructuredMenuContext, TableColumn, TableDataset};
@@ -126,6 +130,7 @@ impl TableViewState {
         tables: &[TableDataset],
         doc_version: u64,
         menu_ctx: StructuredMenuContext,
+        diff: Option<&SourceDiffIndex>,
         palette: &ThemePalette,
         zoom: ZoomState,
         i18n: &I18n,
@@ -276,6 +281,7 @@ impl TableViewState {
                 cell_pad_x,
                 self.sort_col,
                 menu_ctx,
+                diff,
                 palette,
                 zoom,
                 i18n,
@@ -305,10 +311,18 @@ impl TableViewState {
                 vscroll = vscroll.vertical_scroll_offset(vy);
             }
 
+            let in_doc_order = self.sort_col.is_none() && self.search_query.is_empty();
+
             vscroll.show_rows(ui, row_h, visible_len, |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for vis_idx in range {
                     let src_row_idx = visible_indices[vis_idx];
+                    let prev_src_row_idx = if in_doc_order {
+                        vis_idx.checked_sub(1).map(|p| visible_indices[p])
+                    } else {
+                        None
+                    };
+                    let is_last_doc_row = in_doc_order && vis_idx + 1 == visible_len;
                     let row_hl = active_highlight
                         .filter(|&(hr, _)| hr == src_row_idx)
                         .map(|(_, hc)| hc);
@@ -317,6 +331,9 @@ impl TableViewState {
                         dataset_idx,
                         vis_idx,
                         src_row_idx,
+                        prev_src_row_idx,
+                        in_doc_order,
+                        is_last_doc_row,
                         dataset,
                         gutter_w,
                         &col_widths,
@@ -324,6 +341,7 @@ impl TableViewState {
                         cell_pad_x,
                         row_hl,
                         menu_ctx,
+                        diff,
                         palette,
                         zoom,
                         i18n,
@@ -708,6 +726,7 @@ fn render_table_header(
     cell_pad_x: f32,
     sort_col: Option<(usize, SortDir)>,
     menu_ctx: StructuredMenuContext,
+    diff: Option<&SourceDiffIndex>,
     palette: &ThemePalette,
     zoom: ZoomState,
     i18n: &I18n,
@@ -744,6 +763,23 @@ fn render_table_header(
         );
 
         let cell_rect = Rect::from_min_size(Pos2::new(x, row_rect.top()), Vec2::new(col_w, header_h));
+        let col_diff_kind = diff
+            .map(|d| d.status_for_line(d.line_of_byte(col.byte_offset)))
+            .unwrap_or(LineDiffKind::Unchanged);
+        if col_diff_kind != LineDiffKind::Unchanged {
+            if let Some(shape) =
+                diff_bg_pattern_shape(ui.ctx(), cell_rect, row_rect.min, col_diff_kind, palette)
+            {
+                ui.painter().add(shape);
+            }
+            paint_diff_bar(
+                ui.painter(),
+                Rect::from_min_size(cell_rect.min, Vec2::new(col_w, 3.5)),
+                row_rect.min,
+                col_diff_kind,
+                palette,
+            );
+        }
         let resp = ui.interact(
             cell_rect,
             ui.scope_id().with(("mymd_table_hdr", col_idx)),
@@ -868,6 +904,9 @@ fn render_table_data_row(
     dataset_idx: usize,
     vis_idx: usize,
     src_row_idx: usize,
+    prev_src_row_idx: Option<usize>,
+    in_doc_order: bool,
+    is_last_doc_row: bool,
     dataset: &TableDataset,
     gutter_w: f32,
     col_widths: &[f32],
@@ -875,6 +914,7 @@ fn render_table_data_row(
     cell_pad_x: f32,
     row_highlight: Option<Option<usize>>,
     menu_ctx: StructuredMenuContext,
+    diff: Option<&SourceDiffIndex>,
     palette: &ThemePalette,
     zoom: ZoomState,
     i18n: &I18n,
@@ -888,9 +928,37 @@ fn render_table_data_row(
         return;
     }
 
+    let row_byte_offset = dataset.row_byte_offsets.get(src_row_idx).copied();
+    let row_byte_end = dataset
+        .row_byte_ends
+        .get(src_row_idx)
+        .copied()
+        .or(row_byte_offset);
+    let (row_diff_kind, row_is_multiline, del_above, del_below) =
+        if let (Some(d), Some(rs), Some(re)) = (diff, row_byte_offset, row_byte_end) {
+            let status = d.status_for_byte_range(rs, re);
+            let (cur_start_line, cur_end_line) = d.line_span_for_bytes(rs, re);
+            let above = if in_doc_order {
+                if let Some(prev_r) = prev_src_row_idx {
+                    let ps = dataset.row_byte_offsets.get(prev_r).copied().unwrap_or(0);
+                    let pe = dataset.row_byte_ends.get(prev_r).copied().unwrap_or(ps);
+                    let (_, prev_end_line) = d.line_span_for_bytes(ps, pe);
+                    d.has_deletion_in_line_range(prev_end_line + 1, cur_start_line)
+                } else {
+                    d.has_deletion_in_line_range(0, cur_start_line)
+                }
+            } else {
+                false
+            };
+            let below = is_last_doc_row && d.has_deletion_at_or_after(cur_end_line + 1);
+            (status.kind, cur_end_line > cur_start_line, above, below)
+        } else {
+            (LineDiffKind::Unchanged, false, false, false)
+        };
+
     let is_row_highlighted = row_highlight.is_some();
     let row_hovered = ui.rect_contains_pointer(row_rect);
-    let bg = if is_row_highlighted {
+    let base_bg = if is_row_highlighted {
         blend_color(
             palette.preview.bg.to_color32(),
             palette.ui.accent.to_color32(),
@@ -903,12 +971,18 @@ fn render_table_data_row(
     } else {
         palette.preview.bg.to_color32()
     };
+    let bg = base_bg;
     ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
+    let pattern_anchor = Pos2::new(row_rect.left(), row_rect.top() - (vis_idx as f32) * row_h);
+    if let Some(shape) =
+        diff_bg_pattern_shape(ui.ctx(), row_rect, pattern_anchor, row_diff_kind, palette)
+    {
+        ui.painter().add(shape);
+    }
 
     let border_color = palette.preview.table_border.to_color32();
     let font_sz = scaled_font(zoom, 12.0);
     let row = &dataset.rows[src_row_idx];
-    let row_byte_offset = dataset.row_byte_offsets.get(src_row_idx).copied();
 
     // Row index gutter '#'
     let gutter_rect = Rect::from_min_size(row_rect.min, Vec2::new(gutter_w, row_h));
@@ -923,6 +997,15 @@ fn render_table_data_row(
             CornerRadius::ZERO,
             palette.ui.selection_bg.to_color32(),
         );
+    }
+    if row_diff_kind != LineDiffKind::Unchanged {
+        let bar_x = if is_row_highlighted {
+            gutter_rect.left() + 3.5
+        } else {
+            gutter_rect.left()
+        };
+        let bar = Rect::from_min_size(Pos2::new(bar_x, gutter_rect.top()), Vec2::new(5.0, row_h));
+        paint_diff_bar(ui.painter(), bar, pattern_anchor, row_diff_kind, palette);
     }
     if is_row_highlighted {
         let bar = Rect::from_min_size(gutter_rect.min, Vec2::new(3.0, row_h));
@@ -986,6 +1069,18 @@ fn render_table_data_row(
             Sense::click(),
         );
         let is_cell_highlighted = row_highlight == Some(Some(col_idx));
+        let cell_diff_kind = if row_is_multiline
+            && let Some(d) = diff
+            && let Some(&(cs, ce)) = dataset
+                .cell_byte_ranges
+                .get(src_row_idx)
+                .and_then(|r| r.get(col_idx))
+            && ce > cs
+        {
+            d.status_for_byte_range(cs, ce).kind
+        } else {
+            LineDiffKind::Unchanged
+        };
         if is_cell_highlighted {
             ui.painter().rect_filled(
                 cell_rect,
@@ -1001,6 +1096,12 @@ fn render_table_data_row(
                 cell_rect,
                 CornerRadius::ZERO,
                 palette.ui.selection_bg.to_color32(),
+            );
+        } else if cell_diff_kind != LineDiffKind::Unchanged {
+            ui.painter().rect_filled(
+                cell_rect,
+                CornerRadius::ZERO,
+                blend_diff_bg(bg, cell_diff_kind, palette, 0.24),
             );
         }
 
@@ -1109,6 +1210,27 @@ fn render_table_data_row(
         row_rect.bottom(),
         Stroke::new(1.0, border_color),
     );
+
+    if del_above {
+        paint_diff_deletion_ribbon(
+            ui.painter(),
+            row_rect.left(),
+            row_rect.right(),
+            row_rect.top(),
+            Some(gutter_rect.left()),
+            palette,
+        );
+    }
+    if del_below {
+        paint_diff_deletion_ribbon(
+            ui.painter(),
+            row_rect.left(),
+            row_rect.right(),
+            row_rect.bottom(),
+            Some(gutter_rect.left()),
+            palette,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1210,7 +1332,7 @@ mod tests {
         let mut state = TableViewState::default();
         let ctx = egui::Context::default();
         let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, menu_ctx, &dark, ZoomState::default(), &i18n);
+            state.show(ui, &datasets, 1, menu_ctx, None, &dark, ZoomState::default(), &i18n);
         });
         out1.textures_delta.clear();
         let widths_v1 = state.base_col_widths.clone();
@@ -1222,14 +1344,14 @@ mod tests {
 
         // Zoom change should NOT recompute base_widths_key.
         let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, menu_ctx, &dark, ZoomState::new(1.5), &i18n);
+            state.show(ui, &datasets, 1, menu_ctx, None, &dark, ZoomState::new(1.5), &i18n);
         });
         out2.textures_delta.clear();
         assert_eq!(state.base_col_widths, widths_v1);
 
         // Theme change updates key.
         let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.show(ui, &datasets, 1, menu_ctx, &light, ZoomState::default(), &i18n);
+            state.show(ui, &datasets, 1, menu_ctx, None, &light, ZoomState::default(), &i18n);
         });
         out3.textures_delta.clear();
         assert_eq!(
@@ -1254,7 +1376,7 @@ mod tests {
         let i18n = I18n::default();
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = state.show(ui, &datasets, 1, menu_ctx, &palette, ZoomState::default(), &i18n);
+            let actions = state.show(ui, &datasets, 1, menu_ctx, None, &palette, ZoomState::default(), &i18n);
             assert!(actions.is_empty());
         });
         assert!(!output.shapes.is_empty());

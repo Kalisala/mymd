@@ -84,6 +84,7 @@ impl From<BlockQuoteKind> for CalloutKind {
 pub struct ListItem {
     pub checked: Option<bool>,
     pub task_byte_offset: Option<usize>,
+    pub byte_range: std::ops::Range<usize>,
     pub blocks: Vec<Block>,
 }
 
@@ -135,6 +136,8 @@ pub enum Block {
         alignments: Vec<Alignment>,
         headers: Vec<Vec<Inline>>,
         rows: Vec<Vec<Vec<Inline>>>,
+        header_byte_range: Option<std::ops::Range<usize>>,
+        row_byte_ranges: Vec<std::ops::Range<usize>>,
     },
     HorizontalRule,
     FootnoteDefinition {
@@ -307,11 +310,14 @@ impl<'a> ParserState<'a> {
                 Event::Start(Tag::Table(alignments)) => {
                     flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let alignments = alignments.into_iter().map(Alignment::from).collect();
-                    let (headers, rows) = self.parse_table(iter);
+                    let (headers, rows, header_byte_range, row_byte_ranges) =
+                        self.parse_table(iter);
                     blocks.push(Block::Table {
                         alignments,
                         headers,
                         rows,
+                        header_byte_range,
+                        row_byte_ranges,
                     });
                     if let Some(r_vec) = out_ranges.as_deref_mut() {
                         r_vec.push(range);
@@ -355,11 +361,11 @@ impl<'a> ParserState<'a> {
         I: Iterator<Item = (Event<'b>, std::ops::Range<usize>)>,
     {
         let mut items = Vec::new();
-        while let Some((event, _range)) = iter.next() {
+        while let Some((event, range)) = iter.next() {
             match event {
                 Event::End(TagEnd::List(is_ordered)) if is_ordered == ordered => break,
                 Event::Start(Tag::Item) => {
-                    items.push(self.parse_single_list_item(iter));
+                    items.push(self.parse_single_list_item(iter, range));
                 }
                 _ => {}
             }
@@ -367,7 +373,11 @@ impl<'a> ParserState<'a> {
         items
     }
 
-    fn parse_single_list_item<'b, I>(&mut self, iter: &mut I) -> ListItem
+    fn parse_single_list_item<'b, I>(
+        &mut self,
+        iter: &mut I,
+        item_range: std::ops::Range<usize>,
+    ) -> ListItem
     where
         I: Iterator<Item = (Event<'b>, std::ops::Range<usize>)>,
     {
@@ -448,11 +458,14 @@ impl<'a> ParserState<'a> {
                 Event::Start(Tag::Table(alignments)) => {
                     loose_inlines.flush_into_blocks(&mut blocks);
                     let alignments = alignments.into_iter().map(Alignment::from).collect();
-                    let (headers, rows) = self.parse_table(iter);
+                    let (headers, rows, header_byte_range, row_byte_ranges) =
+                        self.parse_table(iter);
                     blocks.push(Block::Table {
                         alignments,
                         headers,
                         rows,
+                        header_byte_range,
+                        row_byte_ranges,
                     });
                 }
                 Event::Rule => {
@@ -475,6 +488,7 @@ impl<'a> ParserState<'a> {
         ListItem {
             checked: task_info.map(|(c, _)| c),
             task_byte_offset: task_info.map(|(_, off)| off),
+            byte_range: item_range,
             blocks,
         }
     }
@@ -524,17 +538,29 @@ impl<'a> ParserState<'a> {
         html
     }
 
-    fn parse_table<'b, I>(&mut self, iter: &mut I) -> (Vec<Vec<Inline>>, Vec<Vec<Vec<Inline>>>)
+    #[allow(clippy::type_complexity)]
+    fn parse_table<'b, I>(
+        &mut self,
+        iter: &mut I,
+    ) -> (
+        Vec<Vec<Inline>>,
+        Vec<Vec<Vec<Inline>>>,
+        Option<std::ops::Range<usize>>,
+        Vec<std::ops::Range<usize>>,
+    )
     where
         I: Iterator<Item = (Event<'b>, std::ops::Range<usize>)>,
     {
         let mut headers = Vec::new();
         let mut rows = Vec::new();
+        let mut header_byte_range = None;
+        let mut row_byte_ranges = Vec::new();
 
-        while let Some((event, _range)) = iter.next() {
+        while let Some((event, range)) = iter.next() {
             match event {
                 Event::End(TagEnd::Table) => break,
                 Event::Start(Tag::TableHead) => {
+                    header_byte_range = Some(range);
                     while let Some((ev, _)) = iter.next() {
                         match ev {
                             Event::End(TagEnd::TableHead) => break,
@@ -557,12 +583,13 @@ impl<'a> ParserState<'a> {
                         }
                     }
                     rows.push(row);
+                    row_byte_ranges.push(range);
                 }
                 _ => {}
             }
         }
 
-        (headers, rows)
+        (headers, rows, header_byte_range, row_byte_ranges)
     }
 
     fn parse_inlines<'b, I>(
@@ -1303,6 +1330,7 @@ mod tests {
                 alignments,
                 headers,
                 rows,
+                ..
             } => {
                 assert_eq!(
                     alignments,

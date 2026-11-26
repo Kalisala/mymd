@@ -7,9 +7,14 @@ use std::path::{Path, PathBuf};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Sense, Stroke, Vec2};
 
+use crate::editor::diff::{
+    LineDiffKind, SourceDiffIndex, blend_diff_bg, diff_bg_pattern_shape, paint_diff_bar,
+    paint_diff_deletion_ribbon,
+};
 use crate::i18n::I18n;
 use crate::model::{path_to_file_uri, FileType, PreviewAction, ThemeMode, ThemePalette, ZoomState};
 use crate::preview::ast::{Alignment, Block, CalloutKind, Inline, ListItem};
+use crate::preview::mermaid::{MermaidRenderCache, is_mermaid_lang, render_mermaid_block};
 use crate::preview::syntax::SyntaxHighlighter;
 use crate::preview::PreviewContextTarget;
 
@@ -250,6 +255,7 @@ pub(crate) struct RenderContext<'a> {
     pub i18n: &'a I18n,
     pub zoom: ZoomState,
     pub syntax: &'a mut SyntaxHighlighter,
+    pub mermaid: &'a mut MermaidRenderCache,
     pub heading_offsets: &'a mut HashMap<String, f32>,
     pub heading_byte_offsets: &'a HashMap<String, usize>,
     pub block_ranges: &'a [Range<usize>],
@@ -263,6 +269,18 @@ pub(crate) struct RenderContext<'a> {
     pub force_measure_through: Option<usize>,
     pub active_block_byte_offset: Option<usize>,
     pub hovered_target: &'a mut PreviewContextTarget,
+    pub diff: Option<&'a SourceDiffIndex>,
+}
+
+fn paint_preview_deletion_line(
+    painter: &egui::Painter,
+    left_x: f32,
+    right_x: f32,
+    y: f32,
+    tri_x: f32,
+    palette: &ThemePalette,
+) {
+    paint_diff_deletion_ribbon(painter, left_x, right_x, y, Some(tri_x), palette);
 }
 
 pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut RenderContext<'_>) {
@@ -276,8 +294,10 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
     let pointer_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
 
     let mut nearest_block_offset: Option<usize> = None;
+    let mut prev_block_end_line: Option<usize> = None;
 
     for (block_idx, block) in blocks.iter().enumerate() {
+        let gap_top = ui.cursor().top();
         if block_idx > 0 {
             ui.add_space(inter_block_space);
         }
@@ -286,11 +306,37 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
         if let Some(y_slot) = ctx.block_y_offsets.get_mut(block_idx) {
             *y_slot = Some((block_top - ctx.origin_top).max(0.0));
         }
-        let block_byte_offset = ctx.block_ranges.get(block_idx).map(|r| r.start);
+        let block_range = ctx.block_ranges.get(block_idx).cloned();
+        let block_byte_offset = block_range.as_ref().map(|r| r.start);
         if let (Some(pos), Some(off)) = (pointer_pos, block_byte_offset)
             && block_top <= pos.y
         {
             nearest_block_offset = Some(off);
+        }
+
+        // Paint red deletion hairline between previous block and this block (or at top of doc).
+        if let (Some(diff), Some(range)) = (ctx.diff, block_range.as_ref()) {
+            let (cur_start_line, cur_end_line) = diff.line_span_for_bytes(range.start, range.end);
+            let check_start = prev_block_end_line.map_or(0, |prev_end| prev_end + 1);
+            if diff.has_deletion_in_line_range(check_start, cur_start_line)
+                && block_top >= cull_top
+                && block_top <= cull_bottom
+            {
+                let del_y = if block_idx > 0 {
+                    (gap_top + block_top) * 0.5
+                } else {
+                    (block_top - 3.0).max(ctx.origin_top)
+                };
+                paint_preview_deletion_line(
+                    ui.painter(),
+                    left_x,
+                    left_x + avail_w,
+                    del_y,
+                    left_x - 10.5,
+                    ctx.palette,
+                );
+            }
+            prev_block_end_line = Some(cur_end_line);
         }
 
         if let Block::Heading { level, slug, .. } = block {
@@ -320,6 +366,15 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
             }
         }
 
+        // Lists and Tables highlight at per-item / per-row granularity; all other blocks highlight
+        // at the block level with a background tint reserved BEHIND the rendered block.
+        let use_block_diff_highlight = !matches!(block, Block::List { .. } | Block::Table { .. });
+        let diff_bg_idx = if use_block_diff_highlight && ctx.diff.is_some() {
+            Some(ui.painter().add(egui::Shape::Noop))
+        } else {
+            None
+        };
+
         ctx.active_block_byte_offset = block_byte_offset;
         render_block(ui, block, block_idx, ctx, 0);
         let block_bottom = ui.cursor().top();
@@ -332,6 +387,47 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
             egui::pos2(left_x, block_top),
             egui::pos2(left_x + avail_w, block_bottom.max(block_top + 1.0)),
         );
+
+        if use_block_diff_highlight
+            && let (Some(diff), Some(range)) = (ctx.diff, block_range.as_ref())
+        {
+            let status = diff.status_for_byte_range(range.start, range.end);
+            let anchor = egui::pos2(left_x, ctx.origin_top);
+            if status.kind != LineDiffKind::Unchanged
+                && let Some(bg_idx) = diff_bg_idx
+            {
+                let bg_rect = block_rect.expand2(Vec2::new(4.0, 2.0));
+                if let Some(shape) =
+                    diff_bg_pattern_shape(ui.ctx(), bg_rect, anchor, status.kind, ctx.palette)
+                {
+                    ui.painter().set(bg_idx, shape);
+                }
+            }
+            if status.kind != LineDiffKind::Unchanged {
+                let bar_left = if ctx.highlighted_block == Some(block_idx) {
+                    left_x - 16.0
+                } else {
+                    left_x - 11.0
+                };
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(bar_left, block_top),
+                    egui::pos2(bar_left + 5.0, block_bottom.max(block_top + 4.0)),
+                );
+                paint_diff_bar(ui.painter(), bar, anchor, status.kind, ctx.palette);
+            }
+            if status.has_deleted {
+                let del_y = block_bottom.max(block_top + 4.0);
+                paint_preview_deletion_line(
+                    ui.painter(),
+                    left_x,
+                    left_x + avail_w,
+                    del_y,
+                    left_x - 11.5,
+                    ctx.palette,
+                );
+            }
+        }
+
         if ctx.highlighted_block == Some(block_idx) {
             let bar = egui::Rect::from_min_max(
                 egui::pos2(left_x - 10.0, block_top),
@@ -352,6 +448,25 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
             *ctx.hovered_target = PreviewContextTarget::Block { byte_offset: off };
         }
     }
+
+    // Paint trailing red deletion line if lines were deleted after the final block (or entire doc deleted).
+    if let Some(diff) = ctx.diff {
+        let after_line = prev_block_end_line.map_or(0, |end| end + 1);
+        if diff.has_deletion_at_or_after(after_line) {
+            let del_y = ui.cursor().top() + 3.0;
+            if del_y >= cull_top && del_y <= cull_bottom {
+                paint_preview_deletion_line(
+                    ui.painter(),
+                    left_x,
+                    left_x + avail_w,
+                    del_y,
+                    left_x - 10.5,
+                    ctx.palette,
+                );
+            }
+        }
+    }
+
     if matches!(*ctx.hovered_target, PreviewContextTarget::General)
         && let Some(off) = nearest_block_offset.or_else(|| ctx.block_ranges.first().map(|r| r.start))
     {
@@ -445,14 +560,29 @@ fn render_block(
             render_blockquote(ui, blocks, block_idx, accent, bg, Some(*kind), ctx, depth);
         }
         Block::CodeBlock { lang, code } => {
-            render_code_block(ui, block_idx, lang.as_deref(), code, ctx);
+            if is_mermaid_lang(lang.as_deref()) {
+                render_mermaid_block(ui, block_idx, code, ctx);
+            } else {
+                render_code_block(ui, block_idx, lang.as_deref(), code, ctx);
+            }
         }
         Block::Table {
             alignments,
             headers,
             rows,
+            header_byte_range,
+            row_byte_ranges,
         } => {
-            render_table(ui, block_idx, alignments, headers, rows, ctx);
+            render_table(
+                ui,
+                block_idx,
+                alignments,
+                headers,
+                rows,
+                header_byte_range.as_ref(),
+                row_byte_ranges,
+                ctx,
+            );
         }
         Block::HorizontalRule => {
             ui.add_space(ctx.zoom.scaled(6.0));
@@ -514,6 +644,19 @@ fn base_body_style(ctx: &RenderContext<'_>) -> InlineStyle {
     }
 }
 
+fn list_item_own_byte_range(item: &ListItem) -> Range<usize> {
+    let mut end = item.byte_range.end;
+    for block in &item.blocks {
+        if let Block::List { items, .. } = block
+            && let Some(first) = items.first()
+            && first.byte_range.start > item.byte_range.start
+        {
+            end = end.min(first.byte_range.start);
+        }
+    }
+    item.byte_range.start..end
+}
+
 fn render_list(
     ui: &mut egui::Ui,
     start: Option<u64>,
@@ -525,14 +668,53 @@ fn render_list(
     let indent = ctx.zoom.scaled(18.0);
     let body_size = scaled_font(ctx.zoom, 15.0);
     let marker_color = ctx.palette.ui.text_muted.to_color32();
+    let list_left = ui.cursor().left();
+    let list_w = ui.available_width().max(1.0);
 
     ui.vertical(|ui| {
+        let mut prev_item_end_line: Option<usize> = None;
+
         for (idx, item) in items.iter().enumerate() {
+            let gap_top = ui.cursor().top();
             if idx > 0 {
                 ui.add_space(ctx.zoom.scaled(4.0));
             }
+            let item_top = ui.cursor().top();
+
+            if let Some(diff) = ctx.diff {
+                let (item_start_line, item_end_line) =
+                    diff.line_span_for_bytes(item.byte_range.start, item.byte_range.end);
+                if let Some(prev_end) = prev_item_end_line
+                    && diff.has_deletion_in_line_range(prev_end + 1, item_start_line)
+                {
+                    let del_y = (gap_top + item_top) * 0.5;
+                    let pad_x = indent * (depth.min(1) as f32 + 0.35);
+                    paint_preview_deletion_line(
+                        ui.painter(),
+                        list_left + pad_x,
+                        list_left + list_w,
+                        del_y,
+                        list_left + pad_x - 8.0,
+                        ctx.palette,
+                    );
+                }
+                prev_item_end_line = Some(item_end_line);
+            }
+
+            let own_range = list_item_own_byte_range(item);
+            let item_status = ctx
+                .diff
+                .map(|d| d.status_for_byte_range(own_range.start, own_range.end));
+            let diff_bg_idx = if item_status.is_some_and(|s| s.kind != LineDiffKind::Unchanged) {
+                Some(ui.painter().add(egui::Shape::Noop))
+            } else {
+                None
+            };
+
+            let mut own_content_bottom = item_top;
+            let pad_x = indent * (depth.min(1) as f32 + 0.35);
             ui.horizontal_top(|ui| {
-                ui.add_space(indent * (depth.min(1) as f32 + 0.35));
+                ui.add_space(pad_x);
                 if let Some(checked) = item.checked {
                     let mut value = checked;
                     let response = ui.add(egui::Checkbox::without_text(&mut value));
@@ -562,11 +744,53 @@ fn render_list(
                         if b_idx > 0 {
                             ui.add_space(ctx.zoom.scaled(4.0));
                         }
+                        let is_nested_list = matches!(block, Block::List { .. });
                         let sub_id = hash_value(&(block_idx, depth, idx, b_idx)) as usize;
                         render_block(ui, block, sub_id, ctx, depth + 1);
+                        if !is_nested_list {
+                            own_content_bottom = own_content_bottom.max(ui.cursor().top());
+                        }
                     }
                 });
             });
+
+            let item_bottom = if own_content_bottom > item_top {
+                own_content_bottom
+            } else {
+                ui.cursor().top()
+            };
+
+            if let Some(status) = item_status {
+                let anchor = egui::pos2(list_left, ctx.origin_top);
+                if status.kind != LineDiffKind::Unchanged {
+                    if let Some(bg_idx) = diff_bg_idx {
+                        let bg_rect = egui::Rect::from_min_max(
+                            egui::pos2(list_left + pad_x - 4.0, item_top - 1.0),
+                            egui::pos2(list_left + list_w, item_bottom + 1.0),
+                        );
+                        if let Some(shape) =
+                            diff_bg_pattern_shape(ui.ctx(), bg_rect, anchor, status.kind, ctx.palette)
+                        {
+                            ui.painter().set(bg_idx, shape);
+                        }
+                    }
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(list_left + pad_x - 9.5, item_top),
+                        egui::pos2(list_left + pad_x - 5.0, item_bottom.max(item_top + 4.0)),
+                    );
+                    paint_diff_bar(ui.painter(), bar, anchor, status.kind, ctx.palette);
+                }
+                if status.has_deleted {
+                    paint_preview_deletion_line(
+                        ui.painter(),
+                        list_left + pad_x,
+                        list_left + list_w,
+                        item_bottom.max(item_top + 4.0),
+                        list_left + pad_x - 9.5,
+                        ctx.palette,
+                    );
+                }
+            }
         }
     });
 }
@@ -743,12 +967,15 @@ fn render_code_block(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table(
     ui: &mut egui::Ui,
     block_idx: usize,
     alignments: &[Alignment],
     headers: &[Vec<Inline>],
     rows: &[Vec<Vec<Inline>>],
+    header_byte_range: Option<&Range<usize>>,
+    row_byte_ranges: &[Range<usize>],
     ctx: &mut RenderContext<'_>,
 ) {
     let border_color = ctx.palette.preview.table_border.to_color32();
@@ -798,9 +1025,23 @@ fn render_table(
             let table_left = ui.cursor().left();
             let table_top = ui.cursor().top();
             let mut row_bottoms: Vec<f32> = Vec::with_capacity(total_rows);
+            let mut row_diff_bars: Vec<(f32, f32, LineDiffKind)> = Vec::new();
+            let mut row_del_ys: Vec<f32> = Vec::new();
             let mut visual_row_idx = 0usize;
+            let mut prev_row_end_line: Option<usize> = None;
 
             if !headers.is_empty() {
+                let row_top = ui.cursor().top();
+                let hdr_status = ctx.diff.and_then(|d| {
+                    header_byte_range.map(|r| {
+                        let (_, end_l) = d.line_span_for_bytes(r.start, r.end);
+                        prev_row_end_line = Some(end_l);
+                        d.status_for_byte_range(r.start, r.end)
+                    })
+                });
+                let eff_header_bg = hdr_status
+                    .map(|s| blend_diff_bg(header_bg, s.kind, ctx.palette, 0.22))
+                    .unwrap_or(header_bg);
                 let bottom = render_table_row(
                     ui,
                     visual_row_idx,
@@ -809,7 +1050,7 @@ fn render_table(
                     &col_widths,
                     alignments,
                     headers,
-                    header_bg,
+                    eff_header_bg,
                     cell_pad_x,
                     cell_pad_y,
                     min_row_height,
@@ -819,12 +1060,33 @@ fn render_table(
                     true,
                     ctx,
                 );
+                if let Some(s) = hdr_status
+                    && s.kind != LineDiffKind::Unchanged
+                {
+                    row_diff_bars.push((row_top, bottom, s.kind));
+                }
                 row_bottoms.push(bottom);
                 visual_row_idx += 1;
             }
 
             for (row_idx, row) in rows.iter().enumerate() {
-                let row_bg = if row_idx % 2 == 1 { stripe_bg } else { base_bg };
+                let row_top = ui.cursor().top();
+                let base_row_bg = if row_idx % 2 == 1 { stripe_bg } else { base_bg };
+                let row_status = ctx.diff.and_then(|d| {
+                    row_byte_ranges.get(row_idx).map(|r| {
+                        let (start_l, end_l) = d.line_span_for_bytes(r.start, r.end);
+                        if let Some(prev_end) = prev_row_end_line
+                            && d.has_deletion_in_line_range(prev_end + 1, start_l)
+                        {
+                            row_del_ys.push(row_top);
+                        }
+                        prev_row_end_line = Some(end_l);
+                        d.status_for_byte_range(r.start, r.end)
+                    })
+                });
+                let eff_row_bg = row_status
+                    .map(|s| blend_diff_bg(base_row_bg, s.kind, ctx.palette, 0.20))
+                    .unwrap_or(base_row_bg);
                 let bottom = render_table_row(
                     ui,
                     visual_row_idx,
@@ -833,7 +1095,7 @@ fn render_table(
                     &col_widths,
                     alignments,
                     row,
-                    row_bg,
+                    eff_row_bg,
                     cell_pad_x,
                     cell_pad_y,
                     min_row_height,
@@ -843,6 +1105,11 @@ fn render_table(
                     false,
                     ctx,
                 );
+                if let Some(s) = row_status
+                    && s.kind != LineDiffKind::Unchanged
+                {
+                    row_diff_bars.push((row_top, bottom, s.kind));
+                }
                 row_bottoms.push(bottom);
                 visual_row_idx += 1;
             }
@@ -868,6 +1135,35 @@ fn render_table(
                 };
                 ui.painter()
                     .hline(table_rect.left()..=table_rect.right(), y, stroke);
+            }
+
+            // Paint per-row duo-tone patterned diff overlays, accent bars & crimson deletion ribbons.
+            let table_anchor = egui::pos2(table_left, table_top);
+            for (y0, y1, kind) in row_diff_bars {
+                let row_overlay = egui::Rect::from_min_max(
+                    egui::pos2(table_left, y0),
+                    egui::pos2(table_left + table_w, y1),
+                );
+                if let Some(shape) =
+                    diff_bg_pattern_shape(ui.ctx(), row_overlay, table_anchor, kind, ctx.palette)
+                {
+                    ui.painter().add(shape);
+                }
+                let bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(table_left, y0),
+                    egui::pos2(table_left + 4.5, y1),
+                );
+                paint_diff_bar(ui.painter(), bar_rect, table_anchor, kind, ctx.palette);
+            }
+            for del_y in row_del_ys {
+                paint_diff_deletion_ribbon(
+                    ui.painter(),
+                    table_rect.left(),
+                    table_rect.right(),
+                    del_y,
+                    None,
+                    ctx.palette,
+                );
             }
 
             // Internal vertical column dividers
