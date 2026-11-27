@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use crate::model::AppConfig;
+use crate::model::{AppConfig, PendingUpdateRecord};
 
 /// Deployed Google Apps Script Web App `/exec` URL serving the latest MyMD release
 /// manifest from Google Drive.
@@ -193,6 +193,7 @@ pub enum UpdateState {
     Checking {
         manual: bool,
     },
+    UpToDate,
     Available(UpdateManifest),
     Downloading {
         manifest: UpdateManifest,
@@ -203,20 +204,34 @@ pub enum UpdateState {
         manifest: UpdateManifest,
         msi_path: PathBuf,
     },
+    Installing {
+        version: String,
+    },
+    Succeeded {
+        from_version: String,
+        to_version: String,
+        notes: String,
+    },
     Error {
         message: String,
         retry_manifest: Option<UpdateManifest>,
     },
 }
 
-/// One-shot user-visible notifications emitted by `UpdaterController::poll`.
+/// One-shot user-visible notifications emitted by `UpdaterController::poll` / post-install checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateNotice {
     UpToDate,
+    ReadyToInstall(String),
+    Succeeded {
+        from_version: String,
+        to_version: String,
+    },
     FeedNotConfigured,
     DownloadCancelled,
     CheckError(String),
     DownloadError(String),
+    InstallFailed(String),
 }
 
 enum UpdateEvent {
@@ -290,17 +305,34 @@ impl UpdaterController {
         matches!(self.state, UpdateState::Downloading { .. })
     }
 
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.state,
+            UpdateState::Checking { .. }
+                | UpdateState::Downloading { .. }
+                | UpdateState::Installing { .. }
+        )
+    }
+
     pub fn should_show_banner(&self) -> bool {
         if self.banner_dismissed {
             return false;
         }
         matches!(
             self.state,
-            UpdateState::Available(_)
+            UpdateState::Checking { manual: true }
+                | UpdateState::UpToDate
+                | UpdateState::Available(_)
                 | UpdateState::Downloading { .. }
                 | UpdateState::ReadyToInstall { .. }
+                | UpdateState::Installing { .. }
+                | UpdateState::Succeeded { .. }
                 | UpdateState::Error { .. }
         )
+    }
+
+    pub fn reveal_banner(&mut self) {
+        self.banner_dismissed = false;
     }
 
     pub fn show_notes_modal(&self) -> bool {
@@ -324,10 +356,81 @@ impl UpdaterController {
         }
     }
 
+    /// Return `(version, notes)` for the release notes modal (works for both available updates
+    /// and post-update success confirmation).
+    pub fn notes_preview(&self) -> Option<(&str, &str, bool)> {
+        match &self.state {
+            UpdateState::Available(m)
+            | UpdateState::Downloading { manifest: m, .. }
+            | UpdateState::ReadyToInstall { manifest: m, .. } => {
+                (!m.notes.trim().is_empty()).then_some((m.version.as_str(), m.notes.as_str(), true))
+            }
+            UpdateState::Succeeded {
+                to_version, notes, ..
+            } => (!notes.trim().is_empty()).then_some((to_version.as_str(), notes.as_str(), false)),
+            _ => None,
+        }
+    }
+
+    pub fn mark_installing(&mut self, version: String) {
+        self.banner_dismissed = false;
+        self.show_notes_modal = false;
+        self.state = UpdateState::Installing { version };
+    }
+
+    pub fn mark_install_failed(&mut self, error: String) {
+        let retry_manifest = self.current_manifest().cloned();
+        self.banner_dismissed = false;
+        self.state = UpdateState::Error {
+            message: error,
+            retry_manifest,
+        };
+    }
+
+    /// Inspect `config.pending_update` (set right before launching `msiexec`) to show a clear
+    /// Update Succeeded or Update Failed indicator after MyMD relaunches.
+    /// Does zero extra disk I/O on normal startups when `pending_update` is `None`.
+    pub fn consume_pending_update_outcome(
+        &mut self,
+        config: &mut AppConfig,
+    ) -> Option<UpdateNotice> {
+        let pending = config.pending_update.take()?;
+        let outcome = evaluate_pending_update(&pending, CURRENT_VERSION, read_and_clear_install_error());
+        match outcome {
+            PendingUpdateOutcome::Succeeded {
+                from_version,
+                to_version,
+                notes,
+            } => {
+                self.banner_dismissed = false;
+                self.state = UpdateState::Succeeded {
+                    from_version: from_version.clone(),
+                    to_version: to_version.clone(),
+                    notes,
+                };
+                Some(UpdateNotice::Succeeded {
+                    from_version,
+                    to_version,
+                })
+            }
+            PendingUpdateOutcome::Failed { message } => {
+                self.banner_dismissed = false;
+                self.state = UpdateState::Error {
+                    message: message.clone(),
+                    retry_manifest: None,
+                };
+                Some(UpdateNotice::InstallFailed(message))
+            }
+        }
+    }
+
     pub fn dismiss_banner(&mut self) {
         self.banner_dismissed = true;
         self.show_notes_modal = false;
-        if matches!(self.state, UpdateState::Error { .. }) {
+        if matches!(
+            self.state,
+            UpdateState::UpToDate | UpdateState::Succeeded { .. } | UpdateState::Error { .. }
+        ) {
             self.state = UpdateState::Idle;
         }
     }
@@ -497,17 +600,26 @@ impl UpdaterController {
                                     self.state = UpdateState::Available(manifest);
                                 }
                             } else {
-                                self.state = UpdateState::Idle;
                                 if manual {
+                                    self.banner_dismissed = false;
+                                    self.state = UpdateState::UpToDate;
                                     notices.push(UpdateNotice::UpToDate);
+                                } else {
+                                    self.state = UpdateState::Idle;
                                 }
                             }
                         }
                         UpdateEvent::CheckFailed { manual, error } => {
                             finished_channel = true;
-                            self.state = UpdateState::Idle;
                             if manual {
+                                self.banner_dismissed = false;
+                                self.state = UpdateState::Error {
+                                    message: error.clone(),
+                                    retry_manifest: None,
+                                };
                                 notices.push(UpdateNotice::CheckError(error));
+                            } else {
+                                self.state = UpdateState::Idle;
                             }
                         }
                         UpdateEvent::DownloadProgress { downloaded, total } => {
@@ -527,7 +639,9 @@ impl UpdaterController {
                             finished_channel = true;
                             self.cancel_flag = None;
                             self.banner_dismissed = false;
+                            let version = manifest.version.clone();
                             self.state = UpdateState::ReadyToInstall { manifest, msi_path };
+                            notices.push(UpdateNotice::ReadyToInstall(version));
                         }
                         UpdateEvent::DownloadCancelled { manifest } => {
                             finished_channel = true;
@@ -571,6 +685,66 @@ fn now_unix_secs() -> u64 {
 
 fn update_temp_dir() -> PathBuf {
     std::env::temp_dir().join("mymd-update")
+}
+
+fn install_error_marker_path() -> PathBuf {
+    update_temp_dir().join("install_error.json")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct InstallErrorMarker {
+    exit_code: i32,
+}
+
+fn read_and_clear_install_error() -> Option<i32> {
+    let path = install_error_marker_path();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_str::<InstallErrorMarker>(&raw)
+        .ok()
+        .map(|m| m.exit_code)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingUpdateOutcome {
+    Succeeded {
+        from_version: String,
+        to_version: String,
+        notes: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+fn evaluate_pending_update(
+    pending: &PendingUpdateRecord,
+    running_version: &str,
+    installer_exit_code: Option<i32>,
+) -> PendingUpdateOutcome {
+    if is_newer_version(&pending.from_version, running_version) {
+        PendingUpdateOutcome::Succeeded {
+            from_version: pending.from_version.clone(),
+            to_version: running_version.to_owned(),
+            notes: pending.notes.clone(),
+        }
+    } else {
+        let message = match installer_exit_code {
+            Some(1602) => format!(
+                "Update to v{} was cancelled before completing.",
+                pending.to_version
+            ),
+            Some(code) => format!(
+                "Update to v{} failed (Windows Installer exit code {code}).",
+                pending.to_version
+            ),
+            None => format!(
+                "Update to v{} did not complete (still running v{running_version}).",
+                pending.to_version
+            ),
+        };
+        PendingUpdateOutcome::Failed { message }
+    }
 }
 
 fn sanitize_msi_filename(manifest: &UpdateManifest) -> String {
@@ -721,15 +895,27 @@ pub fn launch_msi_installer(msi_path: &Path) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|err| format!("Unable to locate current executable: {err}"))?;
     let current_pid = std::process::id().to_string();
+    let error_marker = install_error_marker_path();
+    let _ = std::fs::remove_file(&error_marker);
 
     // Pass paths and PID via environment variables to avoid any shell-escaping pitfalls.
+    // On failure (non-zero msiexec exit code), record the exit code and relaunch MyMD so the
+    // user gets a clear red failure indicator rather than silent exit.
     let script = concat!(
         "$pidVal = [int]$env:MYMD_UPDATE_PID; ",
         "$msi = $env:MYMD_UPDATE_MSI; ",
         "$exe = $env:MYMD_UPDATE_EXE; ",
+        "$errFile = $env:MYMD_UPDATE_ERR_FILE; ",
         "try { Wait-Process -Id $pidVal -Timeout 30 -ErrorAction SilentlyContinue } catch {} ",
-        "$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msi, '/qb') -Wait -PassThru; ",
-        "if ($proc -and $proc.ExitCode -eq 0 -and $exe -and (Test-Path -LiteralPath $exe)) { ",
+        "$code = -1; ",
+        "try { ",
+        "  $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msi, '/qb') -Wait -PassThru; ",
+        "  if ($proc) { $code = [int]$proc.ExitCode } ",
+        "} catch { $code = 1602 } ",
+        "if ($code -ne 0 -and $errFile) { ",
+        "  try { ('{\"exit_code\":' + $code + '}') | Set-Content -LiteralPath $errFile -Encoding UTF8 } catch {} ",
+        "} ",
+        "if ($exe -and (Test-Path -LiteralPath $exe)) { ",
         "  Start-Process -FilePath $exe ",
         "} ",
         "if ($msi -and (Test-Path -LiteralPath $msi)) { ",
@@ -749,6 +935,7 @@ pub fn launch_msi_installer(msi_path: &Path) -> Result<(), String> {
         .env("MYMD_UPDATE_PID", current_pid)
         .env("MYMD_UPDATE_MSI", msi_path.as_os_str())
         .env("MYMD_UPDATE_EXE", current_exe.as_os_str())
+        .env("MYMD_UPDATE_ERR_FILE", error_marker.as_os_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -847,5 +1034,32 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(4096), "4 KB");
         assert_eq!(format_bytes(3_530_752), "3.4 MB");
+    }
+
+    #[test]
+    fn evaluates_pending_update_success_and_failure() {
+        let pending = PendingUpdateRecord {
+            from_version: "0.5.5".to_owned(),
+            to_version: "0.5.6".to_owned(),
+            notes: "New features".to_owned(),
+        };
+
+        assert_eq!(
+            evaluate_pending_update(&pending, "0.5.6", None),
+            PendingUpdateOutcome::Succeeded {
+                from_version: "0.5.5".to_owned(),
+                to_version: "0.5.6".to_owned(),
+                notes: "New features".to_owned(),
+            }
+        );
+
+        let cancelled = evaluate_pending_update(&pending, "0.5.5", Some(1602));
+        assert!(matches!(cancelled, PendingUpdateOutcome::Failed { message } if message.contains("cancelled")));
+
+        let failed = evaluate_pending_update(&pending, "0.5.5", Some(1603));
+        assert!(matches!(failed, PendingUpdateOutcome::Failed { message } if message.contains("1603")));
+
+        let incomplete = evaluate_pending_update(&pending, "0.5.5", None);
+        assert!(matches!(incomplete, PendingUpdateOutcome::Failed { message } if message.contains("0.5.5")));
     }
 }

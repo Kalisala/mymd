@@ -15,8 +15,8 @@ use crate::editor::{EditorContextAction, EditorState};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::model::{
     AppConfig, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
-    FormatAction, PreviewAction, StructuredPreviewAction, StructuredViewMode, ThemePalette,
-    ViewMode, ZoomState,
+    FormatAction, PendingUpdateRecord, PreviewAction, StructuredPreviewAction, StructuredViewMode,
+    ThemePalette, ViewMode, ZoomState,
 };
 use crate::preview::mermaid::{
     ExpandedMermaidModal, ExpandedMermaidModalAction, MermaidStyleModalAction,
@@ -36,6 +36,7 @@ use crate::toolbar::{
     THIRD_PARTY_NOTICES_TEXT, ToastLevel, ToastNotification, ToolbarAction, UpdateBannerAction,
     render_about_modal, render_dirty_modal, render_outline_panel, render_status_bar,
     render_toasts, render_top_toolbar, render_update_banner, render_update_notes_modal,
+    update_banner_fill,
 };
 use crate::updater::{CURRENT_VERSION, UpdateNotice, UpdaterController, launch_msi_installer};
 
@@ -201,6 +202,38 @@ impl MyMdApp {
             Document::new_welcome()
         };
 
+        let mut updater = UpdaterController::new();
+        if let Some(notice) = updater.consume_pending_update_outcome(&mut config) {
+            match notice {
+                UpdateNotice::Succeeded {
+                    from_version,
+                    to_version,
+                } => {
+                    let msg = i18n.tf(
+                        "update.toast_succeeded",
+                        &[("from", &from_version), ("to", &to_version)],
+                    );
+                    toasts.push(ToastNotification::new(
+                        next_toast_id,
+                        msg,
+                        ToastLevel::Success,
+                    ));
+                    next_toast_id += 1;
+                }
+                UpdateNotice::InstallFailed(err) => {
+                    let msg = i18n.tf("update.toast_install_failed", &[("err", &err)]);
+                    toasts.push(ToastNotification::new(
+                        next_toast_id,
+                        msg,
+                        ToastLevel::Error,
+                    ));
+                    next_toast_id += 1;
+                }
+                _ => {}
+            }
+            let _ = config::save_config(&config);
+        }
+
         let last_saved_config = config.clone();
 
         Self {
@@ -250,7 +283,7 @@ impl MyMdApp {
             cached_preview_selection: None,
             cached_preview_diff: None,
             pending_clear_undo: false,
-            updater: UpdaterController::new(),
+            updater,
         }
     }
 
@@ -1003,7 +1036,23 @@ impl MyMdApp {
                     let msg = self
                         .i18n
                         .tf("update.toast_up_to_date", &[("version", CURRENT_VERSION)]);
-                    self.push_toast(msg, ToastLevel::Info);
+                    self.push_toast(msg, ToastLevel::Success);
+                }
+                UpdateNotice::ReadyToInstall(version) => {
+                    let msg = self
+                        .i18n
+                        .tf("update.toast_ready", &[("version", &version)]);
+                    self.push_toast(msg, ToastLevel::Success);
+                }
+                UpdateNotice::Succeeded {
+                    from_version,
+                    to_version,
+                } => {
+                    let msg = self.i18n.tf(
+                        "update.toast_succeeded",
+                        &[("from", &from_version), ("to", &to_version)],
+                    );
+                    self.push_toast(msg, ToastLevel::Success);
                 }
                 UpdateNotice::FeedNotConfigured => {
                     let msg = self.i18n.t("update.toast_not_configured").to_owned();
@@ -1023,6 +1072,12 @@ impl MyMdApp {
                         .tf("update.toast_download_error", &[("err", &err)]);
                     self.push_toast(msg, ToastLevel::Error);
                 }
+                UpdateNotice::InstallFailed(err) => {
+                    let msg = self
+                        .i18n
+                        .tf("update.toast_install_failed", &[("err", &err)]);
+                    self.push_toast(msg, ToastLevel::Error);
+                }
             }
         }
     }
@@ -1034,13 +1089,29 @@ impl MyMdApp {
     }
 
     fn install_downloaded_update(&mut self, msi_path: &Path) -> bool {
+        let (to_version, notes) = self
+            .updater
+            .current_manifest()
+            .map(|m| (m.version.clone(), m.notes.clone()))
+            .unwrap_or_else(|| (CURRENT_VERSION.to_owned(), String::new()));
+
+        self.config.pending_update = Some(PendingUpdateRecord {
+            from_version: CURRENT_VERSION.to_owned(),
+            to_version: to_version.clone(),
+            notes,
+        });
         self.persist_config_if_changed(true);
+
         match launch_msi_installer(msi_path) {
             Ok(()) => {
+                self.updater.mark_installing(to_version);
                 self.allow_close = true;
                 true
             }
             Err(err) => {
+                self.config.pending_update = None;
+                self.persist_config_if_changed(true);
+                self.updater.mark_install_failed(err.clone());
                 let msg = self.i18n.tf("update.toast_install_error", &[("err", &err)]);
                 self.push_toast(msg, ToastLevel::Error);
                 false
@@ -1055,6 +1126,9 @@ impl MyMdApp {
             }
             UpdateBannerAction::CancelDownload => {
                 self.updater.cancel_download();
+            }
+            UpdateBannerAction::RetryCheck => {
+                self.trigger_manual_update_check(ctx);
             }
             UpdateBannerAction::Install(msi_path) => {
                 if self.doc.is_dirty() {
@@ -1241,6 +1315,9 @@ impl MyMdApp {
                 ToolbarAction::ToggleAutoCheckUpdates => {
                     self.config.auto_check_updates = !self.config.auto_check_updates;
                     self.persist_config_if_changed(true);
+                }
+                ToolbarAction::ShowUpdateBanner => {
+                    self.updater.reveal_banner();
                 }
                 ToolbarAction::ShowAbout => {
                     self.show_about_modal = true;
@@ -1935,7 +2012,7 @@ impl eframe::App for MyMdApp {
         let update_notices = self.updater.poll(&mut self.config);
         self.handle_update_notices(update_notices);
 
-        let update_busy = self.updater.is_checking() || self.updater.is_downloading();
+        let update_busy = self.updater.is_busy();
 
         let file_type = self.doc.file_type();
         let structured_mode = self.active_structured_mode(file_type);
@@ -1975,13 +2052,14 @@ impl eframe::App for MyMdApp {
                 ));
             });
 
-        // 1b. Non-blocking Update Banner (only visible when an update is available/downloading/ready)
+        // 1b. Non-blocking Update Banner (color-coded by status: updating, success, failed)
         if self.updater.should_show_banner() {
             let mut banner_action = None;
+            let banner_fill = update_banner_fill(self.updater.state(), &self.active_palette);
             egui::Panel::top("mymd_update_banner")
                 .frame(
                     Frame::new()
-                        .fill(self.active_palette.ui.bg_panel.to_color32())
+                        .fill(banner_fill)
                         .inner_margin(Margin::symmetric(12, 6)),
                 )
                 .show_separator_line(true)
@@ -2025,6 +2103,7 @@ impl eframe::App for MyMdApp {
                     &self.active_palette,
                     self.config.zoom,
                     structured_status,
+                    self.updater.state(),
                     &self.i18n,
                 ));
             });
@@ -2376,11 +2455,19 @@ impl eframe::App for MyMdApp {
         if self.updater.show_notes_modal()
             && self.pending_dirty_action.is_none()
             && !self.show_about_modal
-            && let Some(manifest) = self.updater.current_manifest().cloned()
+            && let Some((ver, notes, show_download_btn)) = self
+                .updater
+                .notes_preview()
+                .map(|(v, n, d)| (v.to_owned(), n.to_owned(), d))
         {
-            if let Some(action) =
-                render_update_notes_modal(&ctx, &manifest, &self.active_palette, &self.i18n)
-            {
+            if let Some(action) = render_update_notes_modal(
+                &ctx,
+                &ver,
+                &notes,
+                show_download_btn,
+                &self.active_palette,
+                &self.i18n,
+            ) {
                 match action {
                     UpdateBannerAction::Download => {
                         self.updater.set_show_notes_modal(false);

@@ -749,6 +749,14 @@ impl MermaidStyleConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUpdateRecord {
+    pub from_version: String,
+    pub to_version: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -766,6 +774,7 @@ pub struct AppConfig {
     pub last_update_check_unix: u64,
     pub skipped_update_version: Option<String>,
     pub update_feed_url: Option<String>,
+    pub pending_update: Option<PendingUpdateRecord>,
 }
 
 impl Default for AppConfig {
@@ -785,6 +794,7 @@ impl Default for AppConfig {
             last_update_check_unix: 0,
             skipped_update_version: None,
             update_feed_url: None,
+            pending_update: None,
         }
     }
 }
