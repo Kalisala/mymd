@@ -556,7 +556,7 @@ pub enum ToolbarAction {
     ReloadLocales,
     CheckForUpdates,
     ToggleAutoCheckUpdates,
-    ShowUpdateBanner,
+    ToggleUpdateStatus,
     ShowAbout,
     JumpToHeading { slug: String, byte_offset: usize },
     ZoomIn,
@@ -622,9 +622,9 @@ pub enum AboutModalAction {
     Close,
 }
 
-/// User actions emitted by the non-blocking update banner.
+/// User actions emitted by the floating interactive update toast card or release notes modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateBannerAction {
+pub enum UpdateToastAction {
     Download,
     CancelDownload,
     Install(PathBuf),
@@ -688,7 +688,7 @@ pub fn render_top_toolbar(
     i18n: &I18n,
     is_dirty: bool,
     file_assoc_registered: bool,
-    update_busy: bool,
+    update_state: &UpdateState,
     edit_caps: EditCapabilities,
     structured_mode: StructuredViewMode,
     csv_delimiter: CsvDelimiter,
@@ -722,7 +722,7 @@ pub fn render_top_toolbar(
                             config,
                             is_dirty,
                             file_assoc_registered,
-                            update_busy,
+                            update_state,
                             active_palette,
                             i18n,
                             &mut actions,
@@ -962,7 +962,7 @@ fn render_file_menu(
     config: &AppConfig,
     is_dirty: bool,
     file_assoc_registered: bool,
-    update_busy: bool,
+    update_state: &UpdateState,
     palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
@@ -1145,13 +1145,15 @@ fn render_file_menu(
         let _ = file_assoc_registered;
 
         ui.separator();
-        let check_label = if update_busy {
-            i18n.t("update.checking_short")
-        } else {
-            i18n.t("update.menu_check")
+        let (check_label, check_enabled) = match update_state {
+            UpdateState::Checking { .. } => (i18n.t("update.checking_short"), false),
+            UpdateState::Downloading { .. } | UpdateState::Installing { .. } => {
+                (i18n.t("update.updating_short"), false)
+            }
+            _ => (i18n.t("update.menu_check"), true),
         };
         if ui
-            .add_enabled(!update_busy, Button::new(check_label))
+            .add_enabled(check_enabled, Button::new(check_label))
             .clicked()
         {
             actions.push(ToolbarAction::CheckForUpdates);
@@ -3000,10 +3002,10 @@ pub fn render_status_bar(
             });
             ui.spacing_mut().button_padding = prev_pad;
 
-            if let Some(pill_action) =
-                render_update_status_pill(ui, update_state, active_palette, i18n)
+            if let Some(status_action) =
+                render_update_status_item(ui, update_state, active_palette, i18n)
             {
-                actions.push(pill_action);
+                actions.push(status_action);
             }
         });
     });
@@ -3021,39 +3023,46 @@ fn blend_tint(base: Color32, accent: Color32, alpha: u8) -> Color32 {
     )
 }
 
-/// Subtle tinted background color for the update banner matching the current update outcome.
-pub fn update_banner_fill(state: &UpdateState, palette: &ThemePalette) -> Color32 {
-    let base = palette.ui.bg_panel.to_color32();
-    match state {
-        UpdateState::UpToDate
-        | UpdateState::ReadyToInstall { .. }
-        | UpdateState::Succeeded { .. } => blend_tint(base, palette.ui.success.to_color32(), 28),
-        UpdateState::Error { .. } => blend_tint(base, palette.ui.danger.to_color32(), 32),
-        UpdateState::Checking { .. }
-        | UpdateState::Available(_)
-        | UpdateState::Downloading { .. }
-        | UpdateState::Installing { .. } => blend_tint(base, palette.ui.accent.to_color32(), 22),
-        UpdateState::Idle => base,
-    }
-}
-
-fn render_update_status_pill(
+fn render_update_status_item(
     ui: &mut Ui,
     state: &UpdateState,
     palette: &ThemePalette,
     i18n: &I18n,
 ) -> Option<ToolbarAction> {
-    let (label, color, show_spinner): (String, Color32, bool) = match state {
-        UpdateState::Checking { manual: true } => (
-            i18n.t("update.status_checking").to_owned(),
-            palette.ui.accent.to_color32(),
-            true,
-        ),
-        UpdateState::Available(m) => (
-            i18n.tf("update.status_available", &[("version", &m.version)]),
-            palette.ui.accent.to_color32(),
-            false,
-        ),
+    struct StatusVisual {
+        label: String,
+        dot_color: Color32,
+        text_color: Color32,
+        show_spinner: bool,
+        clickable: bool,
+        tooltip: String,
+    }
+
+    let vis = match state {
+        UpdateState::Checking { manual: true } => StatusVisual {
+            label: i18n.t("update.status_checking").to_owned(),
+            dot_color: palette.ui.accent.to_color32(),
+            text_color: palette.ui.text_muted.to_color32(),
+            show_spinner: true,
+            clickable: false,
+            tooltip: i18n.t("update.banner_checking").to_owned(),
+        },
+        UpdateState::UpToDate => StatusVisual {
+            label: i18n.t("update.status_up_to_date").to_owned(),
+            dot_color: palette.ui.text_muted.to_color32(),
+            text_color: palette.ui.text_muted.to_color32(),
+            show_spinner: false,
+            clickable: true,
+            tooltip: i18n.tf("update.toast_up_to_date", &[("version", CURRENT_VERSION)]),
+        },
+        UpdateState::Available(m) => StatusVisual {
+            label: i18n.tf("update.status_available", &[("version", &m.version)]),
+            dot_color: palette.ui.accent.to_color32(),
+            text_color: palette.ui.accent.to_color32(),
+            show_spinner: false,
+            clickable: true,
+            tooltip: i18n.t("update.status_tooltip").to_owned(),
+        },
         UpdateState::Downloading {
             downloaded, total, ..
         } => {
@@ -3066,65 +3075,83 @@ fn render_update_status_pill(
                 }
                 _ => i18n.t("update.status_updating").to_owned(),
             };
-            (label, palette.ui.accent.to_color32(), true)
+            StatusVisual {
+                label,
+                dot_color: palette.ui.accent.to_color32(),
+                text_color: palette.ui.accent.to_color32(),
+                show_spinner: true,
+                clickable: true,
+                tooltip: i18n.t("update.status_tooltip").to_owned(),
+            }
         }
-        UpdateState::ReadyToInstall { manifest, .. } => (
-            i18n.tf("update.status_ready", &[("version", &manifest.version)]),
-            palette.ui.success.to_color32(),
-            false,
-        ),
-        UpdateState::Installing { .. } => (
-            i18n.t("update.status_installing").to_owned(),
-            palette.ui.accent.to_color32(),
-            true,
-        ),
-        UpdateState::Succeeded { to_version, .. } => (
-            i18n.tf("update.status_succeeded", &[("version", to_version)]),
-            palette.ui.success.to_color32(),
-            false,
-        ),
-        UpdateState::Error { .. } => (
-            i18n.t("update.status_failed").to_owned(),
-            palette.ui.danger.to_color32(),
-            false,
-        ),
-        UpdateState::Idle | UpdateState::Checking { manual: false } | UpdateState::UpToDate => {
+        UpdateState::ReadyToInstall { manifest, .. } => StatusVisual {
+            label: i18n.tf("update.status_ready", &[("version", &manifest.version)]),
+            dot_color: palette.ui.success.to_color32(),
+            text_color: palette.ui.success.to_color32(),
+            show_spinner: false,
+            clickable: true,
+            tooltip: i18n.t("update.status_tooltip").to_owned(),
+        },
+        UpdateState::Installing { version } => StatusVisual {
+            label: i18n.t("update.status_installing").to_owned(),
+            dot_color: palette.ui.accent.to_color32(),
+            text_color: palette.ui.accent.to_color32(),
+            show_spinner: true,
+            clickable: true,
+            tooltip: i18n.tf("update.banner_installing", &[("version", version)]),
+        },
+        UpdateState::Succeeded { to_version, .. } => StatusVisual {
+            label: i18n.tf("update.status_succeeded", &[("version", to_version)]),
+            dot_color: palette.ui.success.to_color32(),
+            text_color: palette.ui.success.to_color32(),
+            show_spinner: false,
+            clickable: true,
+            tooltip: i18n.t("update.status_tooltip").to_owned(),
+        },
+        UpdateState::Error { .. } => StatusVisual {
+            label: i18n.t("update.status_failed").to_owned(),
+            dot_color: palette.ui.danger.to_color32(),
+            text_color: palette.ui.danger.to_color32(),
+            show_spinner: false,
+            clickable: true,
+            tooltip: i18n.t("update.status_tooltip").to_owned(),
+        },
+        UpdateState::Idle | UpdateState::Checking { manual: false } => {
             return None;
         }
     };
 
     status_sep(ui, palette.ui.border.to_color32());
 
-    let fill = blend_tint(palette.ui.bg_elevated.to_color32(), color, 34);
     let mut clicked = false;
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, color.linear_multiply(0.65)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 1))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                if show_spinner {
-                    ui.add(egui::Spinner::new().size(11.0).color(color));
-                }
-                let btn = Button::new(RichText::new(label).size(11.5).strong().color(color))
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE);
-                let prev_pad = ui.spacing().button_padding;
-                ui.spacing_mut().button_padding = vec2(1.0, 0.0);
-                if ui
-                    .add(btn)
-                    .on_hover_text(i18n.t("update.status_tooltip"))
-                    .clicked()
-                {
-                    clicked = true;
-                }
-                ui.spacing_mut().button_padding = prev_pad;
-            });
-        });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if vis.show_spinner {
+            ui.add(egui::Spinner::new().size(11.0).color(vis.dot_color));
+        } else {
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 12.0), Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 3.0, vis.dot_color);
+        }
 
-    clicked.then_some(ToolbarAction::ShowUpdateBanner)
+        if vis.clickable {
+            let btn = Button::new(RichText::new(&vis.label).size(12.0).color(vis.text_color))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4));
+            let prev_pad = ui.spacing().button_padding;
+            ui.spacing_mut().button_padding = vec2(3.0, 1.0);
+            let resp = ui.add(btn).on_hover_text(&vis.tooltip);
+            if resp.clicked() {
+                clicked = true;
+            }
+            ui.spacing_mut().button_padding = prev_pad;
+        } else {
+            ui.label(RichText::new(&vis.label).size(12.0).color(vis.text_color))
+                .on_hover_text(&vis.tooltip);
+        }
+    });
+
+    clicked.then_some(ToolbarAction::ToggleUpdateStatus)
 }
 
 fn status_sep(ui: &mut Ui, color: Color32) {
@@ -3229,7 +3256,7 @@ pub fn render_about_modal(
     ctx: &egui::Context,
     active_tab: &mut AboutTab,
     tpn_filter: &mut String,
-    update_busy: bool,
+    update_state: &UpdateState,
     palette: &ThemePalette,
     i18n: &I18n,
 ) -> Option<AboutModalAction> {
@@ -3433,10 +3460,12 @@ pub fn render_about_modal(
                     choice = Some(copy_action);
                 }
 
-                let check_text = if update_busy {
-                    i18n.t("update.checking_short")
-                } else {
-                    i18n.t("update.btn_check")
+                let (check_text, check_enabled) = match update_state {
+                    UpdateState::Checking { .. } => (i18n.t("update.checking_short"), false),
+                    UpdateState::Downloading { .. } | UpdateState::Installing { .. } => {
+                        (i18n.t("update.updating_short"), false)
+                    }
+                    _ => (i18n.t("update.btn_check"), true),
                 };
                 let check_btn = Button::new(
                     RichText::new(check_text).color(palette.ui.text_primary.to_color32()),
@@ -3445,7 +3474,7 @@ pub fn render_about_modal(
                 .fill(palette.ui.bg_panel.to_color32())
                 .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
                 .corner_radius(CornerRadius::same(4));
-                if ui.add_enabled(!update_busy, check_btn).clicked() {
+                if ui.add_enabled(check_enabled, check_btn).clicked() {
                     choice = Some(AboutModalAction::CheckForUpdates);
                 }
             });
@@ -3462,6 +3491,7 @@ pub fn render_about_modal(
 pub fn render_toasts(
     ctx: &egui::Context,
     toasts: &mut Vec<ToastNotification>,
+    bottom_offset: f32,
     palette: &ThemePalette,
 ) {
     toasts.retain(|t| t.elapsed_secs() < TOAST_LIFETIME_SECS);
@@ -3473,7 +3503,7 @@ pub fn render_toasts(
 
     egui::Area::new(Id::unique("mymd_toast_overlay"))
         .order(Order::Tooltip)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -38.0))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -38.0 - bottom_offset))
         .interactable(false)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -3516,377 +3546,394 @@ pub fn render_toasts(
 }
 
 fn render_status_badge(ui: &mut Ui, label: &str, color: Color32, bg_base: Color32) {
-    let fill = blend_tint(bg_base, color, 42);
+    let fill = blend_tint(bg_base, color, 38);
     Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0, color.linear_multiply(0.7)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 1))
+        .stroke(Stroke::new(1.0, color.linear_multiply(0.65)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).size(11.0).strong().color(color));
+            ui.label(RichText::new(label).size(10.5).strong().color(color));
         });
 }
 
-/// Render the non-blocking update banner below the top toolbar.
-pub fn render_update_banner(
-    ui: &mut Ui,
+/// Render a subtle, interactive floating toast card anchored bottom-right above the status bar
+/// for update states that require actions or detailed information (available, downloading,
+/// ready to install, installing, post-update confirmation, or error details).
+///
+/// Returns `(action, card_height_px)` so standard auto-fading toasts stack cleanly above it.
+pub fn render_update_toast(
+    ctx: &egui::Context,
     state: &UpdateState,
     palette: &ThemePalette,
     i18n: &I18n,
-) -> Option<UpdateBannerAction> {
-    let mut action: Option<UpdateBannerAction> = None;
+) -> (Option<UpdateToastAction>, f32) {
+    if !matches!(
+        state,
+        UpdateState::Available(_)
+            | UpdateState::Downloading { .. }
+            | UpdateState::ReadyToInstall { .. }
+            | UpdateState::Installing { .. }
+            | UpdateState::Succeeded { .. }
+            | UpdateState::Error { .. }
+    ) {
+        return (None, 0.0);
+    }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-
-        match state {
-            UpdateState::Checking { manual: true } => {
-                ui.add(
-                    egui::Spinner::new()
-                        .size(14.0)
-                        .color(palette.ui.accent.to_color32()),
-                );
-                render_status_badge(
-                    ui,
-                    i18n.t("update.badge_updating"),
-                    palette.ui.accent.to_color32(),
-                    palette.ui.bg_elevated.to_color32(),
-                );
-                ui.label(
-                    RichText::new(i18n.t("update.banner_checking"))
-                        .size(12.5)
-                        .color(palette.ui.text_primary.to_color32()),
-                );
-            }
-            UpdateState::UpToDate => {
-                render_status_badge(
-                    ui,
-                    i18n.t("update.badge_success"),
-                    palette.ui.success.to_color32(),
-                    palette.ui.bg_elevated.to_color32(),
-                );
-                let msg = i18n.tf("update.toast_up_to_date", &[("version", CURRENT_VERSION)]);
-                ui.label(
-                    RichText::new(msg)
-                        .size(12.5)
-                        .strong()
-                        .color(palette.ui.success.to_color32()),
-                );
-                let dismiss_btn = Button::new(
-                    RichText::new(i18n.t("about.close"))
-                        .size(12.0)
-                        .color(palette.ui.text_muted.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE);
-                if ui.add(dismiss_btn).clicked() {
-                    action = Some(UpdateBannerAction::Dismiss);
-                }
-            }
-            UpdateState::Available(manifest) => {
-                render_status_badge(
-                    ui,
-                    i18n.t("update.badge_available"),
-                    palette.ui.accent.to_color32(),
-                    palette.ui.bg_elevated.to_color32(),
-                );
-                let size_str = if manifest.size_bytes > 0 {
-                    format!(" ({})", format_bytes(manifest.size_bytes))
-                } else {
-                    String::new()
-                };
-                let msg = i18n.tf(
-                    "update.banner_available",
-                    &[("version", &manifest.version), ("size", &size_str)],
-                );
-                ui.label(
-                    RichText::new(msg)
-                        .size(12.5)
-                        .strong()
-                        .color(palette.ui.text_primary.to_color32()),
-                );
-
-                let dl_btn = Button::new(
-                    RichText::new(i18n.t("update.btn_download"))
-                        .size(12.0)
-                        .strong()
-                        .color(palette.ui.accent_text.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(palette.ui.accent.to_color32())
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4));
-                if ui.add(dl_btn).clicked() {
-                    action = Some(UpdateBannerAction::Download);
-                }
-
-                if !manifest.notes.trim().is_empty() {
-                    let notes_btn = Button::new(
-                        RichText::new(i18n.t("update.btn_notes"))
-                            .size(12.0)
-                            .color(palette.ui.text_primary.to_color32()),
-                    )
-                    .min_size(vec2(0.0, 24.0))
-                    .fill(palette.ui.bg_elevated.to_color32())
-                    .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
-                    .corner_radius(CornerRadius::same(4));
-                    if ui.add(notes_btn).clicked() {
-                        action = Some(UpdateBannerAction::ShowNotes);
-                    }
-                }
-
-                let skip_btn = Button::new(
-                    RichText::new(i18n.t("update.btn_skip"))
-                        .size(12.0)
-                        .color(palette.ui.text_muted.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
-                .corner_radius(CornerRadius::same(4));
-                if ui.add(skip_btn).clicked() {
-                    action = Some(UpdateBannerAction::SkipVersion);
-                }
-
-                let later_btn = Button::new(
-                    RichText::new(i18n.t("update.btn_later"))
-                        .size(12.0)
-                        .color(palette.ui.text_muted.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE);
-                if ui.add(later_btn).clicked() {
-                    action = Some(UpdateBannerAction::Dismiss);
-                }
-            }
-            UpdateState::Downloading {
-                manifest,
-                downloaded,
-                total,
-            } => {
-                ui.add(
-                    egui::Spinner::new()
-                        .size(14.0)
-                        .color(palette.ui.accent.to_color32()),
-                );
-                render_status_badge(
-                    ui,
-                    i18n.t("update.badge_updating"),
-                    palette.ui.accent.to_color32(),
-                    palette.ui.bg_elevated.to_color32(),
-                );
-                let title = i18n.tf(
-                    "update.banner_downloading",
-                    &[("version", &manifest.version)],
-                );
-                ui.label(
-                    RichText::new(title)
-                        .size(12.5)
-                        .strong()
-                        .color(palette.ui.text_primary.to_color32()),
-                );
-
-                let (fraction, progress_label) = match total {
-                    Some(total_bytes) if *total_bytes > 0 => {
-                        let frac = (*downloaded as f32 / *total_bytes as f32).clamp(0.0, 1.0);
-                        let pct = (frac * 100.0).round() as u32;
-                        let label = format!(
-                            "{} / {} ({pct}%)",
-                            format_bytes(*downloaded),
-                            format_bytes(*total_bytes)
-                        );
-                        (frac, label)
-                    }
-                    _ => (0.0, format_bytes(*downloaded)),
-                };
-
-                let bar = egui::ProgressBar::new(fraction)
-                    .desired_width(200.0)
-                    .desired_height(18.0)
-                    .fill(palette.ui.accent.to_color32())
-                    .text(
-                        RichText::new(progress_label)
-                            .size(11.5)
-                            .color(palette.ui.text_primary.to_color32()),
-                    )
-                    .animate(total.is_none());
-                ui.add(bar);
-
-                let cancel_btn = Button::new(
-                    RichText::new(i18n.t("modal.cancel"))
-                        .size(12.0)
-                        .color(palette.ui.text_primary.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(palette.ui.bg_elevated.to_color32())
-                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
-                .corner_radius(CornerRadius::same(4));
-                if ui.add(cancel_btn).clicked() {
-                    action = Some(UpdateBannerAction::CancelDownload);
-                }
-            }
-            UpdateState::ReadyToInstall { manifest, msi_path } => {
-                render_status_badge(
-                    ui,
-                    i18n.t("update.badge_ready"),
-                    palette.ui.success.to_color32(),
-                    palette.ui.bg_elevated.to_color32(),
-                );
-                let msg = i18n.tf("update.banner_ready", &[("version", &manifest.version)]);
-                ui.label(
-                    RichText::new(msg)
-                        .size(12.5)
-                        .strong()
-                        .color(palette.ui.success.to_color32()),
-                );
-
-                let install_btn = Button::new(
-                    RichText::new(i18n.t("update.btn_install"))
-                        .size(12.0)
-                        .strong()
-                        .color(palette.ui.accent_text.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(palette.ui.success.to_color32())
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4));
-                if ui.add(install_btn).clicked() {
-                    action = Some(UpdateBannerAction::Install(msi_path.clone()));
-                }
-
-                let later_btn = Button::new(
-                    RichText::new(i18n.t("update.btn_later"))
-                        .size(12.0)
-                        .color(palette.ui.text_muted.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE);
-                if ui.add(later_btn).clicked() {
-                    action = Some(UpdateBannerAction::Dismiss);
-                }
-            }
-            UpdateState::Installing { version } => {
-                ui.add(
-                    egui::Spinner::new()
-                        .size(14.0)
-                        .color(palette.ui.accent.to_color32()),
-                );
-                render_status_badge(
-                    ui,
-                    i18n.t("update.badge_updating"),
-                    palette.ui.accent.to_color32(),
-                    palette.ui.bg_elevated.to_color32(),
-                );
-                ui.label(
-                    RichText::new(i18n.tf("update.banner_installing", &[("version", version)]))
-                        .size(12.5)
-                        .strong()
-                        .color(palette.ui.text_primary.to_color32()),
-                );
-            }
-            UpdateState::Succeeded {
-                from_version,
-                to_version,
-                notes,
-            } => {
-                render_status_badge(
-                    ui,
-                    i18n.t("update.badge_success"),
-                    palette.ui.success.to_color32(),
-                    palette.ui.bg_elevated.to_color32(),
-                );
-                let msg = i18n.tf(
-                    "update.banner_succeeded",
-                    &[("from", from_version), ("to", to_version)],
-                );
-                ui.label(
-                    RichText::new(msg)
-                        .size(12.5)
-                        .strong()
-                        .color(palette.ui.success.to_color32()),
-                );
-
-                if !notes.trim().is_empty() {
-                    let notes_btn = Button::new(
-                        RichText::new(i18n.t("update.btn_notes"))
-                            .size(12.0)
-                            .color(palette.ui.text_primary.to_color32()),
-                    )
-                    .min_size(vec2(0.0, 24.0))
-                    .fill(palette.ui.bg_elevated.to_color32())
-                    .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
-                    .corner_radius(CornerRadius::same(4));
-                    if ui.add(notes_btn).clicked() {
-                        action = Some(UpdateBannerAction::ShowNotes);
-                    }
-                }
-
-                let dismiss_btn = Button::new(
-                    RichText::new(i18n.t("about.close"))
-                        .size(12.0)
-                        .color(palette.ui.text_muted.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE);
-                if ui.add(dismiss_btn).clicked() {
-                    action = Some(UpdateBannerAction::Dismiss);
-                }
-            }
-            UpdateState::Error {
-                message,
-                retry_manifest,
-            } => {
-                render_status_badge(
-                    ui,
-                    i18n.t("update.badge_failed"),
-                    palette.ui.danger.to_color32(),
-                    palette.ui.bg_elevated.to_color32(),
-                );
-                ui.label(
-                    RichText::new(i18n.tf("update.banner_error", &[("err", message)]))
-                        .size(12.5)
-                        .strong()
-                        .color(palette.ui.danger.to_color32()),
-                );
-
-                let retry_btn = Button::new(
-                    RichText::new(i18n.t("update.btn_retry"))
-                        .size(12.0)
-                        .color(palette.ui.text_primary.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(palette.ui.bg_elevated.to_color32())
-                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
-                .corner_radius(CornerRadius::same(4));
-                if ui.add(retry_btn).clicked() {
-                    action = Some(if retry_manifest.is_some() {
-                        UpdateBannerAction::Download
-                    } else {
-                        UpdateBannerAction::RetryCheck
-                    });
-                }
-
-                let dismiss_btn = Button::new(
-                    RichText::new(i18n.t("about.close"))
-                        .size(12.0)
-                        .color(palette.ui.text_muted.to_color32()),
-                )
-                .min_size(vec2(0.0, 24.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE);
-                if ui.add(dismiss_btn).clicked() {
-                    action = Some(UpdateBannerAction::Dismiss);
-                }
-            }
-            UpdateState::Idle | UpdateState::Checking { manual: false } => {}
+    let accent_color = match state {
+        UpdateState::ReadyToInstall { .. } | UpdateState::Succeeded { .. } => {
+            palette.ui.success.to_color32()
         }
-    });
+        UpdateState::Error { .. } => palette.ui.danger.to_color32(),
+        _ => palette.ui.accent.to_color32(),
+    };
+    let border_color = blend_tint(palette.ui.border.to_color32(), accent_color, 85);
 
-    action
+    let mut action: Option<UpdateToastAction> = None;
+
+    let area_resp = egui::Area::new(Id::unique("mymd_update_toast_card"))
+        .order(Order::Foreground)
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -38.0))
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(palette.ui.bg_elevated.to_color32())
+                .stroke(Stroke::new(1.0, border_color))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .shadow(egui::Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_black_alpha(45),
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(280.0);
+                    ui.set_max_width(360.0);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+                    let (badge_key, show_spinner, allow_close) = match state {
+                        UpdateState::Available(_) => ("update.badge_available", false, true),
+                        UpdateState::Downloading { .. } => ("update.badge_updating", true, true),
+                        UpdateState::ReadyToInstall { .. } => ("update.badge_ready", false, true),
+                        UpdateState::Installing { .. } => ("update.badge_updating", true, false),
+                        UpdateState::Succeeded { .. } => ("update.badge_success", false, true),
+                        UpdateState::Error { .. } => ("update.badge_failed", false, true),
+                        _ => unreachable!(),
+                    };
+
+                    // Header row: [spinner?] [badge] ... [×]
+                    ui.horizontal(|ui| {
+                        if show_spinner {
+                            ui.add(egui::Spinner::new().size(13.0).color(accent_color));
+                        }
+                        render_status_badge(
+                            ui,
+                            i18n.t(badge_key),
+                            accent_color,
+                            palette.ui.bg_panel.to_color32(),
+                        );
+
+                        if allow_close {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                let close_btn = Button::new(
+                                    RichText::new("×")
+                                        .size(15.0)
+                                        .color(palette.ui.text_muted.to_color32()),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(20.0, 20.0));
+                                let prev_pad = ui.spacing().button_padding;
+                                ui.spacing_mut().button_padding = vec2(2.0, 0.0);
+                                if ui
+                                    .add(close_btn)
+                                    .on_hover_text(i18n.t("about.close"))
+                                    .clicked()
+                                {
+                                    action = Some(UpdateToastAction::Dismiss);
+                                }
+                                ui.spacing_mut().button_padding = prev_pad;
+                            });
+                        }
+                    });
+
+                    // Body + action buttons per state
+                    match state {
+                        UpdateState::Available(manifest) => {
+                            let size_str = if manifest.size_bytes > 0 {
+                                format!(" ({})", format_bytes(manifest.size_bytes))
+                            } else {
+                                String::new()
+                            };
+                            let msg = i18n.tf(
+                                "update.banner_available",
+                                &[("version", &manifest.version), ("size", &size_str)],
+                            );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(msg)
+                                        .size(12.5)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .wrap(),
+                            );
+
+                            ui.horizontal_wrapped(|ui| {
+                                let dl_btn = Button::new(
+                                    RichText::new(i18n.t("update.btn_download"))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(palette.ui.accent_text.to_color32()),
+                                )
+                                .min_size(vec2(0.0, 24.0))
+                                .fill(palette.ui.accent.to_color32())
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(4));
+                                if ui.add(dl_btn).clicked() {
+                                    action = Some(UpdateToastAction::Download);
+                                }
+
+                                if !manifest.notes.trim().is_empty() {
+                                    let notes_btn = Button::new(
+                                        RichText::new(i18n.t("update.btn_notes"))
+                                            .size(12.0)
+                                            .color(palette.ui.text_primary.to_color32()),
+                                    )
+                                    .min_size(vec2(0.0, 24.0))
+                                    .fill(palette.ui.bg_panel.to_color32())
+                                    .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui.add(notes_btn).clicked() {
+                                        action = Some(UpdateToastAction::ShowNotes);
+                                    }
+                                }
+
+                                let skip_btn = Button::new(
+                                    RichText::new(i18n.t("update.btn_skip"))
+                                        .size(12.0)
+                                        .color(palette.ui.text_muted.to_color32()),
+                                )
+                                .min_size(vec2(0.0, 24.0))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                if ui.add(skip_btn).clicked() {
+                                    action = Some(UpdateToastAction::SkipVersion);
+                                }
+                            });
+                        }
+                        UpdateState::Downloading {
+                            manifest,
+                            downloaded,
+                            total,
+                        } => {
+                            let title = i18n.tf(
+                                "update.banner_downloading",
+                                &[("version", &manifest.version)],
+                            );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(title)
+                                        .size(12.5)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .wrap(),
+                            );
+
+                            let (fraction, progress_label) = match total {
+                                Some(total_bytes) if *total_bytes > 0 => {
+                                    let frac =
+                                        (*downloaded as f32 / *total_bytes as f32).clamp(0.0, 1.0);
+                                    let pct = (frac * 100.0).round() as u32;
+                                    let label = format!(
+                                        "{} / {} ({pct}%)",
+                                        format_bytes(*downloaded),
+                                        format_bytes(*total_bytes)
+                                    );
+                                    (frac, label)
+                                }
+                                _ => (0.0, format_bytes(*downloaded)),
+                            };
+
+                            let bar = egui::ProgressBar::new(fraction)
+                                .desired_width(ui.available_width())
+                                .desired_height(16.0)
+                                .fill(palette.ui.accent.to_color32())
+                                .text(
+                                    RichText::new(progress_label)
+                                        .size(11.0)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .animate(total.is_none());
+                            ui.add(bar);
+
+                            ui.horizontal(|ui| {
+                                let cancel_btn = Button::new(
+                                    RichText::new(i18n.t("modal.cancel"))
+                                        .size(12.0)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .min_size(vec2(0.0, 24.0))
+                                .fill(palette.ui.bg_panel.to_color32())
+                                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                                .corner_radius(CornerRadius::same(4));
+                                if ui.add(cancel_btn).clicked() {
+                                    action = Some(UpdateToastAction::CancelDownload);
+                                }
+                            });
+                        }
+                        UpdateState::ReadyToInstall { manifest, msi_path } => {
+                            let msg = i18n
+                                .tf("update.banner_ready", &[("version", &manifest.version)]);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(msg)
+                                        .size(12.5)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .wrap(),
+                            );
+
+                            ui.horizontal_wrapped(|ui| {
+                                let install_btn = Button::new(
+                                    RichText::new(i18n.t("update.btn_install"))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(palette.ui.accent_text.to_color32()),
+                                )
+                                .min_size(vec2(0.0, 24.0))
+                                .fill(palette.ui.success.to_color32())
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(4));
+                                if ui.add(install_btn).clicked() {
+                                    action = Some(UpdateToastAction::Install(msi_path.clone()));
+                                }
+
+                                if !manifest.notes.trim().is_empty() {
+                                    let notes_btn = Button::new(
+                                        RichText::new(i18n.t("update.btn_notes"))
+                                            .size(12.0)
+                                            .color(palette.ui.text_primary.to_color32()),
+                                    )
+                                    .min_size(vec2(0.0, 24.0))
+                                    .fill(palette.ui.bg_panel.to_color32())
+                                    .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui.add(notes_btn).clicked() {
+                                        action = Some(UpdateToastAction::ShowNotes);
+                                    }
+                                }
+
+                                let later_btn = Button::new(
+                                    RichText::new(i18n.t("update.btn_later"))
+                                        .size(12.0)
+                                        .color(palette.ui.text_muted.to_color32()),
+                                )
+                                .min_size(vec2(0.0, 24.0))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                if ui.add(later_btn).clicked() {
+                                    action = Some(UpdateToastAction::Dismiss);
+                                }
+                            });
+                        }
+                        UpdateState::Installing { version } => {
+                            let msg = i18n.tf("update.banner_installing", &[("version", version)]);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(msg)
+                                        .size(12.5)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        UpdateState::Succeeded {
+                            from_version,
+                            to_version,
+                            notes,
+                        } => {
+                            let msg = i18n.tf(
+                                "update.banner_succeeded",
+                                &[("from", from_version), ("to", to_version)],
+                            );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(msg)
+                                        .size(12.5)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .wrap(),
+                            );
+
+                            if !notes.trim().is_empty() {
+                                ui.horizontal(|ui| {
+                                    let notes_btn = Button::new(
+                                        RichText::new(i18n.t("update.btn_notes"))
+                                            .size(12.0)
+                                            .color(palette.ui.text_primary.to_color32()),
+                                    )
+                                    .min_size(vec2(0.0, 24.0))
+                                    .fill(palette.ui.bg_panel.to_color32())
+                                    .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui.add(notes_btn).clicked() {
+                                        action = Some(UpdateToastAction::ShowNotes);
+                                    }
+                                });
+                            }
+                        }
+                        UpdateState::Error {
+                            message,
+                            retry_manifest,
+                        } => {
+                            let msg = i18n.tf("update.banner_error", &[("err", message)]);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(msg)
+                                        .size(12.5)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .wrap(),
+                            );
+
+                            ui.horizontal(|ui| {
+                                let retry_btn = Button::new(
+                                    RichText::new(i18n.t("update.btn_retry"))
+                                        .size(12.0)
+                                        .color(palette.ui.text_primary.to_color32()),
+                                )
+                                .min_size(vec2(0.0, 24.0))
+                                .fill(palette.ui.bg_panel.to_color32())
+                                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                                .corner_radius(CornerRadius::same(4));
+                                if ui.add(retry_btn).clicked() {
+                                    action = Some(if retry_manifest.is_some() {
+                                        UpdateToastAction::Download
+                                    } else {
+                                        UpdateToastAction::RetryCheck
+                                    });
+                                }
+
+                                let dismiss_btn = Button::new(
+                                    RichText::new(i18n.t("about.close"))
+                                        .size(12.0)
+                                        .color(palette.ui.text_muted.to_color32()),
+                                )
+                                .min_size(vec2(0.0, 24.0))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                if ui.add(dismiss_btn).clicked() {
+                                    action = Some(UpdateToastAction::Dismiss);
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                });
+        });
+
+    (action, area_resp.response.rect.height())
 }
 
 /// Render a simple modal displaying release notes for an available or newly installed update.
@@ -3897,8 +3944,8 @@ pub fn render_update_notes_modal(
     show_download_btn: bool,
     palette: &ThemePalette,
     i18n: &I18n,
-) -> Option<UpdateBannerAction> {
-    let mut choice: Option<UpdateBannerAction> = None;
+) -> Option<UpdateToastAction> {
+    let mut choice: Option<UpdateToastAction> = None;
 
     let frame = Frame::new()
         .fill(palette.ui.bg_elevated.to_color32())
@@ -3959,7 +4006,7 @@ pub fn render_update_notes_modal(
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(4));
                     if ui.add(dl_btn).clicked() {
-                        choice = Some(UpdateBannerAction::Download);
+                        choice = Some(UpdateToastAction::Download);
                     }
                 }
 
@@ -3972,13 +4019,13 @@ pub fn render_update_notes_modal(
                 .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
                 .corner_radius(CornerRadius::same(4));
                 if ui.add(close_btn).clicked() {
-                    choice = Some(UpdateBannerAction::Dismiss);
+                    choice = Some(UpdateToastAction::Dismiss);
                 }
             });
         });
 
     if choice.is_none() && modal_resp.should_close() {
-        choice = Some(UpdateBannerAction::Dismiss);
+        choice = Some(UpdateToastAction::Dismiss);
     }
 
     choice
@@ -4172,8 +4219,14 @@ mod tests {
             (AboutTab::ThirdPartyNotices, "egui".to_owned()),
         ] {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let res =
-                    render_about_modal(ui.ctx(), &mut tab, &mut filter, false, &palette, &i18n);
+                let res = render_about_modal(
+                    ui.ctx(),
+                    &mut tab,
+                    &mut filter,
+                    &UpdateState::Idle,
+                    &palette,
+                    &i18n,
+                );
                 assert_eq!(res, None);
             });
             assert!(!output.shapes.is_empty());
@@ -4182,11 +4235,13 @@ mod tests {
     }
 
     #[test]
-    fn headless_renders_update_banner_and_notes_modal() {
+    fn headless_renders_update_status_toast_and_notes_modal() {
         let registry = ThemeRegistry::new_with_builtins();
         let locales = LocaleRegistry::new_with_builtins();
         let palette = registry.get("one-dark").clone();
         let i18n = locales.build_i18n("en");
+        let doc = Document::new_empty();
+        let config = AppConfig::default();
         let ctx = egui::Context::default();
 
         let manifest = crate::updater::UpdateManifest {
@@ -4201,46 +4256,83 @@ mod tests {
         };
 
         let states = [
-            UpdateState::Checking { manual: true },
-            UpdateState::UpToDate,
-            UpdateState::Available(manifest.clone()),
-            UpdateState::Downloading {
-                manifest: manifest.clone(),
-                downloaded: 1_765_376,
-                total: Some(3_530_752),
-            },
-            UpdateState::Downloading {
-                manifest: manifest.clone(),
-                downloaded: 500_000,
-                total: None,
-            },
-            UpdateState::ReadyToInstall {
-                manifest: manifest.clone(),
-                msi_path: PathBuf::from("mymd-0.5.6-x86_64.msi"),
-            },
-            UpdateState::Installing {
-                version: "0.5.6".to_owned(),
-            },
-            UpdateState::Succeeded {
-                from_version: "0.5.5".to_owned(),
-                to_version: "0.5.6".to_owned(),
-                notes: "Added auto-updater.".to_owned(),
-            },
-            UpdateState::Error {
-                message: "Network timeout".to_owned(),
-                retry_manifest: Some(manifest.clone()),
-            },
-            UpdateState::Error {
-                message: "Update failed (exit code 1603)".to_owned(),
-                retry_manifest: None,
-            },
+            (UpdateState::Checking { manual: true }, false),
+            (UpdateState::UpToDate, false),
+            (UpdateState::Available(manifest.clone()), true),
+            (
+                UpdateState::Downloading {
+                    manifest: manifest.clone(),
+                    downloaded: 1_765_376,
+                    total: Some(3_530_752),
+                },
+                true,
+            ),
+            (
+                UpdateState::Downloading {
+                    manifest: manifest.clone(),
+                    downloaded: 500_000,
+                    total: None,
+                },
+                true,
+            ),
+            (
+                UpdateState::ReadyToInstall {
+                    manifest: manifest.clone(),
+                    msi_path: PathBuf::from("mymd-0.5.6-x86_64.msi"),
+                },
+                true,
+            ),
+            (
+                UpdateState::Installing {
+                    version: "0.5.6".to_owned(),
+                },
+                true,
+            ),
+            (
+                UpdateState::Succeeded {
+                    from_version: "0.5.5".to_owned(),
+                    to_version: "0.5.6".to_owned(),
+                    notes: "Added auto-updater.".to_owned(),
+                },
+                true,
+            ),
+            (
+                UpdateState::Error {
+                    message: "Network timeout".to_owned(),
+                    retry_manifest: Some(manifest.clone()),
+                },
+                true,
+            ),
+            (
+                UpdateState::Error {
+                    message: "Update failed (exit code 1603)".to_owned(),
+                    retry_manifest: None,
+                },
+                true,
+            ),
         ];
 
-        for state in states {
-            let _fill = update_banner_fill(&state, &palette);
+        for (state, expects_toast_card) in states {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let res = render_update_banner(ui, &state, &palette, &i18n);
-                assert_eq!(res, None);
+                let status_actions = render_status_bar(
+                    ui,
+                    &doc,
+                    (1, 1),
+                    &palette,
+                    config.zoom,
+                    None,
+                    &state,
+                    &i18n,
+                );
+                assert!(status_actions.is_empty());
+
+                let (toast_act, toast_h) = render_update_toast(ui.ctx(), &state, &palette, &i18n);
+                assert_eq!(toast_act, None);
+                if expects_toast_card {
+                    assert!(toast_h > 0.0);
+                } else {
+                    assert_eq!(toast_h, 0.0);
+                }
             });
             assert!(!output.shapes.is_empty());
             output.textures_delta.clear();
@@ -4292,7 +4384,7 @@ mod tests {
                         &i18n,
                         false,
                         false,
-                        false,
+                        &UpdateState::Idle,
                         EditCapabilities::default(),
                         ft.default_structured_mode(),
                         CsvDelimiter::Auto,

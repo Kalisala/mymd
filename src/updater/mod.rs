@@ -38,6 +38,10 @@ pub const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// and initial document loading are never affected.
 pub const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(2);
 
+/// How long the subtle "Up to date" status indicator remains visible in the bottom
+/// status bar before quietly clearing back to idle.
+pub const UP_TO_DATE_DISPLAY_DURATION: Duration = Duration::from_secs(8);
+
 /// Windows Installer (OLE Compound File) magic header.
 pub const MSI_MAGIC_HEADER: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
@@ -124,6 +128,7 @@ struct FeedErrorEnvelope {
 
 /// Parse an Apps Script JSON response into an `UpdateManifest` (or surface an `{ "error": ... }` envelope).
 pub fn parse_manifest_json(raw: &str) -> Result<UpdateManifest, String> {
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     if let Ok(err_env) = serde_json::from_str::<FeedErrorEnvelope>(raw)
         && !err_env.error.trim().is_empty()
     {
@@ -218,20 +223,12 @@ pub enum UpdateState {
     },
 }
 
-/// One-shot user-visible notifications emitted by `UpdaterController::poll` / post-install checks.
+/// One-shot subtle toast notifications emitted by `UpdaterController::poll` / `check_now`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateNotice {
     UpToDate,
-    ReadyToInstall(String),
-    Succeeded {
-        from_version: String,
-        to_version: String,
-    },
     FeedNotConfigured,
     DownloadCancelled,
-    CheckError(String),
-    DownloadError(String),
-    InstallFailed(String),
 }
 
 enum UpdateEvent {
@@ -263,8 +260,9 @@ enum UpdateEvent {
 /// Non-blocking controller stored inside `MyMdApp`.
 pub struct UpdaterController {
     state: UpdateState,
-    banner_dismissed: bool,
+    toast_dismissed: bool,
     show_notes_modal: bool,
+    up_to_date_since: Option<(Instant, bool)>,
     startup_started_at: Instant,
     startup_check_dispatched: bool,
     startup_repaint_scheduled: bool,
@@ -283,8 +281,9 @@ impl UpdaterController {
     pub fn new() -> Self {
         Self {
             state: UpdateState::Idle,
-            banner_dismissed: false,
+            toast_dismissed: false,
             show_notes_modal: false,
+            up_to_date_since: None,
             startup_started_at: Instant::now(),
             startup_check_dispatched: false,
             startup_repaint_scheduled: false,
@@ -305,24 +304,26 @@ impl UpdaterController {
         matches!(self.state, UpdateState::Downloading { .. })
     }
 
-    pub fn is_busy(&self) -> bool {
+    pub fn is_updating(&self) -> bool {
         matches!(
             self.state,
-            UpdateState::Checking { .. }
-                | UpdateState::Downloading { .. }
-                | UpdateState::Installing { .. }
+            UpdateState::Downloading { .. } | UpdateState::Installing { .. }
         )
     }
 
-    pub fn should_show_banner(&self) -> bool {
-        if self.banner_dismissed {
+    pub fn is_busy(&self) -> bool {
+        self.is_checking() || self.is_updating()
+    }
+
+    /// Whether the interactive floating update toast card should be shown above the status bar.
+    /// Checking and UpToDate stay subtle in the status bar (plus an auto-fading info toast for UpToDate).
+    pub fn should_show_update_toast(&self) -> bool {
+        if self.toast_dismissed {
             return false;
         }
         matches!(
             self.state,
-            UpdateState::Checking { manual: true }
-                | UpdateState::UpToDate
-                | UpdateState::Available(_)
+            UpdateState::Available(_)
                 | UpdateState::Downloading { .. }
                 | UpdateState::ReadyToInstall { .. }
                 | UpdateState::Installing { .. }
@@ -331,8 +332,39 @@ impl UpdaterController {
         )
     }
 
-    pub fn reveal_banner(&mut self) {
-        self.banner_dismissed = false;
+    /// Handle a click on the subtle update indicator in the bottom status bar.
+    pub fn handle_status_click(&mut self) {
+        match self.state {
+            UpdateState::UpToDate => {
+                self.state = UpdateState::Idle;
+                self.up_to_date_since = None;
+            }
+            UpdateState::Available(_)
+            | UpdateState::Downloading { .. }
+            | UpdateState::ReadyToInstall { .. }
+            | UpdateState::Installing { .. }
+            | UpdateState::Succeeded { .. }
+            | UpdateState::Error { .. } => {
+                self.toast_dismissed = !self.toast_dismissed;
+            }
+            UpdateState::Idle | UpdateState::Checking { .. } => {}
+        }
+    }
+
+    /// Auto-expire the subtle "Up to date" status bar indicator without busy-looping.
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        if matches!(self.state, UpdateState::UpToDate) {
+            if let Some((since, repaint_scheduled)) = &mut self.up_to_date_since {
+                let elapsed = since.elapsed();
+                if elapsed >= UP_TO_DATE_DISPLAY_DURATION {
+                    self.state = UpdateState::Idle;
+                    self.up_to_date_since = None;
+                } else if !*repaint_scheduled {
+                    *repaint_scheduled = true;
+                    ctx.request_repaint_after(UP_TO_DATE_DISPLAY_DURATION - elapsed);
+                }
+            }
+        }
     }
 
     pub fn show_notes_modal(&self) -> bool {
@@ -356,15 +388,15 @@ impl UpdaterController {
         }
     }
 
-    /// Return `(version, notes)` for the release notes modal (works for both available updates
-    /// and post-update success confirmation).
+    /// Return `(version, notes, show_download_btn)` for the release notes modal.
     pub fn notes_preview(&self) -> Option<(&str, &str, bool)> {
         match &self.state {
-            UpdateState::Available(m)
-            | UpdateState::Downloading { manifest: m, .. }
-            | UpdateState::ReadyToInstall { manifest: m, .. } => {
+            UpdateState::Available(m) => {
                 (!m.notes.trim().is_empty()).then_some((m.version.as_str(), m.notes.as_str(), true))
             }
+            UpdateState::Downloading { manifest: m, .. }
+            | UpdateState::ReadyToInstall { manifest: m, .. } => (!m.notes.trim().is_empty())
+                .then_some((m.version.as_str(), m.notes.as_str(), false)),
             UpdateState::Succeeded {
                 to_version, notes, ..
             } => (!notes.trim().is_empty()).then_some((to_version.as_str(), notes.as_str(), false)),
@@ -373,14 +405,16 @@ impl UpdaterController {
     }
 
     pub fn mark_installing(&mut self, version: String) {
-        self.banner_dismissed = false;
+        self.toast_dismissed = false;
         self.show_notes_modal = false;
+        self.up_to_date_since = None;
         self.state = UpdateState::Installing { version };
     }
 
     pub fn mark_install_failed(&mut self, error: String) {
         let retry_manifest = self.current_manifest().cloned();
-        self.banner_dismissed = false;
+        self.toast_dismissed = false;
+        self.up_to_date_since = None;
         self.state = UpdateState::Error {
             message: error,
             retry_manifest,
@@ -389,49 +423,48 @@ impl UpdaterController {
 
     /// Inspect `config.pending_update` (set right before launching `msiexec`) to show a clear
     /// Update Succeeded or Update Failed indicator after MyMD relaunches.
+    /// Returns `true` if `config.pending_update` was consumed and config should be persisted.
     /// Does zero extra disk I/O on normal startups when `pending_update` is `None`.
-    pub fn consume_pending_update_outcome(
-        &mut self,
-        config: &mut AppConfig,
-    ) -> Option<UpdateNotice> {
-        let pending = config.pending_update.take()?;
-        let outcome = evaluate_pending_update(&pending, CURRENT_VERSION, read_and_clear_install_error());
+    pub fn consume_pending_update_outcome(&mut self, config: &mut AppConfig) -> bool {
+        let Some(pending) = config.pending_update.take() else {
+            return false;
+        };
+        let outcome =
+            evaluate_pending_update(&pending, CURRENT_VERSION, read_and_clear_install_error());
+        self.up_to_date_since = None;
         match outcome {
             PendingUpdateOutcome::Succeeded {
                 from_version,
                 to_version,
                 notes,
             } => {
-                self.banner_dismissed = false;
+                self.toast_dismissed = false;
                 self.state = UpdateState::Succeeded {
-                    from_version: from_version.clone(),
-                    to_version: to_version.clone(),
-                    notes,
-                };
-                Some(UpdateNotice::Succeeded {
                     from_version,
                     to_version,
-                })
+                    notes,
+                };
             }
             PendingUpdateOutcome::Failed { message } => {
-                self.banner_dismissed = false;
+                self.toast_dismissed = false;
                 self.state = UpdateState::Error {
-                    message: message.clone(),
+                    message,
                     retry_manifest: None,
                 };
-                Some(UpdateNotice::InstallFailed(message))
             }
         }
+        true
     }
 
-    pub fn dismiss_banner(&mut self) {
-        self.banner_dismissed = true;
+    pub fn dismiss_update_toast(&mut self) {
+        self.toast_dismissed = true;
         self.show_notes_modal = false;
         if matches!(
             self.state,
             UpdateState::UpToDate | UpdateState::Succeeded { .. } | UpdateState::Error { .. }
         ) {
             self.state = UpdateState::Idle;
+            self.up_to_date_since = None;
         }
     }
 
@@ -439,8 +472,9 @@ impl UpdaterController {
         if let Some(m) = self.current_manifest() {
             config.skipped_update_version = Some(m.version.clone());
         }
-        self.banner_dismissed = true;
+        self.toast_dismissed = true;
         self.show_notes_modal = false;
+        self.up_to_date_since = None;
         self.state = UpdateState::Idle;
     }
 
@@ -478,13 +512,14 @@ impl UpdaterController {
 
     /// Manually check for updates (triggered from File menu or About modal).
     pub fn check_now(&mut self, ctx: &egui::Context, config: &AppConfig) -> Option<UpdateNotice> {
-        if self.is_checking() || self.is_downloading() {
+        if self.is_busy() {
             return None;
         }
         let Some(feed_url) = effective_feed_url(config) else {
             return Some(UpdateNotice::FeedNotConfigured);
         };
-        self.banner_dismissed = false;
+        self.toast_dismissed = false;
+        self.up_to_date_since = None;
         self.spawn_check(ctx.clone(), feed_url, true, false);
         None
     }
@@ -534,8 +569,9 @@ impl UpdaterController {
         let cancel = Arc::new(AtomicBool::new(false));
         self.rx = Some(rx);
         self.cancel_flag = Some(Arc::clone(&cancel));
-        self.banner_dismissed = false;
+        self.toast_dismissed = false;
         self.show_notes_modal = false;
+        self.up_to_date_since = None;
 
         let initial_total = (manifest.size_bytes > 0).then_some(manifest.size_bytes);
         self.state = UpdateState::Downloading {
@@ -596,28 +632,28 @@ impl UpdaterController {
                                 if is_skipped {
                                     self.state = UpdateState::Idle;
                                 } else {
-                                    self.banner_dismissed = false;
+                                    self.toast_dismissed = false;
+                                    self.up_to_date_since = None;
                                     self.state = UpdateState::Available(manifest);
                                 }
+                            } else if manual {
+                                self.toast_dismissed = true;
+                                self.up_to_date_since = Some((Instant::now(), false));
+                                self.state = UpdateState::UpToDate;
+                                notices.push(UpdateNotice::UpToDate);
                             } else {
-                                if manual {
-                                    self.banner_dismissed = false;
-                                    self.state = UpdateState::UpToDate;
-                                    notices.push(UpdateNotice::UpToDate);
-                                } else {
-                                    self.state = UpdateState::Idle;
-                                }
+                                self.state = UpdateState::Idle;
                             }
                         }
                         UpdateEvent::CheckFailed { manual, error } => {
                             finished_channel = true;
                             if manual {
-                                self.banner_dismissed = false;
+                                self.toast_dismissed = false;
+                                self.up_to_date_since = None;
                                 self.state = UpdateState::Error {
-                                    message: error.clone(),
+                                    message: error,
                                     retry_manifest: None,
                                 };
-                                notices.push(UpdateNotice::CheckError(error));
                             } else {
                                 self.state = UpdateState::Idle;
                             }
@@ -638,22 +674,22 @@ impl UpdaterController {
                         UpdateEvent::DownloadSucceeded { manifest, msi_path } => {
                             finished_channel = true;
                             self.cancel_flag = None;
-                            self.banner_dismissed = false;
-                            let version = manifest.version.clone();
+                            self.toast_dismissed = false;
+                            self.up_to_date_since = None;
                             self.state = UpdateState::ReadyToInstall { manifest, msi_path };
-                            notices.push(UpdateNotice::ReadyToInstall(version));
                         }
                         UpdateEvent::DownloadCancelled { manifest } => {
                             finished_channel = true;
                             self.cancel_flag = None;
+                            self.toast_dismissed = true;
                             self.state = UpdateState::Available(manifest);
                             notices.push(UpdateNotice::DownloadCancelled);
                         }
                         UpdateEvent::DownloadFailed { manifest, error } => {
                             finished_channel = true;
                             self.cancel_flag = None;
-                            self.banner_dismissed = false;
-                            notices.push(UpdateNotice::DownloadError(error.clone()));
+                            self.toast_dismissed = false;
+                            self.up_to_date_since = None;
                             self.state = UpdateState::Error {
                                 message: error,
                                 retry_manifest: Some(manifest),
@@ -700,7 +736,8 @@ fn read_and_clear_install_error() -> Option<i32> {
     let path = install_error_marker_path();
     let raw = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
-    serde_json::from_str::<InstallErrorMarker>(&raw)
+    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    serde_json::from_str::<InstallErrorMarker>(trimmed)
         .ok()
         .map(|m| m.exit_code)
 }
@@ -1061,5 +1098,46 @@ mod tests {
 
         let incomplete = evaluate_pending_update(&pending, "0.5.5", None);
         assert!(matches!(incomplete, PendingUpdateOutcome::Failed { message } if message.contains("0.5.5")));
+    }
+
+    #[test]
+    fn distinguishes_checking_updating_up_to_date_and_succeeded_states() {
+        let mut ctrl = UpdaterController::new();
+        assert!(!ctrl.is_checking());
+        assert!(!ctrl.is_updating());
+        assert!(!ctrl.should_show_update_toast());
+
+        ctrl.state = UpdateState::Checking { manual: true };
+        assert!(ctrl.is_checking());
+        assert!(!ctrl.is_updating());
+        assert!(ctrl.is_busy());
+        assert!(!ctrl.should_show_update_toast());
+
+        ctrl.state = UpdateState::UpToDate;
+        assert!(!ctrl.is_checking());
+        assert!(!ctrl.is_updating());
+        assert!(!ctrl.should_show_update_toast());
+        ctrl.handle_status_click();
+        assert_eq!(*ctrl.state(), UpdateState::Idle);
+
+        ctrl.state = UpdateState::Succeeded {
+            from_version: "0.5.5".to_owned(),
+            to_version: "0.5.6".to_owned(),
+            notes: "Notes".to_owned(),
+        };
+        ctrl.toast_dismissed = false;
+        assert!(ctrl.should_show_update_toast());
+        ctrl.handle_status_click();
+        assert!(!ctrl.should_show_update_toast());
+        ctrl.handle_status_click();
+        assert!(ctrl.should_show_update_toast());
+        ctrl.dismiss_update_toast();
+        assert_eq!(*ctrl.state(), UpdateState::Idle);
+
+        ctrl.mark_installing("0.5.7".to_owned());
+        assert!(!ctrl.is_checking());
+        assert!(ctrl.is_updating());
+        assert!(ctrl.is_busy());
+        assert!(ctrl.should_show_update_toast());
     }
 }

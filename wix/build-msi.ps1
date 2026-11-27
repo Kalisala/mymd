@@ -84,7 +84,9 @@ try {
         sha256     = $hash
         notes      = $Notes
     }
-    $meta | ConvertTo-Json -Depth 4 | Set-Content -Path $metaPath -Encoding UTF8
+    $metaJson = ($meta | ConvertTo-Json -Depth 4) + "`n"
+    $metaFullPath = Join-Path $repoRoot $metaPath
+    [System.IO.File]::WriteAllText($metaFullPath, $metaJson, [System.Text.UTF8Encoding]::new($false))
 
     Write-Host "Built: $($msi.FullName) ($([math]::Round($msi.Length / 1MB, 2)) MB)"
     Write-Host "Meta:  $((Get-Item $metaPath).FullName)"
