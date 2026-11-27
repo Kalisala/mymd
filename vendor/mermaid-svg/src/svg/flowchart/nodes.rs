@@ -340,7 +340,7 @@ pub(super) fn compute_subgraph_boxes(
             sub.id.clone(),
             (
                 min_x - SUBGRAPH_PAD,
-                min_y - SUBGRAPH_PAD - 14.0,
+                min_y - SUBGRAPH_PAD - 20.0,
                 max_x + SUBGRAPH_PAD,
                 max_y + SUBGRAPH_PAD,
             ),
@@ -349,13 +349,12 @@ pub(super) fn compute_subgraph_boxes(
     boxes
 }
 
-pub(super) fn draw_subgraphs(
+pub(super) fn draw_subgraph_frames(
     svg: &mut SvgBuilder,
     d: &FlowchartDiagram,
     boxes: &HashMap<String, (f64, f64, f64, f64)>,
     theme: &Theme,
 ) {
-    let fg = &theme.fg;
     for sub in &d.subgraphs {
         let Some(&(x0, y0, x1, y1)) = boxes.get(&sub.id) else {
             continue;
@@ -365,17 +364,58 @@ pub(super) fn draw_subgraphs(
         let rs = resolve_style(&d.class_defs, &sub.classes, &sub.style);
         let frame = rs.shape_attrs(&theme.flow_cluster_fill, &theme.flow_cluster_stroke, "1");
         svg.rect(x0, y0, x1 - x0, y1 - y0, &format!("{frame} rx=\"6\""));
+    }
+}
+
+/// Draw subgraph titles above edge curves on a seamless cluster-colored backing
+/// rect so edges entering a subgraph pass cleanly behind the title text rather
+/// than striking through its letters.
+pub(super) fn draw_subgraph_labels(
+    svg: &mut SvgBuilder,
+    d: &FlowchartDiagram,
+    boxes: &HashMap<String, (f64, f64, f64, f64)>,
+    theme: &Theme,
+) {
+    let fg = &theme.fg;
+    let scale = font_scale(theme.font_size);
+    for sub in &d.subgraphs {
+        let Some(&(x0, y0, x1, _y1)) = boxes.get(&sub.id) else {
+            continue;
+        };
+        let rs = resolve_style(&d.class_defs, &sub.classes, &sub.style);
         let label = if sub.label.is_empty() {
             sub.id.as_str()
         } else {
             sub.label.as_str()
         };
         let label_fill = rs.label_fill(fg);
+        let bg_fill = rs
+            .fill
+            .as_deref()
+            .unwrap_or(&theme.flow_cluster_fill);
+        let cx = (x0 + x1) / 2.0;
+        let baseline_y = y0 + 16.0;
+        let lines = split_label_lines(label);
+        let widest = lines
+            .iter()
+            .map(|l| text_width(&strip_tags(l), 6.4, theme.font_size))
+            .fold(0.0_f64, f64::max);
+        let bg_w = (widest + 8.0).min((x1 - x0 - 6.0).max(0.0));
+        let bg_h = (lines.len() as f64 * 16.0 * scale + 2.0).max(16.0);
+        if bg_w > 0.0 {
+            svg.rect(
+                cx - bg_w / 2.0,
+                baseline_y - bg_h + 4.0,
+                bg_w,
+                bg_h,
+                &format!("fill=\"{bg_fill}\" stroke=\"none\" rx=\"3\""),
+            );
+        }
         // Upstream draws the cluster title in normal weight, set inside the frame
         // below the top border rather than bold sitting on it (#331).
         svg.text(
-            (x0 + x1) / 2.0,
-            y0 + 18.0,
+            cx,
+            baseline_y,
             &format!("text-anchor=\"middle\" fill=\"{label_fill}\" font-size=\"13\""),
             label,
         );

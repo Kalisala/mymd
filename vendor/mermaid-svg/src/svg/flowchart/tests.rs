@@ -488,3 +488,115 @@ fn edge_attr_curve_step_is_honored() {
         "step edge should be orthogonal (many Ls, no C)"
     );
 }
+
+#[test]
+fn labeled_lr_flowchart_with_opposite_edges_separates_nodes_and_labels() {
+    let src = r#"flowchart LR
+    PB["PowerBuilder 視窗<br/>(oleobject)"] -->|"1. ConnectToNewObject<br/>CreateView / ExecuteScript"| COM["32-bit COM Bridge<br/>PBWebView2Bridge.dll<br/>(IBridge / Bridge)"]
+    COM -->|"2. WinForms Panel +<br/>SetParent(PB HWND)"| WV2["Microsoft Edge WebView2<br/>(CoreWebView2)"]
+    WV2 -->|"3. 載入網頁 / 注入 JS/CSS"| WEB["Web 頁面<br/>(HTML / JavaScript)"]
+    WEB -->|"4. postMessage() 或<br/>document.title"| COM
+    COM -->|"5. PB Timer 輪詢<br/>ReadMessage() / ReadTitle()"| PB"#;
+    let svg = render(&parse_flow(src), &Theme::default());
+    // Expanded LR layout must give adjacent layers room for wide labels (was ~1024px cramped).
+    let vb_start = svg.find("viewBox=\"0 0 ").expect("viewBox") + 13;
+    let vb_end = vb_start + svg[vb_start..].find('"').unwrap();
+    let dims: Vec<f64> = svg[vb_start..vb_end]
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(
+        dims[0] > 1400.0,
+        "expected wide label-aware LR canvas width, got {}",
+        dims[0]
+    );
+    // All 5 edge labels must appear as proper multiline tspans (no raw <br/>) and
+    // opposite edge labels 1 & 5 must sit on distinct y coordinates.
+    assert!(!svg.contains("&lt;br"));
+    let text_y = |needle: &str| -> f64 {
+        let pos = svg.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        let open = svg[..pos].rfind("<text ").unwrap();
+        let tag = &svg[open..pos];
+        let ys = tag.find("y=\"").unwrap() + 3;
+        let ye = ys + tag[ys..].find('"').unwrap();
+        tag[ys..ye].parse::<f64>().unwrap()
+    };
+    let y1 = text_y("1. ConnectToNewObject");
+    let y5 = text_y("5. PB Timer");
+    assert!(
+        (y1 - y5).abs() >= 55.0,
+        "opposite 2-line edge labels must be separated vertically (y1={y1}, y5={y5})"
+    );
+}
+
+#[test]
+fn wide_td_fan_edges_arrive_vertically_at_top_border() {
+    // Regression: in a wide TD fan-out/fan-in where |dx| > |dy|, basis edges
+    // must still enter the target's top border vertically (so arrowheads point
+    // straight down instead of skimming horizontally along the top edge).
+    let src = "flowchart TD\n\
+               Root[Root] --> A[Left Wide Node]\n\
+               Root --> B[Mid Left Node]\n\
+               Root --> C[Mid Right Node]\n\
+               Root --> D[Right Wide Node]\n\
+               A --> End[Target Node]\n\
+               B --> End\n\
+               C --> End\n\
+               D --> End\n";
+    let svg = render(&parse_flow(src), &Theme::default());
+    let mut checked = 0usize;
+    for seg in svg.split("<path d=\"").skip(1) {
+        let end_quote = seg.find('"').unwrap();
+        let d = &seg[..end_quote];
+        let tag_end = seg.find("/>").unwrap();
+        if !seg[..tag_end].contains("marker-end=\"url(#arrow-filled)\"") {
+            continue;
+        }
+        // curve_basis_path ends with `... x_prev y_prevL x_end y_end`.
+        let last_l = d.rfind('L').expect("final L segment");
+        let end_pt: Vec<f64> = d[last_l + 1..]
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        let before = &d[..last_l];
+        let nums: Vec<f64> = before
+            .replace(['M', 'L', 'C'], " ")
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        let prev_x = nums[nums.len() - 2];
+        let prev_y = nums[nums.len() - 1];
+        let final_dx = (end_pt[0] - prev_x).abs();
+        let final_dy = end_pt[1] - prev_y;
+        assert!(
+            final_dy > 0.5 && final_dx < 1e-3,
+            "expected downward vertical arrival at top border, got dx={final_dx}, dy={final_dy} in path {d}"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 8, "expected all 8 fan-out/fan-in arrows checked");
+}
+
+#[test]
+fn subgraph_title_draws_above_incoming_edges_with_backing_rect() {
+    let svg = render(
+        &parse_flow("flowchart TD\nA --> B\nsubgraph S [Styling & Export]\nB --> C\nend\n"),
+        &Theme::default(),
+    );
+    let last_edge_end = svg
+        .rfind("marker-end=\"url(#arrow-filled)\"")
+        .expect("edge arrow");
+    let title_pos = svg
+        .find(">Styling &amp; Export</text>")
+        .expect("subgraph title");
+    assert!(
+        title_pos > last_edge_end,
+        "subgraph title must be drawn after edge paths so arrows break behind it"
+    );
+    // Backing rect precedes the title text immediately.
+    let before_title = &svg[last_edge_end..title_pos];
+    assert!(
+        before_title.contains("stroke=\"none\" rx=\"3\""),
+        "expected seamless backing rect behind subgraph title"
+    );
+}

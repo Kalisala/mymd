@@ -24,6 +24,7 @@ use crate::preview::renderer::RenderContext;
 use crate::structured::model::ParseDiagnostic;
 
 const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_WORKER_TREE_CACHE: usize = 16;
 const MAX_RASTER_DIM: u32 = 4096;
 const MIN_CANVAS_ZOOM: f32 = 0.25;
 const MAX_CANVAS_ZOOM: f32 = 4.0;
@@ -100,6 +101,17 @@ impl MermaidWorker {
     }
 
     fn run_loop(&self) {
+        struct CachedWorkerTree {
+            svg: Arc<String>,
+            diagram_kind: &'static str,
+            tree: usvg::Tree,
+        }
+
+        // Small worker-local LRU cache so zooming or opening the expanded modal
+        // skips Mermaid compilation and `usvg` SVG parsing/text shaping.
+        let mut tree_cache: Vec<((u64, String), CachedWorkerTree)> =
+            Vec::with_capacity(MAX_WORKER_TREE_CACHE);
+
         loop {
             let (slot, job) = {
                 let mut q = match self.queue.lock() {
@@ -118,24 +130,74 @@ impl MermaidWorker {
             };
 
             let render_scale = job.scale_q as f32 / 4.0;
-            let outcome = compile_mermaid_with_style(&job.source, &job.palette, job.style.as_ref())
-                .map(|compiled| {
-                let svg = Arc::new(compiled.svg);
-                match rasterize_svg(&svg, render_scale) {
+            let cache_hit_pos = tree_cache
+                .iter()
+                .position(|((h, tid), _)| *h == job.code_hash && tid == &job.theme_id);
+
+            let outcome = if let Some(pos) = cache_hit_pos {
+                let entry = tree_cache.remove(pos);
+                let payload = match rasterize_usvg_tree(&entry.1.tree, render_scale) {
                     Ok(raster) => RenderedMermaidPayload {
-                        svg,
-                        diagram_kind: compiled.diagram_kind,
+                        svg: Arc::clone(&entry.1.svg),
+                        diagram_kind: entry.1.diagram_kind,
                         natural_size: raster.natural_size,
                         image: Ok(raster.image),
                     },
                     Err(err) => RenderedMermaidPayload {
-                        svg,
-                        diagram_kind: compiled.diagram_kind,
-                        natural_size: compiled.natural_size,
+                        svg: Arc::clone(&entry.1.svg),
+                        diagram_kind: entry.1.diagram_kind,
+                        natural_size: Vec2::new(
+                            entry.1.tree.size().width().max(1.0),
+                            entry.1.tree.size().height().max(1.0),
+                        ),
                         image: Err(err),
                     },
-                }
-            });
+                };
+                tree_cache.push(entry);
+                Ok(payload)
+            } else {
+                compile_mermaid_with_style(&job.source, &job.palette, job.style.as_ref()).map(
+                    |compiled| {
+                        let svg = Arc::new(compiled.svg);
+                        match parse_usvg_tree(&svg) {
+                            Ok(tree) => {
+                                let payload = match rasterize_usvg_tree(&tree, render_scale) {
+                                    Ok(raster) => RenderedMermaidPayload {
+                                        svg: Arc::clone(&svg),
+                                        diagram_kind: compiled.diagram_kind,
+                                        natural_size: raster.natural_size,
+                                        image: Ok(raster.image),
+                                    },
+                                    Err(err) => RenderedMermaidPayload {
+                                        svg: Arc::clone(&svg),
+                                        diagram_kind: compiled.diagram_kind,
+                                        natural_size: compiled.natural_size,
+                                        image: Err(err),
+                                    },
+                                };
+                                if tree_cache.len() >= MAX_WORKER_TREE_CACHE {
+                                    tree_cache.remove(0);
+                                }
+                                tree_cache.push((
+                                    (job.code_hash, job.theme_id.clone()),
+                                    CachedWorkerTree {
+                                        svg,
+                                        diagram_kind: compiled.diagram_kind,
+                                        tree,
+                                    },
+                                ));
+                                payload
+                            }
+                            Err(err) => RenderedMermaidPayload {
+                                svg,
+                                diagram_kind: compiled.diagram_kind,
+                                natural_size: compiled.natural_size,
+                                image: Err(err),
+                            },
+                        }
+                    },
+                )
+            };
 
             let ctx = job.ctx;
             let _ = job.reply.send(RenderJobResult {
@@ -179,6 +241,20 @@ fn configure_generic_families(db: &mut usvg::fontdb::Database) {
     }
 }
 
+fn share_loaded_font_faces(db: &mut usvg::fontdb::Database) {
+    let ids: Vec<_> = db.faces().map(|f| f.id).collect();
+    // SAFETY: Only invoked on the small curated list of read-only OS system fonts
+    // (never after a full `load_system_fonts()` scan). Retaining one shared memory
+    // mapping per loaded file avoids re-mapping or re-reading multi-megabyte CJK
+    // `.ttc` font collections hundreds of times per SVG during `usvg` text shaping
+    // and glyph outlining.
+    for id in ids {
+        unsafe {
+            let _ = db.make_shared_face_data(id);
+        }
+    }
+}
+
 fn load_core_system_fonts(db: &mut usvg::fontdb::Database) {
     #[cfg(target_os = "windows")]
     let candidates: &[&str] = &[
@@ -211,6 +287,8 @@ fn load_core_system_fonts(db: &mut usvg::fontdb::Database) {
     }
     if db.is_empty() {
         db.load_system_fonts();
+    } else {
+        share_loaded_font_faces(db);
     }
     configure_generic_families(db);
 }
@@ -243,6 +321,8 @@ fn load_extended_unicode_fonts(db: &mut usvg::fontdb::Database) {
     }
     if db.len() == before {
         db.load_system_fonts();
+    } else {
+        share_loaded_font_faces(db);
     }
     configure_generic_families(db);
 }
@@ -663,10 +743,12 @@ pub struct RasterizedSvg {
     pub natural_size: Vec2,
 }
 
-/// Rasterize an SVG string into a premultiplied RGBA `egui::ColorImage` at `scale`.
-pub fn rasterize_svg(svg: &str, scale: f32) -> Result<RasterizedSvg, String> {
+fn parse_usvg_tree(svg: &str) -> Result<usvg::Tree, String> {
     let opts = make_usvg_options(svg);
-    let tree = usvg::Tree::from_str(svg, &opts).map_err(|e| format!("SVG parse error: {e}"))?;
+    usvg::Tree::from_str(svg, &opts).map_err(|e| format!("SVG parse error: {e}"))
+}
+
+fn rasterize_usvg_tree(tree: &usvg::Tree, scale: f32) -> Result<RasterizedSvg, String> {
     let sz = tree.size();
     let nat_w = sz.width().max(1.0);
     let nat_h = sz.height().max(1.0);
@@ -688,13 +770,19 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Result<RasterizedSvg, String> {
     let sx = px_w as f32 / nat_w;
     let sy = px_h as f32 / nat_h;
     let transform = tiny_skia::Transform::from_scale(sx, sy);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    resvg::render(tree, transform, &mut pixmap.as_mut());
 
     let image = ColorImage::from_rgba_premultiplied([px_w as usize, px_h as usize], pixmap.data());
     Ok(RasterizedSvg {
         image,
         natural_size: Vec2::new(nat_w, nat_h),
     })
+}
+
+/// Rasterize an SVG string into a premultiplied RGBA `egui::ColorImage` at `scale`.
+pub fn rasterize_svg(svg: &str, scale: f32) -> Result<RasterizedSvg, String> {
+    let tree = parse_usvg_tree(svg)?;
+    rasterize_usvg_tree(&tree, scale)
 }
 
 fn quantize_scale(scale: f32) -> u16 {
@@ -3006,6 +3094,35 @@ mod tests {
                 .as_ref()
                 .is_some_and(|a| a.texture.is_some()),
             "expected background worker to deliver rasterized texture"
+        );
+    }
+
+    #[test]
+    fn cjk_flowchart_compiles_and_rasterizes_without_repeated_font_io_stall() {
+        let reg = ThemeRegistry::new_with_builtins();
+        let palette = reg.get("one-dark");
+        let src = r#"flowchart LR
+    PB["PowerBuilder 視窗<br/>(oleobject)"] -->|"1. ConnectToNewObject<br/>CreateView / ExecuteScript"| COM["32-bit COM Bridge<br/>PBWebView2Bridge.dll<br/>(IBridge / Bridge)"]
+    COM -->|"2. WinForms Panel +<br/>SetParent(PB HWND)"| WV2["Microsoft Edge WebView2<br/>(CoreWebView2)"]
+    WV2 -->|"3. 載入網頁 / 注入 JS/CSS"| WEB["Web 頁面<br/>(HTML / JavaScript)"]
+    WEB -->|"4. postMessage() 或<br/>document.title"| COM
+    COM -->|"5. PB Timer 輪詢<br/>ReadMessage() / ReadTitle()"| PB"#;
+
+        let compiled = compile_mermaid(src, palette).expect("compile CJK flowchart");
+        assert_eq!(compiled.diagram_kind, "Flowchart");
+
+        // Warm up once, then verify subsequent rasterization stays fast (well under 1s even in debug).
+        let first = rasterize_svg(&compiled.svg, 2.0).expect("initial CJK rasterize");
+        assert!(first.image.width() > 100 && first.image.height() > 50);
+
+        let start = Instant::now();
+        let second = rasterize_svg(&compiled.svg, 2.0).expect("warm CJK rasterize");
+        let elapsed = start.elapsed();
+        assert_eq!(second.image.size, first.image.size);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "CJK flowchart rasterization regressed to {:?}",
+            elapsed
         );
     }
 }

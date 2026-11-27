@@ -113,21 +113,12 @@ pub(super) fn apply_local_directions(
 
 // ---- edge drawing ----------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_edge(
-    svg: &mut SvgBuilder,
+/// Compute the clipped polyline for an edge and its visual label anchor point.
+pub(super) fn clip_edge_polyline(
     pts: &[(f64, f64)],
-    edge: &FlowEdge,
-    curve: EdgeCurve,
-    style_override: &ResolvedStyle,
     start: &EndClip,
     end: &EndClip,
-    theme: &Theme,
-) {
-    // Invisible links (`~~~`) only shape the layout; they draw nothing.
-    if edge.line == EdgeLine::Invisible {
-        return;
-    }
+) -> Vec<(f64, f64)> {
     let n = pts.len();
     let first = clip_end(pts[1], start);
     let last = clip_end(pts[n - 2], end);
@@ -138,11 +129,55 @@ pub(super) fn draw_edge(
         clipped.push(*p);
     }
     clipped.push(last);
+    clipped
+}
+
+/// Visual midpoint of a clipped edge polyline, accounting for cubic B-spline
+/// pull on 3-point basis curves so the edge label sits directly on the curve.
+pub(super) fn edge_label_anchor(
+    clipped: &[(f64, f64)],
+    curve: EdgeCurve,
+    start: &EndClip,
+    end: &EndClip,
+    dir: FlowDirection,
+) -> (f64, f64) {
+    if !matches!(curve, EdgeCurve::Linear | EdgeCurve::Step) {
+        if clipped.len() == 3 {
+            let (x0, y0) = clipped[0];
+            let (x1, y1) = clipped[1];
+            let (x2, y2) = clipped[2];
+            return ((x0 + 4.0 * x1 + x2) / 6.0, (y0 + 4.0 * y1 + y2) / 6.0);
+        }
+        if clipped.len() == 2 {
+            let ctrl = basis_control_points(clipped, start, end, dir);
+            return polyline_midpoint(&ctrl);
+        }
+    }
+    polyline_midpoint(clipped)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_edge_path(
+    svg: &mut SvgBuilder,
+    pts: &[(f64, f64)],
+    edge: &FlowEdge,
+    curve: EdgeCurve,
+    dir: FlowDirection,
+    style_override: &ResolvedStyle,
+    start: &EndClip,
+    end: &EndClip,
+    theme: &Theme,
+) {
+    // Invisible links (`~~~`) only shape the layout; they draw nothing.
+    if edge.line == EdgeLine::Invisible {
+        return;
+    }
+    let clipped = clip_edge_polyline(pts, start, end);
 
     let d = match curve {
         EdgeCurve::Linear => curve_linear_path(&clipped),
         EdgeCurve::Step => curve_step_path(&clipped),
-        _ => curve_basis_path(&basis_control_points(&clipped)),
+        _ => curve_basis_path(&basis_control_points(&clipped, start, end, dir)),
     };
 
     // linkStyle overrides layer over the kind-based defaults.
@@ -187,10 +222,57 @@ pub(super) fn draw_edge(
     } else {
         svg.path(&d, &attrs);
     }
+}
 
-    if let Some(label) = &edge.label {
-        let mid = polyline_midpoint(&clipped);
-        crate::svg::label::draw_edge_label(svg, mid, label, theme);
+/// Outward unit normal at a clipped node boundary point so basis curves leave
+/// and enter node borders perpendicularly (keeping arrowheads aimed cleanly
+/// into the box rather than skimming sideways along a top/bottom border).
+fn endpoint_outward_normal(
+    pt: (f64, f64),
+    clip: &EndClip,
+    dir: FlowDirection,
+    is_start: bool,
+    (dx, dy): (f64, f64),
+) -> (f64, f64) {
+    let is_rect_like = !matches!(
+        clip.shape,
+        Some(
+            NodeShape::Circle
+                | NodeShape::DoubleCircle
+                | NodeShape::FilledCircle
+                | NodeShape::CrossedCircle
+                | NodeShape::Rhombus
+        )
+    );
+    if is_rect_like {
+        let hw = clip.size.0 * 0.5;
+        let hh = clip.size.1 * 0.5;
+        const EPS: f64 = 0.75;
+        let on_top = (pt.1 - (clip.center.1 - hh)).abs() <= EPS;
+        let on_bot = (pt.1 - (clip.center.1 + hh)).abs() <= EPS;
+        let on_left = (pt.0 - (clip.center.0 - hw)).abs() <= EPS;
+        let on_right = (pt.0 - (clip.center.0 + hw)).abs() <= EPS;
+        let vert = on_top || on_bot;
+        let horiz = on_left || on_right;
+        if vert && !horiz {
+            return (0.0, if on_top { -1.0 } else { 1.0 });
+        }
+        if horiz && !vert {
+            return (if on_left { -1.0 } else { 1.0 }, 0.0);
+        }
+        if vert && horiz {
+            if is_horizontal(dir) {
+                return (if on_left { -1.0 } else { 1.0 }, 0.0);
+            }
+            return (0.0, if on_top { -1.0 } else { 1.0 });
+        }
+    }
+    if is_horizontal(dir) {
+        let s = if is_start { dx.signum() } else { -dx.signum() };
+        (if s == 0.0 { 1.0 } else { s }, 0.0)
+    } else {
+        let s = if is_start { dy.signum() } else { -dy.signum() };
+        (0.0, if s == 0.0 { 1.0 } else { s })
     }
 }
 
@@ -198,10 +280,16 @@ pub(super) fn draw_edge(
 /// short edge between two offset nodes leaves and re-enters along the flow axis
 /// as a gentle S rather than a straight diagonal. A routed edge already carries
 /// interior waypoints; a bare two-point edge does not, so synthesize two control
-/// points that bend it along its dominant axis. Endpoints that share a column
+/// points aligned with each endpoint's outward face normal (falling back to the
+/// diagram's flow axis on circles/diamonds). Endpoints that share a column
 /// (or row) stay collinear and the basis curve draws straight — matching a plain
 /// vertical/horizontal link.
-fn basis_control_points(pts: &[(f64, f64)]) -> std::borrow::Cow<'_, [(f64, f64)]> {
+fn basis_control_points<'a>(
+    pts: &'a [(f64, f64)],
+    start: &EndClip,
+    end: &EndClip,
+    dir: FlowDirection,
+) -> std::borrow::Cow<'a, [(f64, f64)]> {
     use std::borrow::Cow;
     if pts.len() != 2 {
         return Cow::Borrowed(pts);
@@ -212,23 +300,37 @@ fn basis_control_points(pts: &[(f64, f64)]) -> std::borrow::Cow<'_, [(f64, f64)]
     let (ax, ay) = pts[0];
     let (bx, by) = pts[1];
     let (dx, dy) = (bx - ax, by - ay);
-    if dy.abs() >= dx.abs() {
-        // Vertical-dominant: gentle S-curve instead of a sharp flat horizontal bar.
-        if dx.abs() < ALIGNED_EPS {
-            return Cow::Borrowed(pts);
-        }
-        let y1 = ay + dy * 0.35;
-        let y2 = ay + dy * 0.65;
-        Cow::Owned(vec![(ax, ay), (ax, y1), (bx, y2), (bx, by)])
-    } else {
-        // Horizontal-dominant: gentle S-curve along x.
-        if dy.abs() < ALIGNED_EPS {
-            return Cow::Borrowed(pts);
-        }
-        let x1 = ax + dx * 0.35;
-        let x2 = ax + dx * 0.65;
-        Cow::Owned(vec![(ax, ay), (x1, ay), (x2, by), (bx, by)])
+    if dx.abs() < ALIGNED_EPS || dy.abs() < ALIGNED_EPS {
+        return Cow::Borrowed(pts);
     }
+
+    let n0 = endpoint_outward_normal(pts[0], start, dir, true, (dx, dy));
+    let n1 = endpoint_outward_normal(pts[1], end, dir, false, (dx, dy));
+    let same_axis = (n0.0 != 0.0 && n1.0 != 0.0) || (n0.1 != 0.0 && n1.1 != 0.0);
+    let (d0, d1) = if same_axis {
+        if n0.0 != 0.0 {
+            let d = dx.abs() * 0.42;
+            (d, d)
+        } else {
+            let d = dy.abs() * 0.42;
+            (d, d)
+        }
+    } else {
+        let d0 = if n0.0 != 0.0 {
+            dx.abs() * 0.5
+        } else {
+            dy.abs() * 0.5
+        };
+        let d1 = if n1.0 != 0.0 {
+            dx.abs() * 0.5
+        } else {
+            dy.abs() * 0.5
+        };
+        (d0, d1)
+    };
+    let c0 = (ax + n0.0 * d0, ay + n0.1 * d0);
+    let c1 = (bx + n1.0 * d1, by + n1.1 * d1);
+    Cow::Owned(vec![(ax, ay), c0, c1, (bx, by)])
 }
 
 /// Sum the numeric lengths in a `stroke-dasharray` value (e.g. `"8 8"` → 16) to
@@ -297,8 +399,15 @@ fn clip_to_node(
 
 pub(super) fn define_markers(svg: &mut SvgBuilder, theme: &Theme) {
     let flow_edge_stroke = &theme.flow_edge_stroke;
-    // Sleek Mermaid-proportioned arrowhead (avoids bulky oversized heads).
-    svg.def_arrow_marker("arrow-filled", flow_edge_stroke, 8, 8);
+    // Crisp Mermaid-proportioned arrowhead whose tip sits directly on the node
+    // boundary (`refX="9.5"`) in user space so it stays consistent across thin
+    // and thick edges and is never blunted by the node fill drawn above it.
+    svg.defs_raw(&format!(
+        "<marker id=\"arrow-filled\" viewBox=\"0 0 10 10\" refX=\"9.5\" refY=\"5\" \
+         markerUnits=\"userSpaceOnUse\" markerWidth=\"10\" markerHeight=\"10\" \
+         orient=\"auto-start-reverse\">\
+         <path d=\"M0,1 L10,5 L0,9 L2.2,5 z\" fill=\"{flow_edge_stroke}\"/></marker>"
+    ));
     svg.defs_raw(&format!(
         "<marker id=\"arrow-circle\" viewBox=\"0 0 12 12\" refX=\"10\" refY=\"6\" \
          markerWidth=\"12\" markerHeight=\"12\" orient=\"auto-start-reverse\">\

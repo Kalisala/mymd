@@ -32,20 +32,40 @@ pub(crate) fn edge_label_bg(
     );
 }
 
-/// Draw a centered single-line edge label on an opaque [`edge_label_bg`],
-/// matching upstream's edge-label styling (12px, theme foreground). Shared by
-/// the graph-shaped renderers (flowchart, state, class, ER, block).
+/// Estimated `(width, height)` of an edge label (honoring `<br/>` / `\n` line
+/// breaks and inline HTML tags). Used both to size the opaque background rect
+/// and to reserve layout spacing / avoid label collisions.
+pub(crate) fn edge_label_size(text: &str, font_size: f64) -> (f64, f64) {
+    let lines = super::builder::split_label_lines(text);
+    let scale = super::metrics::font_scale(font_size);
+    let widest = lines
+        .iter()
+        .map(|l| super::metrics::text_width(&super::markup::strip_tags(l), 7.0, font_size))
+        .fold(0.0_f64, f64::max);
+    let w = widest + 10.0;
+    let h = if lines.len() <= 1 {
+        18.0 * scale
+    } else {
+        lines.len() as f64 * super::builder::LABEL_LINE_H * scale + 4.0 * scale
+    };
+    (w, h)
+}
+
+/// Draw a centered edge label (single- or multi-line) on an opaque
+/// [`edge_label_bg`], matching upstream's edge-label styling (12px, theme
+/// foreground). Shared by the graph-shaped renderers (flowchart, state, class,
+/// ER, block).
 pub(crate) fn draw_edge_label(
     svg: &mut SvgBuilder,
     (mx, my): (f64, f64),
     text: &str,
     theme: &Theme,
 ) {
-    let w = super::metrics::text_width(text, 7.0, theme.font_size) + 8.0;
-    edge_label_bg(svg, mx, my, w, 18.0, theme);
+    let (w, h) = edge_label_size(text, theme.font_size);
+    edge_label_bg(svg, mx, my, w, h, theme);
     svg.text(
         mx,
-        my + 4.0,
+        my + 4.0 * super::metrics::font_scale(theme.font_size),
         &format!(
             "text-anchor=\"middle\" fill=\"{}\" font-size=\"12\"",
             theme.fg
@@ -174,6 +194,21 @@ mod tests {
         // A lone/unmatched `$$` is left untouched, as is bare currency.
         assert_eq!(decode_label("cost is $$"), "cost is $$");
         assert_eq!(decode_label("$5 and $10"), "$5 and $10");
+    }
+
+    #[test]
+    fn multiline_edge_label_sizes_background_to_widest_line_and_line_count() {
+        let (w_single, h_single) = edge_label_size("1. ConnectToNewObject", 14.0);
+        let (w_multi, h_multi) =
+            edge_label_size("1. ConnectToNewObject<br/>CreateView / ExecuteScript", 14.0);
+        assert!(
+            w_multi < w_single * 1.6,
+            "multiline label width ({w_multi}) should measure widest line, not sum both lines"
+        );
+        assert!(
+            h_multi >= h_single * 1.9,
+            "multiline label height ({h_multi}) should expand for 2 lines (single={h_single})"
+        );
     }
 
     #[test]
