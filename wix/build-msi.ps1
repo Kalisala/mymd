@@ -10,6 +10,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+foreach ($toolDir in @(
+    (Join-Path $env:USERPROFILE ".cargo\bin"),
+    (Join-Path $env:USERPROFILE ".dotnet\tools")
+)) {
+    if ((Test-Path $toolDir) -and -not ($env:PATH -split ";" | Where-Object { $_ -ieq $toolDir })) {
+        $env:PATH = "$toolDir;$env:PATH"
+    }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
