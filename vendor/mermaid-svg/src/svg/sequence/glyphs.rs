@@ -93,19 +93,40 @@ pub(super) fn draw_glyph_shape(
 
     match glyph {
         Glyph::Boundary => {
-            // Circle with a vertical bar to its left joined by a short stem.
-            let bar_x = cx - r - 8.0;
+            // Circle with a vertical bar to its left joined by a short stem,
+            // centered horizontally as a single unit on `(cx, cy)` so the bar
+            // stays comfortably inside compact ZenUML participant boxes.
+            let stem = r * 0.65;
+            let bar_x = cx - r - stem * 0.5;
+            let circle_cx = cx + stem * 0.5;
             svg.line(bar_x, cy - r, bar_x, cy + r, &line_attrs);
-            svg.line(bar_x, cy, cx - r, cy, &line_attrs);
-            svg.circle(cx, cy, r, &attrs);
+            svg.line(bar_x, cy, circle_cx - r, cy, &line_attrs);
+            svg.circle(circle_cx, cy, r, &attrs);
         }
         Glyph::Control => {
-            // Circle with a small arrowhead on top (rotating-arrow icon).
-            svg.circle(cx, cy, r, &attrs);
-            let ax = cx;
-            let ay = cy - r;
-            svg.line(ax, ay, ax - 5.0, ay - 5.0, &line_attrs);
-            svg.line(ax, ay, ax - 5.0, ay + 5.0, &line_attrs);
+            // Circle with a crisp left-pointing chevron at 12 o'clock (standard
+            // UML counterclockwise control icon).
+            let s = r * 0.36;
+            let circle_cy = cy + s * 0.35;
+            svg.circle(cx, circle_cy, r, &attrs);
+            let ax = cx - r * 0.08;
+            let ay = circle_cy - r;
+            let d = format!(
+                "M{} {} L{} {} L{} {}",
+                fnum(ax + s),
+                fnum(ay - s),
+                fnum(ax),
+                fnum(ay),
+                fnum(ax + s),
+                fnum(ay + s),
+            );
+            svg.path(
+                &d,
+                &format!(
+                    "fill=\"none\" stroke=\"{stroke}\" stroke-width=\"1.6\" \
+                     stroke-linecap=\"round\" stroke-linejoin=\"round\""
+                ),
+            );
         }
         Glyph::Entity => {
             // Circle sitting on a short underline.
@@ -171,7 +192,7 @@ pub(super) fn draw_participant_icon(
     theme: &Theme,
 ) {
     match Glyph::from_kind(kind) {
-        Some(glyph) => draw_glyph_shape(svg, cx, cy, 8.0, &glyph, theme),
+        Some(glyph) => draw_glyph_shape(svg, cx, cy, 7.5, &glyph, theme),
         None if matches!(kind, ParticipantKind::Actor) => draw_actor_icon(svg, cx, cy, theme),
         None => {}
     }

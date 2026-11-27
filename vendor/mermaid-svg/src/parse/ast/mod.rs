@@ -164,6 +164,7 @@ pub enum Diagram {
     Architecture(ArchitectureDiagram),
     Kanban(KanbanDiagram),
     Treemap(TreemapDiagram),
+    Ishikawa(IshikawaDiagram),
 }
 
 // ---- pie -------------------------------------------------------------------

@@ -16,6 +16,7 @@ mod er;
 mod flowchart;
 mod gantt;
 mod gitgraph;
+mod ishikawa;
 mod journey;
 mod kanban;
 mod mindmap;
@@ -231,6 +232,7 @@ fn apply_title(diagram: &mut Diagram, title: &str) {
         Diagram::GitGraph(d) => Some(&mut d.title),
         Diagram::C4(d) => Some(&mut d.title),
         Diagram::Treemap(d) => Some(&mut d.title),
+        Diagram::Ishikawa(d) => Some(&mut d.title),
         _ => None,
     };
     if let Some(slot) = slot {
@@ -392,6 +394,7 @@ fn dispatch(input: &str) -> Result<Diagram, ParseError> {
         }
         "kanban" => kanban::parse(input).map(Diagram::Kanban),
         "treemap-beta" | "treemap" => treemap::parse(input).map(Diagram::Treemap),
+        "ishikawa-beta" | "ishikawa" => ishikawa::parse(input).map(Diagram::Ishikawa),
         "zenuml" => zenuml::parse(input).map(Diagram::Sequence),
         other => Err(ParseError::UnknownDiagramType(other.to_string())),
     }

@@ -127,22 +127,6 @@ pub(crate) fn render(d: &XyChartDiagram, theme: &Theme) -> String {
         _ => (1..=n).map(|i| i.to_string()).collect(),
     };
 
-    // Axes.
-    svg.line(
-        chart_left,
-        chart_top,
-        chart_left,
-        chart_bottom,
-        &format!("stroke=\"{fg}\" stroke-width=\"1.5\""),
-    );
-    svg.line(
-        chart_left,
-        chart_bottom,
-        chart_right,
-        chart_bottom,
-        &format!("stroke=\"{fg}\" stroke-width=\"1.5\""),
-    );
-
     // When horizontal, the category axis (x-axis) runs down the left and the
     // value axis (y-axis) runs along the bottom; bars grow rightward.
     let horiz = d.horizontal;
@@ -313,7 +297,7 @@ pub(crate) fn render(d: &XyChartDiagram, theme: &Theme) -> String {
         }
     }
 
-    // Series.
+    // Bar series first so axis lines stay crisp and unbroken along the baseline.
     let bar_count = d
         .series
         .iter()
@@ -321,55 +305,72 @@ pub(crate) fn render(d: &XyChartDiagram, theme: &Theme) -> String {
         .count();
     let mut bar_idx = 0;
     for (si, s) in d.series.iter().enumerate() {
+        if s.kind != XySeriesKind::Bar {
+            continue;
+        }
         let color = color_at(si);
         let label_of = |i: usize| s.labels.get(i).and_then(|l| l.as_deref());
         let bar_w = (step * 0.7) / bar_count.max(1) as f64;
-        match s.kind {
-            XySeriesKind::Bar => {
-                for (i, v) in s.values.iter().enumerate() {
-                    let center = cat_center(i);
-                    let off = center - (bar_w * bar_count as f64) / 2.0 + bar_idx as f64 * bar_w;
-                    let p = value_pos(*v);
-                    if horiz {
-                        let w = (p - chart_left).max(0.0);
-                        svg.rect(chart_left, off, w, bar_w, &format!("fill=\"{color}\""));
-                    } else {
-                        let h = (chart_bottom - p).max(0.0);
-                        svg.rect(off, p, bar_w, h, &format!("fill=\"{color}\""));
-                    }
-                    if let Some(label) = label_of(i) {
-                        let (lx, ly) = if horiz {
-                            (p + 4.0, off + bar_w / 2.0 + 4.0)
-                        } else {
-                            (center, p - 6.0)
-                        };
-                        draw_point_label(&mut svg, lx, ly, horiz, fg, label);
-                    }
-                }
-                bar_idx += 1;
+        for (i, v) in s.values.iter().enumerate() {
+            let center = cat_center(i);
+            let off = center - (bar_w * bar_count as f64) / 2.0 + bar_idx as f64 * bar_w;
+            let p = value_pos(*v);
+            if horiz {
+                let w = (p - chart_left).max(0.0);
+                svg.rect(chart_left, off, w, bar_w, &format!("fill=\"{color}\""));
+            } else {
+                let h = (chart_bottom - p).max(0.0);
+                svg.rect(off, p, bar_w, h, &format!("fill=\"{color}\""));
             }
-            XySeriesKind::Line => {
-                let mut path = String::new();
-                for (i, v) in s.values.iter().enumerate() {
-                    let center = cat_center(i);
-                    let p = value_pos(*v);
-                    let (px, py) = if horiz { (p, center) } else { (center, p) };
-                    if i == 0 {
-                        let _ = write!(path, "M{} {}", fnum(px), fnum(py));
-                    } else {
-                        let _ = write!(path, "L{} {}", fnum(px), fnum(py));
-                    }
-                    // Upstream draws no point markers on the line (#319).
-                    if let Some(label) = label_of(i) {
-                        draw_point_label(&mut svg, px, py - 8.0, false, fg, label);
-                    }
-                }
-                svg.path(
-                    &path,
-                    &format!("fill=\"none\" stroke=\"{color}\" stroke-width=\"2\""),
-                );
+            if let Some(label) = label_of(i) {
+                let (lx, ly) = if horiz {
+                    (p + 4.0, off + bar_w / 2.0 + 4.0)
+                } else {
+                    (center, p - 6.0)
+                };
+                draw_point_label(&mut svg, lx, ly, horiz, fg, label);
             }
         }
+        bar_idx += 1;
+    }
+
+    // Axes drawn above bar fills so bars never clip or thin the baseline stroke.
+    let axis_attrs = format!("stroke=\"{fg}\" stroke-width=\"1.5\" stroke-linecap=\"square\"");
+    svg.line(chart_left, chart_top, chart_left, chart_bottom, &axis_attrs);
+    svg.line(
+        chart_left,
+        chart_bottom,
+        chart_right,
+        chart_bottom,
+        &axis_attrs,
+    );
+
+    // Line series on top of bars and axes.
+    for (si, s) in d.series.iter().enumerate() {
+        if s.kind != XySeriesKind::Line {
+            continue;
+        }
+        let color = color_at(si);
+        let label_of = |i: usize| s.labels.get(i).and_then(|l| l.as_deref());
+        let mut path = String::new();
+        for (i, v) in s.values.iter().enumerate() {
+            let center = cat_center(i);
+            let p = value_pos(*v);
+            let (px, py) = if horiz { (p, center) } else { (center, p) };
+            if i == 0 {
+                let _ = write!(path, "M{} {}", fnum(px), fnum(py));
+            } else {
+                let _ = write!(path, "L{} {}", fnum(px), fnum(py));
+            }
+            // Upstream draws no point markers on the line (#319).
+            if let Some(label) = label_of(i) {
+                draw_point_label(&mut svg, px, py - 8.0, false, fg, label);
+            }
+        }
+        svg.path(
+            &path,
+            &format!("fill=\"none\" stroke=\"{color}\" stroke-width=\"2\""),
+        );
     }
 
     svg.finish()

@@ -339,3 +339,29 @@ fn width_height_config_resizes_plot() {
             > root_width(&render(&base, &Theme::default()))
     );
 }
+
+#[test]
+fn axis_lines_draw_above_bars_so_baseline_is_unbroken() {
+    let d = XyChartDiagram {
+        x_axis: Some(XyAxis {
+            title: None,
+            kind: XyAxisKind::Categories(vec!["Q1".into(), "Q2".into()]),
+        }),
+        series: vec![XySeries {
+            kind: XySeriesKind::Bar,
+            title: None,
+            values: vec![40.0, 80.0],
+            labels: Vec::new(),
+        }],
+        ..XyChartDiagram::default()
+    };
+    let svg = render(&d, &Theme::default());
+    let last_bar = svg.rfind("<rect ").expect("bar rect");
+    let axis_line = svg
+        .find("stroke-width=\"1.5\" stroke-linecap=\"square\"")
+        .expect("axis line");
+    assert!(
+        axis_line > last_bar,
+        "axis lines must be drawn after bar fills so bars do not cover the baseline"
+    );
+}

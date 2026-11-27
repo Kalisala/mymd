@@ -142,7 +142,7 @@ pub(crate) fn render(p: &PieDiagram, theme: &Theme) -> String {
     if let Some(t) = &p.title {
         svg.text(
             width / 2.0,
-            PAD + TITLE_SIZE,
+            PAD + 6.0,
             &format!(
                 "text-anchor=\"middle\" fill=\"{title_color}\" font-size=\"{}\"",
                 fnum(TITLE_SIZE)
@@ -161,6 +161,20 @@ pub(crate) fn render(p: &PieDiagram, theme: &Theme) -> String {
         );
         return svg.finish();
     }
+
+    // Collect outside callouts for very narrow slivers (< 2.5%) so they render
+    // cleanly above the outer ring without colliding with the slice seam.
+    struct OutsideCallout {
+        rim_x: f64,
+        rim_y: f64,
+        tip_x: f64,
+        tip_y: f64,
+        lbl_x: f64,
+        lbl_y: f64,
+        anchor: &'static str,
+        text: String,
+    }
+    let mut callouts: Vec<OutsideCallout> = Vec::new();
 
     // Sweep segments starting at angle = -π/2 (top, like most pie charts).
     let mut angle = -std::f64::consts::FRAC_PI_2;
@@ -187,27 +201,52 @@ pub(crate) fn render(p: &PieDiagram, theme: &Theme) -> String {
             svg.path(
                 &slice_path(cx, cy, RADIUS, inner_r, a1, a2, large),
                 &format!(
-                    "fill=\"{c}\"{opacity_attr} stroke=\"{pie_stroke}\" stroke-width=\"{w}\"",
+                    "fill=\"{c}\"{opacity_attr} stroke=\"{pie_stroke}\" stroke-width=\"{w}\" stroke-linejoin=\"round\"",
                     c = pie_color(i),
                     w = fnum(SLICE_STROKE_W)
                 ),
             );
         }
 
-        // Upstream draws the integer percentage on each slice, at
-        // `textPosition`·radius along the slice's mid-angle (`labelArc`
-        // centroid, default `textPosition` 0.75). Omit cramped labels on
-        // very narrow slivers (< 2%) so they don't collide at the seam.
-        if frac >= 0.02 {
-            let mid = angle + sweep / 2.0;
+        let mid = angle + sweep / 2.0;
+        let pct_label = format_pie_percent(frac * 100.0);
+        if frac >= 0.025 {
+            // Draw percentage centered on each slice at `textPosition`·radius.
             let lr = RADIUS * text_pos;
-            let pct = (frac * 100.0).round();
             svg.text(
                 cx + lr * mid.cos(),
-                cy + lr * mid.sin(),
+                cy + lr * mid.sin() + 4.5,
                 &format!("text-anchor=\"middle\" fill=\"{fg}\" font-size=\"13\""),
-                &format!("{}%", fnum(pct)),
+                &pct_label,
             );
+        } else {
+            // Very narrow sliver: place the percentage cleanly outside the rim
+            // with a short radial leader tick so it stays readable and never
+            // collides with adjacent slice borders.
+            let cos_m = mid.cos();
+            let sin_m = mid.sin();
+            let rim_x = cx + RADIUS * cos_m;
+            let rim_y = cy + RADIUS * sin_m;
+            let tip_x = cx + (RADIUS + 9.0) * cos_m;
+            let tip_y = cy + (RADIUS + 9.0) * sin_m;
+            let (lbl_x, lbl_y, anchor) = if cos_m.abs() < 0.35 {
+                let dy = if sin_m < 0.0 { -4.0 } else { 12.0 };
+                (tip_x, tip_y + dy, "middle")
+            } else if cos_m > 0.0 {
+                (tip_x + 4.0, tip_y + 4.0, "start")
+            } else {
+                (tip_x - 4.0, tip_y + 4.0, "end")
+            };
+            callouts.push(OutsideCallout {
+                rim_x,
+                rim_y,
+                tip_x,
+                tip_y,
+                lbl_x,
+                lbl_y,
+                anchor,
+                text: pct_label,
+            });
         }
 
         angle = end;
@@ -224,6 +263,23 @@ pub(crate) fn render(p: &PieDiagram, theme: &Theme) -> String {
             w = fnum(SLICE_STROKE_W)
         ),
     );
+
+    // Draw outside callouts for narrow slivers above the outer ring.
+    for c in &callouts {
+        svg.line(
+            c.rim_x,
+            c.rim_y,
+            c.tip_x,
+            c.tip_y,
+            &format!("stroke=\"{fg_muted}\" stroke-width=\"1\""),
+        );
+        svg.text(
+            c.lbl_x,
+            c.lbl_y,
+            &format!("text-anchor=\"{}\" fill=\"{fg}\" font-size=\"12\"", c.anchor),
+            &c.text,
+        );
+    }
 
     // Legend
     for (row, &(i, e)) in shown.iter().enumerate() {
@@ -300,6 +356,18 @@ fn legend_text(e: &crate::parse::PieEntry, _total: f64, show_data: bool) -> Stri
         format!("{} [{}]", e.label, fnum(e.value))
     } else {
         e.label.clone()
+    }
+}
+
+/// Format a pie percentage cleanly: whole percentages stay integers (`60%`, `18%`),
+/// while fractional percentages (such as `59.5%`, `7.5%`, `0.5%`) keep one decimal
+/// place so slices match `showData` values and sum accurately to 100%.
+fn format_pie_percent(pct: f64) -> String {
+    let rounded_1 = (pct * 10.0).round() / 10.0;
+    if (rounded_1 - rounded_1.round()).abs() < 1e-6 {
+        format!("{}%", rounded_1.round() as i64)
+    } else {
+        format!("{rounded_1:.1}%")
     }
 }
 
@@ -399,15 +467,39 @@ mod tests {
     #[test]
     fn keeps_sub_one_percent_slices_in_legend_and_pie() {
         // C is ~0.5% of the total (< 1%) → still drawn as a slice and shown in
-        // the legend, while suppressing cramped percentage text inside the sliver.
+        // the legend, with a clean outside callout label and round center join.
         let svg = render(
             &pie(vec![("A", 100.0), ("B", 99.5), ("C", 1.0)]),
             &Theme::default(),
         );
         assert_eq!(svg.matches("<path").count(), 3, "tiny slice retained");
+        assert!(svg.contains("stroke-linejoin=\"round\""), "no acute miter spike");
         assert!(svg.contains(">A</text>"));
         assert!(svg.contains(">B</text>"));
         assert!(svg.contains(">C</text>"), "tiny slice present in legend");
+        assert!(svg.contains(">0.5%</text>"), "outside callout percentage rendered");
+        assert!(svg.contains("<line "), "outside callout leader tick rendered");
+    }
+
+    #[test]
+    fn fractional_percentages_preserve_precision_and_sum_accurately() {
+        let svg = render(
+            &pie(vec![
+                ("Asia", 59.5),
+                ("Africa", 18.0),
+                ("Europe", 9.0),
+                ("North America", 7.5),
+                ("South America", 5.5),
+                ("Oceania", 0.5),
+            ]),
+            &Theme::default(),
+        );
+        for expected in ["59.5%", "18%", "9%", "7.5%", "5.5%", "0.5%"] {
+            assert!(
+                svg.contains(&format!(">{expected}</text>")),
+                "expected {expected} in pie chart"
+            );
+        }
     }
 
     #[test]

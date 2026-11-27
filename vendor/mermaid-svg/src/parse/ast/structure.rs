@@ -331,3 +331,20 @@ pub struct TreemapNode {
     /// `:::name` class reference into [`TreemapDiagram::class_defs`].
     pub class_name: Option<String>,
 }
+
+// ---- ishikawa --------------------------------------------------------------
+
+/// Ishikawa (fishbone / cause-and-effect) diagram AST (`ishikawa-beta`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IshikawaDiagram {
+    pub title: Option<String>,
+    /// The root effect ("fish head"), whose direct children are primary cause
+    /// categories and whose deeper descendants are sub-causes.
+    pub root: Option<IshikawaNode>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IshikawaNode {
+    pub label: String,
+    pub children: Vec<IshikawaNode>,
+}

@@ -19,7 +19,7 @@ const FRAME_HEADER_H: f64 = 22.0;
 /// Gap between the title tab and the participant row.
 const FRAME_HEADER_GAP: f64 = 10.0;
 /// Width of the left icon column inside a stereotype/actor participant box.
-const ICON_W: f64 = 26.0;
+const ICON_W: f64 = 30.0;
 
 /// A ZenUML participant box's `(width, height)`. It reuses the sequence
 /// `actor_size` measurement and reserves a left icon column for the
@@ -445,5 +445,40 @@ mod tests {
         );
         // The only dashed arrows present would be labeled returns; none here.
         assert!(!svg.contains("stroke-dasharray=\"6 4\""));
+    }
+
+    #[test]
+    fn boundary_bar_stays_inside_participant_box_and_control_draws_chevron() {
+        let svg = render(
+            &build("zenuml\n@Boundary WebApp\n@Control OrderService\nWebApp->OrderService.run()\n"),
+            &Theme::default(),
+        );
+        // First participant box is WebApp: extract its x and verify the Boundary
+        // vertical bar's x1 sits strictly inside the box (`x1 > box_x`).
+        let box_marker = "fill=\"#fff\" stroke=\"#666\" stroke-width=\"1\" rx=\"2\"";
+        let box_pos = svg.find(box_marker).expect("WebApp participant rect");
+        let rect_open = svg[..box_pos].rfind("<rect ").unwrap();
+        let rect_tag = &svg[rect_open..box_pos];
+        let xs = rect_tag.find("x=\"").unwrap() + 3;
+        let xe = xs + rect_tag[xs..].find('"').unwrap();
+        let box_x: f64 = rect_tag[xs..xe].parse().unwrap();
+
+        let after_box = &svg[box_pos..];
+        let line_start = after_box.find("<line ").expect("boundary vertical bar");
+        let line_end = line_start + after_box[line_start..].find("/>").unwrap();
+        let line_tag = &after_box[line_start..line_end];
+        let x1s = line_tag.find("x1=\"").unwrap() + 4;
+        let x1e = x1s + line_tag[x1s..].find('"').unwrap();
+        let bar_x: f64 = line_tag[x1s..x1e].parse().unwrap();
+        assert!(
+            bar_x > box_x + 2.0,
+            "Boundary bar (x={bar_x}) must sit inside participant box (left={box_x})"
+        );
+
+        // Control glyph emits a rounded-cap chevron <path> at the top of its circle.
+        assert!(
+            svg.contains("stroke-linecap=\"round\" stroke-linejoin=\"round\""),
+            "Control icon should draw a crisp rounded chevron path"
+        );
     }
 }

@@ -26,6 +26,7 @@ mod gantt_date;
 mod geometry;
 mod gitgraph;
 mod interact;
+mod ishikawa;
 mod journey;
 mod kanban;
 mod label;
@@ -124,5 +125,6 @@ fn render_body(d: &Diagram, theme: &Theme) -> String {
         Diagram::Architecture(a) => architecture::render(a, theme),
         Diagram::Kanban(k) => kanban::render(k, theme),
         Diagram::Treemap(t) => treemap::render(t, theme),
+        Diagram::Ishikawa(i) => ishikawa::render(i, theme),
     }
 }

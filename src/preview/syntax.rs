@@ -941,6 +941,8 @@ fn is_mermaid_header(word: &str) -> bool {
             | "kanban"
             | "treemap-beta"
             | "treemap"
+            | "ishikawa-beta"
+            | "ishikawa"
             | "zenuml"
     )
 }

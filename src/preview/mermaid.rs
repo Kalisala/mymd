@@ -523,6 +523,7 @@ pub fn diagram_kind_label(diagram: &Diagram) -> &'static str {
         Diagram::Architecture(_) => "Architecture",
         Diagram::Kanban(_) => "Kanban",
         Diagram::Treemap(_) => "Treemap",
+        Diagram::Ishikawa(_) => "Ishikawa",
         _ => "Mermaid",
     }
 }
@@ -2929,8 +2930,8 @@ mod tests {
     }
 
     #[test]
-    fn all_23_mermaid_templates_and_starter_compile_and_rasterize() {
-        assert_eq!(MERMAID_TEMPLATES.len(), 23);
+    fn all_mermaid_templates_and_starter_compile_and_rasterize() {
+        assert_eq!(MERMAID_TEMPLATES.len(), 24);
         let reg = ThemeRegistry::new_with_builtins();
         let palette = reg.get("github-light");
 

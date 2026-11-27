@@ -86,6 +86,7 @@ fn aria_roledescription(d: &Diagram) -> &'static str {
         Diagram::Architecture(_) => "architecture",
         Diagram::Kanban(_) => "kanban",
         Diagram::Treemap(_) => "treemap",
+        Diagram::Ishikawa(_) => "ishikawa",
     }
 }
 
