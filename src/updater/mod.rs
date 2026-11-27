@@ -1,0 +1,851 @@
+//! Non-blocking Google Drive / Google Apps Script auto-updater using Windows-native WinHTTP.
+//!
+//! Startup behavior:
+//! - Construction (`UpdaterController::new()`) performs zero I/O and spawns zero threads.
+//! - Startup checks and temp-folder cleanup are deferred until after the app has rendered
+//!   and loaded its initial file, then execute strictly off the UI thread.
+//! - The `egui` render loop only drains `mpsc::Receiver::try_recv()`, never blocking.
+
+pub mod http;
+pub mod sha256;
+
+use std::fmt;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+
+use crate::model::AppConfig;
+
+/// Deployed Google Apps Script Web App `/exec` URL serving the latest MyMD release
+/// manifest from Google Drive.
+///
+/// You can also override it at runtime without recompiling by setting `"update_feed_url"`
+/// in `%APPDATA%\mymd\config.json`.
+pub const DEFAULT_UPDATE_FEED_URL: &str = "https://script.google.com/macros/s/AKfycbw2ZSHZrXNbkOtpc9c39FIcEgGsKdIX291oRuV1HHQ_M53viNUxzue40To6urIYkmIOQw/exec";
+
+/// Current compiled package version (matches Cargo.toml and WiX MSI version).
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Throttle automatic startup checks to once every 24 hours.
+pub const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Delay after app launch before dispatching any background update work so startup
+/// and initial document loading are never affected.
+pub const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(2);
+
+/// Windows Installer (OLE Compound File) magic header.
+pub const MSI_MAGIC_HEADER: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Maximum JSON manifest size accepted from Apps Script (256 KiB).
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Maximum MSI download size accepted (100 MiB).
+const MAX_MSI_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Minimum progress delta between UI repaint notifications during MSI download.
+const PROGRESS_REPORT_STEP_BYTES: u64 = 32 * 1024;
+
+/// Return the architecture label matching `wix/build-msi.ps1`.
+pub const fn current_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86") {
+        "x86"
+    } else {
+        "x86_64"
+    }
+}
+
+/// Simple `major.minor.patch` semantic version comparator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl SemVer {
+    pub fn parse(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        let without_v = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let core = without_v.split(['-', '+']).next()?;
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+impl fmt::Display for SemVer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// JSON payload returned by the Google Apps Script Web App.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UpdateManifest {
+    pub version: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    pub download_url: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub published_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FeedErrorEnvelope {
+    error: String,
+}
+
+/// Parse an Apps Script JSON response into an `UpdateManifest` (or surface an `{ "error": ... }` envelope).
+pub fn parse_manifest_json(raw: &str) -> Result<UpdateManifest, String> {
+    if let Ok(err_env) = serde_json::from_str::<FeedErrorEnvelope>(raw)
+        && !err_env.error.trim().is_empty()
+    {
+        return Err(err_env.error);
+    }
+
+    let manifest: UpdateManifest = serde_json::from_str(raw)
+        .map_err(|err| format!("Invalid update manifest JSON: {err}"))?;
+
+    if SemVer::parse(&manifest.version).is_none() {
+        return Err(format!(
+            "Update manifest contains an invalid version: '{}'",
+            manifest.version
+        ));
+    }
+    if !is_valid_sha256_hex(&manifest.sha256) {
+        return Err("Update manifest is missing a valid SHA-256 checksum.".to_owned());
+    }
+    let parsed_url = http::parse_https_url(&manifest.download_url)?;
+    if !http::is_allowed_download_host(&parsed_url.host) {
+        return Err(format!(
+            "Refusing update download from untrusted host '{}'.",
+            parsed_url.host
+        ));
+    }
+
+    Ok(manifest)
+}
+
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Determine whether `candidate` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (SemVer::parse(current), SemVer::parse(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Resolve the active Apps Script feed URL from config override or compiled default.
+pub fn effective_feed_url(config: &AppConfig) -> Option<String> {
+    config
+        .update_feed_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let d = DEFAULT_UPDATE_FEED_URL.trim();
+            (!d.is_empty()).then_some(d)
+        })
+        .map(ToOwned::to_owned)
+}
+
+/// Append `?arch=<arch>` (or `&arch=<arch>`) to the Apps Script feed URL.
+pub fn build_feed_request_url(base_url: &str, arch: &str) -> String {
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{sep}arch={arch}")
+}
+
+/// Current UI-facing state of the updater.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Checking {
+        manual: bool,
+    },
+    Available(UpdateManifest),
+    Downloading {
+        manifest: UpdateManifest,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    ReadyToInstall {
+        manifest: UpdateManifest,
+        msi_path: PathBuf,
+    },
+    Error {
+        message: String,
+        retry_manifest: Option<UpdateManifest>,
+    },
+}
+
+/// One-shot user-visible notifications emitted by `UpdaterController::poll`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateNotice {
+    UpToDate,
+    FeedNotConfigured,
+    DownloadCancelled,
+    CheckError(String),
+    DownloadError(String),
+}
+
+enum UpdateEvent {
+    CheckSucceeded {
+        manual: bool,
+        manifest: UpdateManifest,
+    },
+    CheckFailed {
+        manual: bool,
+        error: String,
+    },
+    DownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    DownloadSucceeded {
+        manifest: UpdateManifest,
+        msi_path: PathBuf,
+    },
+    DownloadCancelled {
+        manifest: UpdateManifest,
+    },
+    DownloadFailed {
+        manifest: UpdateManifest,
+        error: String,
+    },
+}
+
+/// Non-blocking controller stored inside `MyMdApp`.
+pub struct UpdaterController {
+    state: UpdateState,
+    banner_dismissed: bool,
+    show_notes_modal: bool,
+    startup_started_at: Instant,
+    startup_check_dispatched: bool,
+    startup_repaint_scheduled: bool,
+    rx: Option<Receiver<UpdateEvent>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+impl Default for UpdaterController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UpdaterController {
+    /// Create a new updater controller without performing any I/O or spawning any threads.
+    pub fn new() -> Self {
+        Self {
+            state: UpdateState::Idle,
+            banner_dismissed: false,
+            show_notes_modal: false,
+            startup_started_at: Instant::now(),
+            startup_check_dispatched: false,
+            startup_repaint_scheduled: false,
+            rx: None,
+            cancel_flag: None,
+        }
+    }
+
+    pub fn state(&self) -> &UpdateState {
+        &self.state
+    }
+
+    pub fn is_checking(&self) -> bool {
+        matches!(self.state, UpdateState::Checking { .. })
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        matches!(self.state, UpdateState::Downloading { .. })
+    }
+
+    pub fn should_show_banner(&self) -> bool {
+        if self.banner_dismissed {
+            return false;
+        }
+        matches!(
+            self.state,
+            UpdateState::Available(_)
+                | UpdateState::Downloading { .. }
+                | UpdateState::ReadyToInstall { .. }
+                | UpdateState::Error { .. }
+        )
+    }
+
+    pub fn show_notes_modal(&self) -> bool {
+        self.show_notes_modal
+    }
+
+    pub fn set_show_notes_modal(&mut self, show: bool) {
+        self.show_notes_modal = show;
+    }
+
+    pub fn current_manifest(&self) -> Option<&UpdateManifest> {
+        match &self.state {
+            UpdateState::Available(m)
+            | UpdateState::Downloading { manifest: m, .. }
+            | UpdateState::ReadyToInstall { manifest: m, .. } => Some(m),
+            UpdateState::Error {
+                retry_manifest: Some(m),
+                ..
+            } => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn dismiss_banner(&mut self) {
+        self.banner_dismissed = true;
+        self.show_notes_modal = false;
+        if matches!(self.state, UpdateState::Error { .. }) {
+            self.state = UpdateState::Idle;
+        }
+    }
+
+    pub fn skip_current_version(&mut self, config: &mut AppConfig) {
+        if let Some(m) = self.current_manifest() {
+            config.skipped_update_version = Some(m.version.clone());
+        }
+        self.banner_dismissed = true;
+        self.show_notes_modal = false;
+        self.state = UpdateState::Idle;
+    }
+
+    /// Deferred startup trigger. Never runs during `MyMdApp::new()` or first-frame file load;
+    /// waits until `STARTUP_CHECK_DELAY` has elapsed, then runs cleanup + optional check off-thread.
+    pub fn maybe_schedule_startup_check(&mut self, ctx: &egui::Context, config: &AppConfig) {
+        if self.startup_check_dispatched {
+            return;
+        }
+
+        let elapsed = self.startup_started_at.elapsed();
+        if elapsed < STARTUP_CHECK_DELAY {
+            if !self.startup_repaint_scheduled {
+                self.startup_repaint_scheduled = true;
+                ctx.request_repaint_after(STARTUP_CHECK_DELAY - elapsed);
+            }
+            return;
+        }
+
+        self.startup_check_dispatched = true;
+
+        let should_check = config.auto_check_updates
+            && matches!(self.state, UpdateState::Idle)
+            && effective_feed_url(config).is_some()
+            && now_unix_secs().saturating_sub(config.last_update_check_unix)
+                >= AUTO_CHECK_INTERVAL_SECS;
+
+        if should_check && let Some(feed_url) = effective_feed_url(config) {
+            self.spawn_check(ctx.clone(), feed_url, false, true);
+        } else {
+            // Still clean up stale temp MSI downloads off the UI thread.
+            std::thread::spawn(cleanup_stale_update_files);
+        }
+    }
+
+    /// Manually check for updates (triggered from File menu or About modal).
+    pub fn check_now(&mut self, ctx: &egui::Context, config: &AppConfig) -> Option<UpdateNotice> {
+        if self.is_checking() || self.is_downloading() {
+            return None;
+        }
+        let Some(feed_url) = effective_feed_url(config) else {
+            return Some(UpdateNotice::FeedNotConfigured);
+        };
+        self.banner_dismissed = false;
+        self.spawn_check(ctx.clone(), feed_url, true, false);
+        None
+    }
+
+    fn spawn_check(
+        &mut self,
+        ctx: egui::Context,
+        feed_url: String,
+        manual: bool,
+        run_cleanup: bool,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.cancel_flag = None;
+        self.state = UpdateState::Checking { manual };
+
+        let request_url = build_feed_request_url(&feed_url, current_arch());
+        let user_agent = format!("MyMD/{CURRENT_VERSION}");
+
+        std::thread::spawn(move || {
+            if run_cleanup {
+                cleanup_stale_update_files();
+            }
+
+            let result = http::get_text(&request_url, &user_agent, MAX_MANIFEST_BYTES)
+                .and_then(|body| parse_manifest_json(&body));
+
+            let event = match result {
+                Ok(manifest) => UpdateEvent::CheckSucceeded { manual, manifest },
+                Err(error) => UpdateEvent::CheckFailed { manual, error },
+            };
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Begin downloading the available MSI on a background thread with WinHTTP progress reporting.
+    pub fn start_download(&mut self, ctx: &egui::Context) {
+        let Some(manifest) = self.current_manifest().cloned() else {
+            return;
+        };
+        if self.is_downloading() {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.rx = Some(rx);
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        self.banner_dismissed = false;
+        self.show_notes_modal = false;
+
+        let initial_total = (manifest.size_bytes > 0).then_some(manifest.size_bytes);
+        self.state = UpdateState::Downloading {
+            manifest: manifest.clone(),
+            downloaded: 0,
+            total: initial_total,
+        };
+
+        let ctx_clone = ctx.clone();
+        let user_agent = format!("MyMD/{CURRENT_VERSION}");
+
+        std::thread::spawn(move || {
+            let outcome = download_and_verify_msi(&manifest, &user_agent, &cancel, |done, total| {
+                let effective_total = total.or((manifest.size_bytes > 0).then_some(manifest.size_bytes));
+                let _ = tx.send(UpdateEvent::DownloadProgress {
+                    downloaded: done,
+                    total: effective_total,
+                });
+                ctx_clone.request_repaint();
+            });
+
+            let event = match outcome {
+                Ok(msi_path) => UpdateEvent::DownloadSucceeded { manifest, msi_path },
+                Err(_) if cancel.load(Ordering::Relaxed) => {
+                    UpdateEvent::DownloadCancelled { manifest }
+                }
+                Err(error) => UpdateEvent::DownloadFailed { manifest, error },
+            };
+            let _ = tx.send(event);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    /// Cooperatively cancel an active MSI download.
+    pub fn cancel_download(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Non-blocking drain of background updater events. Call once per frame in `MyMdApp::ui()`.
+    pub fn poll(&mut self, config: &mut AppConfig) -> Vec<UpdateNotice> {
+        let mut notices = Vec::new();
+        let mut finished_channel = false;
+
+        if let Some(rx) = &self.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => match event {
+                        UpdateEvent::CheckSucceeded { manual, manifest } => {
+                            finished_channel = true;
+                            config.last_update_check_unix = now_unix_secs();
+
+                            if is_newer_version(CURRENT_VERSION, &manifest.version) {
+                                let is_skipped = !manual
+                                    && config.skipped_update_version.as_deref()
+                                        == Some(manifest.version.as_str());
+                                if is_skipped {
+                                    self.state = UpdateState::Idle;
+                                } else {
+                                    self.banner_dismissed = false;
+                                    self.state = UpdateState::Available(manifest);
+                                }
+                            } else {
+                                self.state = UpdateState::Idle;
+                                if manual {
+                                    notices.push(UpdateNotice::UpToDate);
+                                }
+                            }
+                        }
+                        UpdateEvent::CheckFailed { manual, error } => {
+                            finished_channel = true;
+                            self.state = UpdateState::Idle;
+                            if manual {
+                                notices.push(UpdateNotice::CheckError(error));
+                            }
+                        }
+                        UpdateEvent::DownloadProgress { downloaded, total } => {
+                            if let UpdateState::Downloading {
+                                downloaded: d,
+                                total: t,
+                                ..
+                            } = &mut self.state
+                            {
+                                *d = downloaded;
+                                if total.is_some() {
+                                    *t = total;
+                                }
+                            }
+                        }
+                        UpdateEvent::DownloadSucceeded { manifest, msi_path } => {
+                            finished_channel = true;
+                            self.cancel_flag = None;
+                            self.banner_dismissed = false;
+                            self.state = UpdateState::ReadyToInstall { manifest, msi_path };
+                        }
+                        UpdateEvent::DownloadCancelled { manifest } => {
+                            finished_channel = true;
+                            self.cancel_flag = None;
+                            self.state = UpdateState::Available(manifest);
+                            notices.push(UpdateNotice::DownloadCancelled);
+                        }
+                        UpdateEvent::DownloadFailed { manifest, error } => {
+                            finished_channel = true;
+                            self.cancel_flag = None;
+                            self.banner_dismissed = false;
+                            notices.push(UpdateNotice::DownloadError(error.clone()));
+                            self.state = UpdateState::Error {
+                                message: error,
+                                retry_manifest: Some(manifest),
+                            };
+                        }
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished_channel = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if finished_channel {
+            self.rx = None;
+        }
+
+        notices
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn update_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("mymd-update")
+}
+
+fn sanitize_msi_filename(manifest: &UpdateManifest) -> String {
+    let candidate = manifest.file_name.trim();
+    let valid = !candidate.is_empty()
+        && candidate.ends_with(".msi")
+        && !candidate.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !candidate.contains("..");
+    if valid {
+        candidate.to_owned()
+    } else {
+        format!("mymd-{}-{}.msi", manifest.version, current_arch())
+    }
+}
+
+fn download_and_verify_msi(
+    manifest: &UpdateManifest,
+    user_agent: &str,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    let parsed = http::parse_https_url(&manifest.download_url)?;
+    if !http::is_allowed_download_host(&parsed.host) {
+        return Err(format!(
+            "Refusing update download from untrusted host '{}'.",
+            parsed.host
+        ));
+    }
+
+    let dir = update_temp_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("Failed to create temp update folder: {err}"))?;
+
+    let file_name = sanitize_msi_filename(manifest);
+    let final_path = dir.join(&file_name);
+    let part_path = dir.join(format!("{file_name}.part"));
+
+    let _ = std::fs::remove_file(&part_path);
+
+    let mut last_reported: u64 = 0;
+    let download_res = {
+        let mut file = File::create(&part_path)
+            .map_err(|err| format!("Failed to create temp installer file: {err}"))?;
+
+        http::download_to_writer(
+            &manifest.download_url,
+            user_agent,
+            MAX_MSI_BYTES,
+            Some(&MSI_MAGIC_HEADER),
+            cancel,
+            &mut file,
+            |downloaded, total| {
+                if downloaded == 0
+                    || downloaded.saturating_sub(last_reported) >= PROGRESS_REPORT_STEP_BYTES
+                    || total.is_some_and(|t| downloaded >= t)
+                {
+                    last_reported = downloaded;
+                    on_progress(downloaded, total);
+                }
+            },
+        )
+    };
+
+    let stats = match download_res {
+        Ok(stats) => stats,
+        Err(err) => {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err);
+        }
+    };
+
+    if manifest.size_bytes > 0 && stats.bytes_written != manifest.size_bytes {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!(
+            "Downloaded size mismatch (expected {} bytes, got {} bytes).",
+            manifest.size_bytes, stats.bytes_written
+        ));
+    }
+
+    if !stats
+        .sha256_hex
+        .eq_ignore_ascii_case(manifest.sha256.trim())
+    {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded installer failed SHA-256 integrity check.".to_owned());
+    }
+
+    let _ = std::fs::remove_file(&final_path);
+    std::fs::rename(&part_path, &final_path).map_err(|err| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("Failed to finalize downloaded installer: {err}")
+    })?;
+
+    Ok(final_path)
+}
+
+/// Remove stale downloaded `.msi` and `.part` files older than 1 day from `%TEMP%\mymd-update`.
+fn cleanup_stale_update_files() {
+    let dir = update_temp_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(24 * 60 * 60))
+        .unwrap_or(UNIX_EPOCH);
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_or(true, |modified| modified < cutoff);
+        if is_stale {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Format a byte count into a compact human-readable string (e.g. `1.8 MB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Launch the downloaded MSI via a detached Windows helper that waits for this `mymd.exe`
+/// process to exit, runs `msiexec /i <msi> /qb` (handling UAC + WiX `<MajorUpgrade>`),
+/// relaunches `mymd.exe` on success, and removes the temporary `.msi`.
+#[cfg(windows)]
+pub fn launch_msi_installer(msi_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    if !msi_path.is_file() {
+        return Err("Downloaded installer file is no longer available.".to_owned());
+    }
+
+    let current_exe = std::env::current_exe()
+        .map_err(|err| format!("Unable to locate current executable: {err}"))?;
+    let current_pid = std::process::id().to_string();
+
+    // Pass paths and PID via environment variables to avoid any shell-escaping pitfalls.
+    let script = concat!(
+        "$pidVal = [int]$env:MYMD_UPDATE_PID; ",
+        "$msi = $env:MYMD_UPDATE_MSI; ",
+        "$exe = $env:MYMD_UPDATE_EXE; ",
+        "try { Wait-Process -Id $pidVal -Timeout 30 -ErrorAction SilentlyContinue } catch {} ",
+        "$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msi, '/qb') -Wait -PassThru; ",
+        "if ($proc -and $proc.ExitCode -eq 0 -and $exe -and (Test-Path -LiteralPath $exe)) { ",
+        "  Start-Process -FilePath $exe ",
+        "} ",
+        "if ($msi -and (Test-Path -LiteralPath $msi)) { ",
+        "  Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue ",
+        "}"
+    );
+
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("MYMD_UPDATE_PID", current_pid)
+        .env("MYMD_UPDATE_MSI", msi_path.as_os_str())
+        .env("MYMD_UPDATE_EXE", current_exe.as_os_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|err| format!("Failed to start installer helper: {err}"))?;
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn launch_msi_installer(_msi_path: &Path) -> Result<(), String> {
+    Err("MSI installation is only supported on Windows.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_parsing_and_ordering() {
+        assert_eq!(
+            SemVer::parse("0.5.3"),
+            Some(SemVer {
+                major: 0,
+                minor: 5,
+                patch: 3
+            })
+        );
+        assert_eq!(
+            SemVer::parse("v1.2.10-rc.1"),
+            Some(SemVer {
+                major: 1,
+                minor: 2,
+                patch: 10
+            })
+        );
+        assert!(is_newer_version("0.5.3", "0.5.4"));
+        assert!(is_newer_version("0.5.9", "0.5.10"));
+        assert!(is_newer_version("0.9.9", "0.10.0"));
+        assert!(is_newer_version("0.5.3", "1.0.0"));
+        assert!(!is_newer_version("0.5.3", "0.5.3"));
+        assert!(!is_newer_version("0.5.4", "0.5.3"));
+        assert_eq!(SemVer::parse("0.5"), None);
+        assert_eq!(SemVer::parse("not-a-version"), None);
+    }
+
+    #[test]
+    fn parses_valid_manifest_and_rejects_bad_ones() {
+        let valid = r#"{
+            "version": "0.5.4",
+            "arch": "x86_64",
+            "file_name": "mymd-0.5.4-x86_64.msi",
+            "size_bytes": 3530752,
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "download_url": "https://drive.usercontent.google.com/download?id=abc123&export=download&confirm=t",
+            "notes": "Bug fixes"
+        }"#;
+        let m = parse_manifest_json(valid).unwrap();
+        assert_eq!(m.version, "0.5.4");
+        assert_eq!(m.notes, "Bug fixes");
+
+        // Apps Script error envelope
+        let err_json = r#"{"error": "No release found for arch: x86_64"}"#;
+        assert!(parse_manifest_json(err_json).unwrap_err().contains("No release found"));
+
+        // Untrusted host rejected
+        let evil_host = valid.replace("drive.usercontent.google.com", "evil.example.com");
+        assert!(parse_manifest_json(&evil_host).unwrap_err().contains("untrusted host"));
+
+        // Bad SHA-256 rejected
+        let bad_sha = valid.replace(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "short",
+        );
+        assert!(parse_manifest_json(&bad_sha).unwrap_err().contains("SHA-256"));
+    }
+
+    #[test]
+    fn feed_url_resolution_and_query_building() {
+        let mut cfg = AppConfig::default();
+        cfg.update_feed_url = Some("https://script.google.com/macros/s/test/exec".to_owned());
+        let url = effective_feed_url(&cfg).unwrap();
+        assert_eq!(
+            build_feed_request_url(&url, "x86_64"),
+            "https://script.google.com/macros/s/test/exec?arch=x86_64"
+        );
+        assert_eq!(
+            build_feed_request_url("https://script.google.com/exec?foo=1", "aarch64"),
+            "https://script.google.com/exec?foo=1&arch=aarch64"
+        );
+    }
+
+    #[test]
+    fn format_bytes_human_readable() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(4096), "4 KB");
+        assert_eq!(format_bytes(3_530_752), "3.4 MB");
+    }
+}

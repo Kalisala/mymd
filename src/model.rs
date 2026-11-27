@@ -762,6 +762,10 @@ pub struct AppConfig {
     pub split_ratio: f32,
     pub recent_files: Vec<PathBuf>,
     pub mermaid_style: MermaidStyleConfig,
+    pub auto_check_updates: bool,
+    pub last_update_check_unix: u64,
+    pub skipped_update_version: Option<String>,
+    pub update_feed_url: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -777,6 +781,10 @@ impl Default for AppConfig {
             split_ratio: 0.5,
             recent_files: Vec::new(),
             mermaid_style: MermaidStyleConfig::default(),
+            auto_check_updates: true,
+            last_update_check_unix: 0,
+            skipped_update_version: None,
+            update_feed_url: None,
         }
     }
 }

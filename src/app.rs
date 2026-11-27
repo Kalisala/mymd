@@ -33,10 +33,11 @@ use crate::structured::StructuredPreviewCache;
 use crate::theme::{self, ThemeRegistry};
 use crate::toolbar::{
     AboutModalAction, AboutTab, LICENSE_TEXT, ModalAction, PendingAction,
-    THIRD_PARTY_NOTICES_TEXT, ToastLevel, ToastNotification, ToolbarAction, render_about_modal,
-    render_dirty_modal, render_outline_panel, render_status_bar, render_toasts,
-    render_top_toolbar,
+    THIRD_PARTY_NOTICES_TEXT, ToastLevel, ToastNotification, ToolbarAction, UpdateBannerAction,
+    render_about_modal, render_dirty_modal, render_outline_panel, render_status_bar,
+    render_toasts, render_top_toolbar, render_update_banner, render_update_notes_modal,
 };
+use crate::updater::{CURRENT_VERSION, UpdateNotice, UpdaterController, launch_msi_installer};
 
 const MAX_RECENT_FILES: usize = 10;
 const SPLITTER_WIDTH: f32 = 6.0;
@@ -125,6 +126,7 @@ pub struct MyMdApp {
     cached_preview_selection: Option<String>,
     cached_preview_diff: Option<(u64, u64, std::sync::Arc<SourceDiffIndex>)>,
     pending_clear_undo: bool,
+    updater: UpdaterController,
 }
 
 impl MyMdApp {
@@ -248,6 +250,7 @@ impl MyMdApp {
             cached_preview_selection: None,
             cached_preview_diff: None,
             pending_clear_undo: false,
+            updater: UpdaterController::new(),
         }
     }
 
@@ -526,6 +529,7 @@ impl MyMdApp {
         if self.pending_dirty_action.is_some()
             || self.show_about_modal
             || self.show_mermaid_style_modal
+            || self.updater.show_notes_modal()
         {
             return;
         }
@@ -986,6 +990,89 @@ impl MyMdApp {
             PendingAction::Exit => {
                 self.allow_close = true;
             }
+            PendingAction::InstallUpdate(msi_path) => {
+                self.install_downloaded_update(&msi_path);
+            }
+        }
+    }
+
+    fn handle_update_notices(&mut self, notices: Vec<UpdateNotice>) {
+        for notice in notices {
+            match notice {
+                UpdateNotice::UpToDate => {
+                    let msg = self
+                        .i18n
+                        .tf("update.toast_up_to_date", &[("version", CURRENT_VERSION)]);
+                    self.push_toast(msg, ToastLevel::Info);
+                }
+                UpdateNotice::FeedNotConfigured => {
+                    let msg = self.i18n.t("update.toast_not_configured").to_owned();
+                    self.push_toast(msg, ToastLevel::Warning);
+                }
+                UpdateNotice::DownloadCancelled => {
+                    let msg = self.i18n.t("update.toast_cancelled").to_owned();
+                    self.push_toast(msg, ToastLevel::Info);
+                }
+                UpdateNotice::CheckError(err) => {
+                    let msg = self.i18n.tf("update.toast_check_error", &[("err", &err)]);
+                    self.push_toast(msg, ToastLevel::Error);
+                }
+                UpdateNotice::DownloadError(err) => {
+                    let msg = self
+                        .i18n
+                        .tf("update.toast_download_error", &[("err", &err)]);
+                    self.push_toast(msg, ToastLevel::Error);
+                }
+            }
+        }
+    }
+
+    fn trigger_manual_update_check(&mut self, ctx: &egui::Context) {
+        if let Some(notice) = self.updater.check_now(ctx, &self.config) {
+            self.handle_update_notices(vec![notice]);
+        }
+    }
+
+    fn install_downloaded_update(&mut self, msi_path: &Path) -> bool {
+        self.persist_config_if_changed(true);
+        match launch_msi_installer(msi_path) {
+            Ok(()) => {
+                self.allow_close = true;
+                true
+            }
+            Err(err) => {
+                let msg = self.i18n.tf("update.toast_install_error", &[("err", &err)]);
+                self.push_toast(msg, ToastLevel::Error);
+                false
+            }
+        }
+    }
+
+    fn handle_update_banner_action(&mut self, ctx: &egui::Context, action: UpdateBannerAction) {
+        match action {
+            UpdateBannerAction::Download => {
+                self.updater.start_download(ctx);
+            }
+            UpdateBannerAction::CancelDownload => {
+                self.updater.cancel_download();
+            }
+            UpdateBannerAction::Install(msi_path) => {
+                if self.doc.is_dirty() {
+                    self.pending_dirty_action = Some(PendingAction::InstallUpdate(msi_path));
+                } else if self.install_downloaded_update(&msi_path) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            UpdateBannerAction::ShowNotes => {
+                self.updater.set_show_notes_modal(true);
+            }
+            UpdateBannerAction::SkipVersion => {
+                self.updater.skip_current_version(&mut self.config);
+                self.persist_config_if_changed(true);
+            }
+            UpdateBannerAction::Dismiss => {
+                self.updater.dismiss_banner();
+            }
         }
     }
 
@@ -1150,6 +1237,11 @@ impl MyMdApp {
                 ToolbarAction::ImportLocale => self.import_locale_dialog(ctx),
                 ToolbarAction::ExportLocale => self.export_locale_dialog(),
                 ToolbarAction::ReloadLocales => self.reload_locales(ctx),
+                ToolbarAction::CheckForUpdates => self.trigger_manual_update_check(ctx),
+                ToolbarAction::ToggleAutoCheckUpdates => {
+                    self.config.auto_check_updates = !self.config.auto_check_updates;
+                    self.persist_config_if_changed(true);
+                }
                 ToolbarAction::ShowAbout => {
                     self.show_about_modal = true;
                 }
@@ -1838,6 +1930,13 @@ impl eframe::App for MyMdApp {
         self.handle_close_guard(&ctx);
         self.handle_global_shortcuts(&ctx);
 
+        // Non-blocking auto-updater: deferred startup check + instant try_recv poll.
+        self.updater.maybe_schedule_startup_check(&ctx, &self.config);
+        let update_notices = self.updater.poll(&mut self.config);
+        self.handle_update_notices(update_notices);
+
+        let update_busy = self.updater.is_checking() || self.updater.is_downloading();
+
         let file_type = self.doc.file_type();
         let structured_mode = self.active_structured_mode(file_type);
         let pre_effective_view_mode = if file_type.supports_preview() {
@@ -1867,6 +1966,7 @@ impl eframe::App for MyMdApp {
                     &self.i18n,
                     self.doc.is_dirty(),
                     self.file_assoc_registered,
+                    update_busy,
                     edit_caps,
                     structured_mode,
                     self.csv_delimiter,
@@ -1874,6 +1974,29 @@ impl eframe::App for MyMdApp {
                     self.csv_has_header,
                 ));
             });
+
+        // 1b. Non-blocking Update Banner (only visible when an update is available/downloading/ready)
+        if self.updater.should_show_banner() {
+            let mut banner_action = None;
+            egui::Panel::top("mymd_update_banner")
+                .frame(
+                    Frame::new()
+                        .fill(self.active_palette.ui.bg_panel.to_color32())
+                        .inner_margin(Margin::symmetric(12, 6)),
+                )
+                .show_separator_line(true)
+                .show(ui, |ui| {
+                    banner_action = render_update_banner(
+                        ui,
+                        self.updater.state(),
+                        &self.active_palette,
+                        &self.i18n,
+                    );
+                });
+            if let Some(action) = banner_action {
+                self.handle_update_banner_action(&ctx, action);
+            }
+        }
 
         // 2. Bottom Status Bar
         let structured_status = if file_type == FileType::Mermaid {
@@ -2188,18 +2311,24 @@ impl eframe::App for MyMdApp {
                     ModalAction::Save => {
                         if self.save_current_or_prompt() {
                             self.pending_dirty_action = None;
-                            let was_exit = matches!(pending, PendingAction::Exit);
+                            let closes_app = matches!(
+                                pending,
+                                PendingAction::Exit | PendingAction::InstallUpdate(_)
+                            );
                             self.execute_pending_action(pending);
-                            if was_exit {
+                            if closes_app && self.allow_close {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
                     }
                     ModalAction::Discard => {
                         self.pending_dirty_action = None;
-                        let was_exit = matches!(pending, PendingAction::Exit);
+                        let closes_app = matches!(
+                            pending,
+                            PendingAction::Exit | PendingAction::InstallUpdate(_)
+                        );
                         self.execute_pending_action(pending);
-                        if was_exit {
+                        if closes_app && self.allow_close {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
@@ -2217,6 +2346,7 @@ impl eframe::App for MyMdApp {
                 &ctx,
                 &mut self.about_tab,
                 &mut self.about_tpn_filter,
+                update_busy,
                 &self.active_palette,
                 &self.i18n,
             ) {
@@ -2231,8 +2361,33 @@ impl eframe::App for MyMdApp {
                         let msg = self.i18n.t("about.copied_tpn").to_owned();
                         self.push_toast(msg, ToastLevel::Success);
                     }
+                    AboutModalAction::CheckForUpdates => {
+                        self.show_about_modal = false;
+                        self.trigger_manual_update_check(&ctx);
+                    }
                     AboutModalAction::Close => {
                         self.show_about_modal = false;
+                    }
+                }
+            }
+        }
+
+        // Update Release Notes modal
+        if self.updater.show_notes_modal()
+            && self.pending_dirty_action.is_none()
+            && !self.show_about_modal
+            && let Some(manifest) = self.updater.current_manifest().cloned()
+        {
+            if let Some(action) =
+                render_update_notes_modal(&ctx, &manifest, &self.active_palette, &self.i18n)
+            {
+                match action {
+                    UpdateBannerAction::Download => {
+                        self.updater.set_show_notes_modal(false);
+                        self.updater.start_download(&ctx);
+                    }
+                    _ => {
+                        self.updater.set_show_notes_modal(false);
                     }
                 }
             }

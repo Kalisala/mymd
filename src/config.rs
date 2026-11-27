@@ -152,6 +152,15 @@ mod tests {
         // Corrupt JSON falls back cleanly to default.
         std::fs::write(&cfg_path, "{ not valid json").unwrap();
         assert_eq!(load_config_from(&cfg_path), AppConfig::default());
+
+        // Legacy config without updater fields deserializes cleanly with defaults.
+        std::fs::write(&cfg_path, r#"{"theme_id": "one-dark", "locale": "ja"}"#).unwrap();
+        let legacy = load_config_from(&cfg_path);
+        assert_eq!(legacy.locale, "ja");
+        assert!(legacy.auto_check_updates);
+        assert_eq!(legacy.last_update_check_unix, 0);
+        assert_eq!(legacy.skipped_update_version, None);
+        assert_eq!(legacy.update_feed_url, None);
     }
 
     #[test]

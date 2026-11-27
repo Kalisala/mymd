@@ -3,7 +3,8 @@ param(
     [switch]$Build,
     [ValidateSet("x64", "arm64", "x86")]
     [string]$Arch = "x64",
-    [string]$TargetBinDir = "target\release"
+    [string]$TargetBinDir = "target\release",
+    [string]$Notes = ""
 )
 
 Set-StrictMode -Version Latest
@@ -64,8 +65,20 @@ try {
     }
 
     $msi = Get-Item $msiPath
-    $hash = (Get-FileHash -Path $msi.FullName -Algorithm SHA256).Hash
+    $hash = (Get-FileHash -Path $msi.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $metaPath = "$msiPath.json"
+    $meta = [ordered]@{
+        version    = $version
+        arch       = $archLabel
+        file_name  = $msi.Name
+        size_bytes = $msi.Length
+        sha256     = $hash
+        notes      = $Notes
+    }
+    $meta | ConvertTo-Json -Depth 4 | Set-Content -Path $metaPath -Encoding UTF8
+
     Write-Host "Built: $($msi.FullName) ($([math]::Round($msi.Length / 1MB, 2)) MB)"
+    Write-Host "Meta:  $((Get-Item $metaPath).FullName)"
     Write-Host "SHA256: $hash"
 }
 finally {

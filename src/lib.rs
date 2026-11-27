@@ -11,3 +11,4 @@ pub mod shell_integration;
 pub mod structured;
 pub mod theme;
 pub mod toolbar;
+pub mod updater;
