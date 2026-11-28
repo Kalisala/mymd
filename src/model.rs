@@ -28,11 +28,12 @@ pub fn byte_to_char(text: &str, byte_idx: usize) -> usize {
 
 /// Return 1-based `(line, column)` in Unicode scalar characters for the given `char_idx`.
 pub fn cursor_line_col(text: &str, char_idx: usize) -> (usize, usize) {
-    let byte_idx = char_to_byte(text, char_idx);
-    let prefix = &text[..byte_idx];
     let mut line = 1usize;
     let mut col = 1usize;
-    for ch in prefix.chars() {
+    for (i, ch) in text.chars().enumerate() {
+        if i == char_idx {
+            break;
+        }
         if ch == '\n' {
             line += 1;
             col = 1;

@@ -325,6 +325,100 @@ pub fn apply_native_window_theme<H: raw_window_handle::HasWindowHandle>(
 #[cfg(not(target_os = "windows"))]
 pub fn apply_native_window_theme<T>(_window: &T, _palette: &ThemePalette) {}
 
+/// Install a lightweight Windows subclass that suppresses:
+/// 1. Auto-repeated bare `Alt` (`WM_SYSKEYDOWN` with `VK_MENU` and repeat bit set), which
+///    otherwise floods `winit`/`DefWindowProcW`/`egui-winit` at ~30 Hz while holding `Alt`
+///    during rectangular mouse selection.
+/// 2. Bare `Alt` menu-bar activation (`WM_SYSCOMMAND` with `SC_KEYMENU` and `lParam == 0`),
+///    preventing Windows from entering a modal menu loop on `Alt` release while keeping
+///    `Alt+Space`, `Alt+F4`, `Alt+Tab`, and all `Alt+<key>` shortcuts intact.
+#[cfg(target_os = "windows")]
+pub fn install_windows_alt_key_hook<H: raw_window_handle::HasWindowHandle>(handle_provider: &H) {
+    use std::ffi::c_void;
+
+    use raw_window_handle::RawWindowHandle;
+
+    let Ok(window_handle) = handle_provider.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = window_handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut c_void;
+
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const VK_MENU: usize = 0x12;
+    const SC_KEYMENU: usize = 0xF100;
+    const KF_REPEAT_MASK: isize = 1 << 30;
+    const SUBCLASS_ID: usize = 0x4D59_4D44_414C; // "MYMDAL"
+
+    type SubclassProc = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        uid_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize;
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(
+            hwnd: *mut c_void,
+            pfn_subclass: SubclassProc,
+            uid_subclass: usize,
+            dw_ref_data: usize,
+        ) -> i32;
+        fn RemoveWindowSubclass(
+            hwnd: *mut c_void,
+            pfn_subclass: SubclassProc,
+            uid_subclass: usize,
+        ) -> i32;
+        fn DefSubclassProc(
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+    }
+
+    unsafe extern "system" fn alt_key_subclass_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        uid_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        if msg == WM_NCDESTROY {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, alt_key_subclass_proc, uid_subclass);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+        }
+        // Drop auto-repeated bare Alt keydowns (initial press still goes through so winit
+        // updates ModifiersState::ALT immediately; Alt+<other key> has wparam != VK_MENU).
+        if msg == WM_SYSKEYDOWN && wparam == VK_MENU && (lparam & KF_REPEAT_MASK) != 0 {
+            return 0;
+        }
+        // Prevent bare Alt release from activating a non-existent native menu bar, while
+        // preserving Alt+Space (lparam == ' ') and other system commands.
+        if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU && lparam == 0 {
+            return 0;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, alt_key_subclass_proc, SUBCLASS_ID, 0);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn install_windows_alt_key_hook<T>(_handle_provider: &T) {}
+
 #[cfg(target_os = "windows")]
 fn apply_windows_dwm_theme(hwnd: *mut std::ffi::c_void, palette: &ThemePalette) {
     use std::ffi::c_void;

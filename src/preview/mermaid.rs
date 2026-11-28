@@ -26,12 +26,16 @@ use crate::structured::model::ParseDiagnostic;
 const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_WORKER_TREE_CACHE: usize = 16;
 const MAX_RASTER_DIM: u32 = 4096;
+const MAX_TILE_DIM: u32 = 3072;
+const MAX_DETAIL_SCALE: f32 = 8.0;
+const DETAIL_TILE_OVERSCAN: f32 = 0.35;
 const MIN_CANVAS_ZOOM: f32 = 0.25;
 const MAX_CANVAS_ZOOM: f32 = 4.0;
 const INLINE_MAX_VIEWPORT_H: f32 = 540.0;
 const INLINE_MIN_VIEWPORT_H: f32 = 120.0;
 const EDIT_DEBOUNCE: Duration = Duration::from_millis(140);
 const ZOOM_DEBOUNCE: Duration = Duration::from_millis(100);
+const DETAIL_TILE_DEBOUNCE: Duration = Duration::from_millis(75);
 
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -43,13 +47,17 @@ fn next_owner_id() -> u64 {
 enum WorkerSlot {
     Block(u64, usize),
     Standalone(u64),
+    StandaloneDetail(u64),
     Modal(u64),
+    ModalDetail(u64),
 }
 
 struct RenderedMermaidPayload {
     svg: Arc<String>,
     diagram_kind: &'static str,
     natural_size: Vec2,
+    actual_scale: f32,
+    crop_svg_rect: Option<Rect>,
     image: Result<ColorImage, String>,
 }
 
@@ -57,6 +65,7 @@ struct RenderJob {
     code_hash: u64,
     theme_id: String,
     scale_q: u16,
+    crop_svg_rect: Option<Rect>,
     source: String,
     palette: ThemePalette,
     style: Option<MermaidStyleConfig>,
@@ -69,6 +78,7 @@ struct RenderJobResult {
     code_hash: u64,
     theme_id: String,
     scale_q: u16,
+    crop_svg_rect: Option<Rect>,
     outcome: Result<RenderedMermaidPayload, MermaidError>,
 }
 
@@ -136,11 +146,17 @@ impl MermaidWorker {
 
             let outcome = if let Some(pos) = cache_hit_pos {
                 let entry = tree_cache.remove(pos);
-                let payload = match rasterize_usvg_tree(&entry.1.tree, render_scale) {
+                let payload = match rasterize_usvg_tree_region(
+                    &entry.1.tree,
+                    render_scale,
+                    job.crop_svg_rect,
+                ) {
                     Ok(raster) => RenderedMermaidPayload {
                         svg: Arc::clone(&entry.1.svg),
                         diagram_kind: entry.1.diagram_kind,
                         natural_size: raster.natural_size,
+                        actual_scale: raster.actual_scale,
+                        crop_svg_rect: raster.crop_svg_rect,
                         image: Ok(raster.image),
                     },
                     Err(err) => RenderedMermaidPayload {
@@ -150,6 +166,8 @@ impl MermaidWorker {
                             entry.1.tree.size().width().max(1.0),
                             entry.1.tree.size().height().max(1.0),
                         ),
+                        actual_scale: 0.0,
+                        crop_svg_rect: job.crop_svg_rect,
                         image: Err(err),
                     },
                 };
@@ -161,17 +179,25 @@ impl MermaidWorker {
                         let svg = Arc::new(compiled.svg);
                         match parse_usvg_tree(&svg) {
                             Ok(tree) => {
-                                let payload = match rasterize_usvg_tree(&tree, render_scale) {
+                                let payload = match rasterize_usvg_tree_region(
+                                    &tree,
+                                    render_scale,
+                                    job.crop_svg_rect,
+                                ) {
                                     Ok(raster) => RenderedMermaidPayload {
                                         svg: Arc::clone(&svg),
                                         diagram_kind: compiled.diagram_kind,
                                         natural_size: raster.natural_size,
+                                        actual_scale: raster.actual_scale,
+                                        crop_svg_rect: raster.crop_svg_rect,
                                         image: Ok(raster.image),
                                     },
                                     Err(err) => RenderedMermaidPayload {
                                         svg: Arc::clone(&svg),
                                         diagram_kind: compiled.diagram_kind,
                                         natural_size: compiled.natural_size,
+                                        actual_scale: 0.0,
+                                        crop_svg_rect: job.crop_svg_rect,
                                         image: Err(err),
                                     },
                                 };
@@ -192,6 +218,8 @@ impl MermaidWorker {
                                 svg,
                                 diagram_kind: compiled.diagram_kind,
                                 natural_size: compiled.natural_size,
+                                actual_scale: 0.0,
+                                crop_svg_rect: job.crop_svg_rect,
                                 image: Err(err),
                             },
                         }
@@ -205,6 +233,7 @@ impl MermaidWorker {
                 code_hash: job.code_hash,
                 theme_id: job.theme_id,
                 scale_q: job.scale_q,
+                crop_svg_rect: job.crop_svg_rect,
                 outcome,
             });
             ctx.request_repaint();
@@ -742,6 +771,8 @@ fn probe_svg_size(svg: &str) -> Option<Vec2> {
 pub struct RasterizedSvg {
     pub image: ColorImage,
     pub natural_size: Vec2,
+    pub actual_scale: f32,
+    pub crop_svg_rect: Option<Rect>,
 }
 
 fn parse_usvg_tree(svg: &str) -> Result<usvg::Tree, String> {
@@ -749,10 +780,54 @@ fn parse_usvg_tree(svg: &str) -> Result<usvg::Tree, String> {
     usvg::Tree::from_str(svg, &opts).map_err(|e| format!("SVG parse error: {e}"))
 }
 
-fn rasterize_usvg_tree(tree: &usvg::Tree, scale: f32) -> Result<RasterizedSvg, String> {
+fn rasterize_usvg_tree_region(
+    tree: &usvg::Tree,
+    scale: f32,
+    crop_svg_rect: Option<Rect>,
+) -> Result<RasterizedSvg, String> {
     let sz = tree.size();
     let nat_w = sz.width().max(1.0);
     let nat_h = sz.height().max(1.0);
+    let natural_size = Vec2::new(nat_w, nat_h);
+
+    if let Some(req_crop) = crop_svg_rect {
+        let min_x = req_crop.min.x.clamp(0.0, (nat_w - 1.0).max(0.0));
+        let min_y = req_crop.min.y.clamp(0.0, (nat_h - 1.0).max(0.0));
+        let max_x = req_crop.max.x.clamp(min_x + 1.0, nat_w).min(nat_w);
+        let max_y = req_crop.max.y.clamp(min_y + 1.0, nat_h).min(nat_h);
+        let crop = Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y));
+        let crop_w = crop.width().max(1.0);
+        let crop_h = crop.height().max(1.0);
+
+        let clamped_scale = scale.clamp(0.5, MAX_DETAIL_SCALE);
+        let max_dim = crop_w.max(crop_h);
+        let eff_scale = if max_dim * clamped_scale > MAX_TILE_DIM as f32 {
+            (MAX_TILE_DIM as f32 / max_dim).max(0.25)
+        } else {
+            clamped_scale
+        };
+
+        let px_w = (crop_w * eff_scale).ceil().clamp(1.0, MAX_TILE_DIM as f32) as u32;
+        let px_h = (crop_h * eff_scale).ceil().clamp(1.0, MAX_TILE_DIM as f32) as u32;
+
+        let mut pixmap = tiny_skia::Pixmap::new(px_w, px_h)
+            .ok_or_else(|| format!("Failed to allocate {px_w}x{px_h} detail pixmap"))?;
+
+        let sx = px_w as f32 / crop_w;
+        let sy = px_h as f32 / crop_h;
+        let transform =
+            tiny_skia::Transform::from_scale(sx, sy).pre_translate(-crop.min.x, -crop.min.y);
+        resvg::render(tree, transform, &mut pixmap.as_mut());
+
+        let image =
+            ColorImage::from_rgba_premultiplied([px_w as usize, px_h as usize], pixmap.data());
+        return Ok(RasterizedSvg {
+            image,
+            natural_size,
+            actual_scale: sx.min(sy),
+            crop_svg_rect: Some(crop),
+        });
+    }
 
     let clamped_scale = scale.clamp(0.5, 4.0);
     let max_dim = nat_w.max(nat_h);
@@ -776,19 +851,26 @@ fn rasterize_usvg_tree(tree: &usvg::Tree, scale: f32) -> Result<RasterizedSvg, S
     let image = ColorImage::from_rgba_premultiplied([px_w as usize, px_h as usize], pixmap.data());
     Ok(RasterizedSvg {
         image,
-        natural_size: Vec2::new(nat_w, nat_h),
+        natural_size,
+        actual_scale: sx.min(sy),
+        crop_svg_rect: None,
     })
 }
 
 /// Rasterize an SVG string into a premultiplied RGBA `egui::ColorImage` at `scale`.
 pub fn rasterize_svg(svg: &str, scale: f32) -> Result<RasterizedSvg, String> {
     let tree = parse_usvg_tree(svg)?;
-    rasterize_usvg_tree(&tree, scale)
+    rasterize_usvg_tree_region(&tree, scale, None)
 }
 
 fn quantize_scale(scale: f32) -> u16 {
-    let clamped = scale.clamp(1.0, 3.5);
+    let clamped = scale.clamp(1.0, MAX_DETAIL_SCALE);
     ((clamped * 4.0).round() as u16).max(4)
+}
+
+fn base_scale_cap_for_size(natural_size: Vec2) -> f32 {
+    let max_dim = natural_size.x.max(natural_size.y).max(1.0);
+    (MAX_RASTER_DIM as f32 / max_dim).clamp(0.25, 3.5)
 }
 
 #[derive(Clone)]
@@ -798,6 +880,7 @@ struct CachedMermaidAsset {
     natural_size: Vec2,
     texture: Option<TextureHandle>,
     texture_scale_q: u16,
+    actual_scale: f32,
     raster_error: Option<String>,
 }
 
@@ -939,6 +1022,7 @@ impl MermaidRenderCache {
                         natural_size: payload.natural_size,
                         texture,
                         texture_scale_q: res.scale_q,
+                        actual_scale: payload.actual_scale,
                         raster_error,
                     };
                     self.assets.insert(key, Ok(asset.clone()));
@@ -1049,6 +1133,7 @@ impl MermaidRenderCache {
                         code_hash,
                         theme_id: palette.id.clone(),
                         scale_q,
+                        crop_svg_rect: None,
                         source: code.to_owned(),
                         palette: palette.clone(),
                         style: None,
@@ -1564,6 +1649,273 @@ pub enum StandaloneMermaidAction {
     ZoomReset,
 }
 
+#[derive(Clone)]
+struct DetailTile {
+    code_hash: u64,
+    theme_id: String,
+    svg_rect: Rect,
+    actual_scale: f32,
+    texture: TextureHandle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetailTileKey {
+    code_hash: u64,
+    theme_id: String,
+    scale_q: u16,
+    crop_i: [i32; 4],
+}
+
+/// Manages an on-demand, viewport-cropped high-DPI raster tile so large or deeply zoomed
+/// Mermaid diagrams stay razor-sharp at native screen pixel density without huge full-canvas bitmaps.
+#[derive(Default)]
+struct DetailTileController {
+    tile: Option<DetailTile>,
+    in_flight: Option<DetailTileKey>,
+    debounce: Option<(DetailTileKey, Instant)>,
+}
+
+impl DetailTileController {
+    fn clear(&mut self) {
+        self.tile = None;
+        self.in_flight = None;
+        self.debounce = None;
+    }
+
+    fn quantize_rect(r: Rect) -> [i32; 4] {
+        [
+            r.min.x.floor() as i32,
+            r.min.y.floor() as i32,
+            r.max.x.ceil() as i32,
+            r.max.y.ceil() as i32,
+        ]
+    }
+
+    fn handle_result(&mut self, ctx: &egui::Context, tex_prefix: &str, res: RenderJobResult) {
+        let Some(crop_rect) = res.crop_svg_rect else {
+            return;
+        };
+        let finished_key = DetailTileKey {
+            code_hash: res.code_hash,
+            theme_id: res.theme_id.clone(),
+            scale_q: res.scale_q,
+            crop_i: Self::quantize_rect(crop_rect),
+        };
+        if self.in_flight.as_ref() == Some(&finished_key) {
+            self.in_flight = None;
+        }
+        if let Ok(payload) = res.outcome
+            && let Ok(img) = payload.image
+            && let Some(actual_crop) = payload.crop_svg_rect
+        {
+            let ci = Self::quantize_rect(actual_crop);
+            let tex_name = format!(
+                "{}_{:x}_{}_{}_{}_{}_{}_{}",
+                tex_prefix, res.code_hash, res.theme_id, res.scale_q, ci[0], ci[1], ci[2], ci[3]
+            );
+            let texture = ctx.load_texture(tex_name, img, TextureOptions::LINEAR);
+            self.tile = Some(DetailTile {
+                code_hash: res.code_hash,
+                theme_id: res.theme_id,
+                svg_rect: actual_crop,
+                actual_scale: payload.actual_scale,
+                texture,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_and_schedule(
+        &mut self,
+        ctx: &egui::Context,
+        slot: WorkerSlot,
+        reply: &mpsc::Sender<RenderJobResult>,
+        source: &str,
+        code_hash: u64,
+        theme_id: &str,
+        palette: &ThemePalette,
+        style: Option<&MermaidStyleConfig>,
+        nat_size: Vec2,
+        base_actual_scale: f32,
+        canvas_rect: Rect,
+        img_rect: Rect,
+        eff_scale: f32,
+    ) {
+        if self
+            .tile
+            .as_ref()
+            .is_some_and(|t| t.code_hash != code_hash || t.theme_id != theme_id)
+        {
+            self.tile = None;
+        }
+
+        let ppp = ctx.pixels_per_point();
+        let desired_px_scale = (ppp * eff_scale).clamp(1.0, MAX_DETAIL_SCALE);
+        // If the full-diagram base texture already meets native pixel density, no detail tile is needed.
+        if base_actual_scale >= desired_px_scale * 0.92 {
+            self.debounce = None;
+            return;
+        }
+
+        let vis_screen = canvas_rect.intersect(img_rect);
+        if !vis_screen.is_positive() || eff_scale <= 1e-4 {
+            return;
+        }
+
+        let vis_svg = Rect::from_min_max(
+            pos2(
+                ((vis_screen.min.x - img_rect.min.x) / eff_scale).clamp(0.0, nat_size.x),
+                ((vis_screen.min.y - img_rect.min.y) / eff_scale).clamp(0.0, nat_size.y),
+            ),
+            pos2(
+                ((vis_screen.max.x - img_rect.min.x) / eff_scale).clamp(0.0, nat_size.x),
+                ((vis_screen.max.y - img_rect.min.y) / eff_scale).clamp(0.0, nat_size.y),
+            ),
+        );
+        if vis_svg.width() < 1.0 || vis_svg.height() < 1.0 {
+            return;
+        }
+
+        // Fast path: existing detail tile already covers the visible region at crisp density.
+        if let Some(tile) = &self.tile {
+            let covers_vis = tile.svg_rect.min.x <= vis_svg.min.x + 0.75
+                && tile.svg_rect.min.y <= vis_svg.min.y + 0.75
+                && tile.svg_rect.max.x >= vis_svg.max.x - 0.75
+                && tile.svg_rect.max.y >= vis_svg.max.y - 0.75;
+            let sharp_enough = tile.actual_scale >= desired_px_scale * 0.92
+                && tile.actual_scale <= desired_px_scale * 1.8;
+            if covers_vis && sharp_enough {
+                self.debounce = None;
+                return;
+            }
+        }
+
+        // Compute an overscanned crop around the visible SVG area without exceeding MAX_TILE_DIM
+        // so overscan never degrades the visible region's pixel density.
+        let max_svg_span = (MAX_TILE_DIM as f32 / desired_px_scale).max(1.0);
+        let pad_x = (vis_svg.width() * DETAIL_TILE_OVERSCAN)
+            .min(((max_svg_span - vis_svg.width()) * 0.5).max(0.0));
+        let pad_y = (vis_svg.height() * DETAIL_TILE_OVERSCAN)
+            .min(((max_svg_span - vis_svg.height()) * 0.5).max(0.0));
+
+        let crop = Rect::from_min_max(
+            pos2(
+                (vis_svg.min.x - pad_x).floor().clamp(0.0, nat_size.x),
+                (vis_svg.min.y - pad_y).floor().clamp(0.0, nat_size.y),
+            ),
+            pos2(
+                (vis_svg.max.x + pad_x).ceil().clamp(0.0, nat_size.x),
+                (vis_svg.max.y + pad_y).ceil().clamp(0.0, nat_size.y),
+            ),
+        );
+        if crop.width() < 1.0 || crop.height() < 1.0 {
+            return;
+        }
+
+        let scale_q = quantize_scale(desired_px_scale);
+        let key = DetailTileKey {
+            code_hash,
+            theme_id: theme_id.to_owned(),
+            scale_q,
+            crop_i: Self::quantize_rect(crop),
+        };
+        if self.in_flight.as_ref() == Some(&key) {
+            return;
+        }
+
+        let now = Instant::now();
+        let immediate = self.tile.is_none();
+        let should_submit = if immediate {
+            self.debounce = None;
+            true
+        } else {
+            let (entry_key, ready_at) = self
+                .debounce
+                .get_or_insert_with(|| (key.clone(), now + DETAIL_TILE_DEBOUNCE));
+            if *entry_key != key {
+                *entry_key = key.clone();
+                *ready_at = now + DETAIL_TILE_DEBOUNCE;
+            }
+            if now >= *ready_at {
+                self.debounce = None;
+                true
+            } else {
+                ctx.request_repaint_after(ready_at.saturating_duration_since(now));
+                false
+            }
+        };
+
+        if should_submit {
+            self.in_flight = Some(key);
+            MermaidWorker::global().submit(
+                slot,
+                RenderJob {
+                    code_hash,
+                    theme_id: theme_id.to_owned(),
+                    scale_q,
+                    crop_svg_rect: Some(crop),
+                    source: source.to_owned(),
+                    palette: palette.clone(),
+                    style: style.cloned(),
+                    ctx: ctx.clone(),
+                    reply: reply.clone(),
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_diagram(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: Rect,
+        img_rect: Rect,
+        base_tex: egui::TextureId,
+        base_actual_scale: f32,
+        code_hash: u64,
+        theme_id: &str,
+        eff_scale: f32,
+        pan: Vec2,
+        bg_color: Color32,
+        border_color: Color32,
+    ) {
+        let uv_full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        if let Some(tile) = &self.tile
+            && tile.code_hash == code_hash
+            && tile.theme_id == theme_id
+            && tile.actual_scale > base_actual_scale * 1.05
+        {
+            let tile_screen_rect = Rect::from_min_max(
+                img_rect.min + tile.svg_rect.min.to_vec2() * eff_scale,
+                img_rect.min + tile.svg_rect.max.to_vec2() * eff_scale,
+            );
+            let vis_screen = canvas_rect.intersect(img_rect);
+            let covers_visible = tile_screen_rect.min.x <= vis_screen.min.x + 1.0
+                && tile_screen_rect.min.y <= vis_screen.min.y + 1.0
+                && tile_screen_rect.max.x >= vis_screen.max.x - 1.0
+                && tile_screen_rect.max.y >= vis_screen.max.y - 1.0;
+
+            if covers_visible {
+                painter.image(tile.texture.id(), tile_screen_rect, uv_full, Color32::WHITE);
+                return;
+            }
+
+            // Mid-pan transition: draw full base fallback, then cleanly paint sharp detail tile over its region.
+            painter.image(base_tex, img_rect, uv_full, Color32::WHITE);
+            let tile_clip = tile_screen_rect.intersect(canvas_rect);
+            if tile_clip.is_positive() {
+                let sub_painter = painter.with_clip_rect(tile_clip);
+                sub_painter.rect_filled(tile_clip, CornerRadius::ZERO, bg_color);
+                paint_dot_grid(&sub_painter, canvas_rect, pan, eff_scale, border_color);
+                sub_painter.image(tile.texture.id(), tile_screen_rect, uv_full, Color32::WHITE);
+            }
+            return;
+        }
+
+        painter.image(base_tex, img_rect, uv_full, Color32::WHITE);
+    }
+}
+
 /// Interactive preview cache & pan/zoom canvas for standalone `.mmd` / `.mermaid` files.
 ///
 /// Live edits and zoom re-rasterization run asynchronously off the UI thread with
@@ -1579,6 +1931,7 @@ pub struct StandaloneMermaidPreview {
     last_valid: Option<CachedMermaidAsset>,
     last_error: Option<MermaidError>,
     canvas: MermaidCanvasState,
+    detail: DetailTileController,
     status_text: Option<String>,
 }
 
@@ -1606,6 +1959,7 @@ impl Default for StandaloneMermaidPreview {
             last_valid: None,
             last_error: None,
             canvas: MermaidCanvasState::default(),
+            detail: DetailTileController::default(),
             status_text: None,
         }
     }
@@ -1628,6 +1982,7 @@ impl StandaloneMermaidPreview {
         self.last_valid = None;
         self.last_error = None;
         self.canvas = MermaidCanvasState::default();
+        self.detail.clear();
         self.status_text = None;
     }
 
@@ -1673,6 +2028,7 @@ impl StandaloneMermaidPreview {
                     natural_size: compiled.natural_size,
                     texture: None,
                     texture_scale_q: 0,
+                    actual_scale: 0.0,
                     raster_error: None,
                 });
                 self.last_error = None;
@@ -1691,6 +2047,11 @@ impl StandaloneMermaidPreview {
 
     fn poll_completed(&mut self, ctx: &egui::Context) {
         while let Ok(res) = self.rx.try_recv() {
+            if res.slot == WorkerSlot::StandaloneDetail(self.owner_id) {
+                self.detail
+                    .handle_result(ctx, "mermaid_standalone_detail", res);
+                continue;
+            }
             if res.slot != WorkerSlot::Standalone(self.owner_id) {
                 continue;
             }
@@ -1728,6 +2089,7 @@ impl StandaloneMermaidPreview {
                         natural_size: payload.natural_size,
                         texture,
                         texture_scale_q: res.scale_q,
+                        actual_scale: payload.actual_scale,
                         raster_error,
                     });
                     self.last_error = None;
@@ -1832,6 +2194,7 @@ impl StandaloneMermaidPreview {
                     code_hash,
                     theme_id: style_key,
                     scale_q: target_scale_q,
+                    crop_svg_rect: None,
                     source: source.to_owned(),
                     palette: palette.clone(),
                     style: Some(style.clone()),
@@ -1859,7 +2222,11 @@ impl StandaloneMermaidPreview {
 
         let ppp = ui.ctx().pixels_per_point();
         let eff_scale = self.canvas.canvas_zoom * zoom.factor;
-        let target_scale_q = quantize_scale((ppp * eff_scale).clamp(1.0, 3.5));
+        let base_cap = self
+            .last_valid
+            .as_ref()
+            .map_or(3.5, |a| base_scale_cap_for_size(a.natural_size));
+        let target_scale_q = quantize_scale((ppp * eff_scale).min(base_cap).clamp(1.0, 3.5));
         self.schedule_async_render(ui.ctx(), source, revision, palette, style, target_scale_q);
 
         // Diagnostic error banner with Jump-to-line button (keeps last valid diagram visible below).
@@ -1983,6 +2350,9 @@ impl StandaloneMermaidPreview {
         let hud_svg = Arc::clone(&asset.svg);
         let hud_kind = asset.diagram_kind;
         let tex_id = asset.texture.as_ref().map(TextureHandle::id);
+        let base_actual_scale = asset.actual_scale;
+        let code_hash = hash_str(source);
+        let style_key = style.cache_key(&palette.id);
 
         let avail = ui.available_size().max(Vec2::new(100.0, 100.0));
         let (canvas_rect, canvas_resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
@@ -2031,26 +2401,54 @@ impl StandaloneMermaidPreview {
         }
 
         let eff_scale = self.canvas.canvas_zoom * zoom.factor;
-        // Paint canvas background, dot grid, and diagram texture
+        let draw_size = nat_size * eff_scale;
+        let img_rect = Rect::from_center_size(canvas_rect.center() + self.canvas.pan, draw_size);
+
+        if tex_id.is_some() {
+            self.detail.update_and_schedule(
+                ui.ctx(),
+                WorkerSlot::StandaloneDetail(self.owner_id),
+                &self.tx,
+                source,
+                code_hash,
+                &style_key,
+                palette,
+                Some(style),
+                nat_size,
+                base_actual_scale,
+                canvas_rect,
+                img_rect,
+                eff_scale,
+            );
+        }
+
+        // Paint canvas background, dot grid, and diagram texture (with crisp viewport detail tile when zoomed)
         {
             let painter = ui.painter_at(canvas_rect);
-            painter.rect_filled(canvas_rect, CornerRadius::ZERO, palette.preview.bg.to_color32());
+            let bg_color = palette.preview.bg.to_color32();
+            let border_color = palette.ui.border.to_color32();
+            painter.rect_filled(canvas_rect, CornerRadius::ZERO, bg_color);
             paint_dot_grid(
                 &painter,
                 canvas_rect,
                 self.canvas.pan,
                 eff_scale,
-                palette.ui.border.to_color32(),
+                border_color,
             );
 
             if let Some(tid) = tex_id {
-                let draw_size = nat_size * eff_scale;
-                let img_rect = Rect::from_center_size(canvas_rect.center() + self.canvas.pan, draw_size);
-                painter.image(
-                    tid,
+                self.detail.paint_diagram(
+                    &painter,
+                    canvas_rect,
                     img_rect,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
+                    tid,
+                    base_actual_scale,
+                    code_hash,
+                    &style_key,
+                    eff_scale,
+                    self.canvas.pan,
+                    bg_color,
+                    border_color,
                 );
             }
         }
@@ -2272,6 +2670,7 @@ pub struct ExpandedMermaidModal {
     asset: Option<CachedMermaidAsset>,
     error: Option<MermaidError>,
     canvas: MermaidCanvasState,
+    detail: DetailTileController,
 }
 
 impl std::fmt::Debug for ExpandedMermaidModal {
@@ -2298,11 +2697,16 @@ impl ExpandedMermaidModal {
             asset: None,
             error: None,
             canvas: MermaidCanvasState::default(),
+            detail: DetailTileController::default(),
         }
     }
 
     fn poll_completed(&mut self, ctx: &egui::Context) {
         while let Ok(res) = self.rx.try_recv() {
+            if res.slot == WorkerSlot::ModalDetail(self.owner_id) {
+                self.detail.handle_result(ctx, "mermaid_modal_detail", res);
+                continue;
+            }
             if res.slot != WorkerSlot::Modal(self.owner_id) {
                 continue;
             }
@@ -2331,6 +2735,7 @@ impl ExpandedMermaidModal {
                         natural_size: payload.natural_size,
                         texture,
                         texture_scale_q: res.scale_q,
+                        actual_scale: payload.actual_scale,
                         raster_error,
                     });
                     self.error = None;
@@ -2357,7 +2762,11 @@ impl ExpandedMermaidModal {
             .map(|s| s.cache_key(&palette.id))
             .unwrap_or_else(|| palette.id.clone());
         let ppp = ctx.pixels_per_point();
-        let target_q = quantize_scale((ppp * self.canvas.canvas_zoom).clamp(1.0, 3.5));
+        let base_cap = self
+            .asset
+            .as_ref()
+            .map_or(3.5, |a| base_scale_cap_for_size(a.natural_size));
+        let target_q = quantize_scale((ppp * self.canvas.canvas_zoom).min(base_cap).clamp(1.0, 3.5));
         let theme_changed = self.theme_id != style_key;
         let needs_work = theme_changed
             || (self.asset.is_none() && self.error.is_none())
@@ -2401,8 +2810,9 @@ impl ExpandedMermaidModal {
                         WorkerSlot::Modal(self.owner_id),
                         RenderJob {
                             code_hash,
-                            theme_id: style_key,
+                            theme_id: style_key.clone(),
                             scale_q: target_q,
+                            crop_svg_rect: None,
                             source: self.code.clone(),
                             palette: palette.clone(),
                             style: style.cloned(),
@@ -2495,6 +2905,7 @@ impl ExpandedMermaidModal {
 
                 let nat_size = asset.natural_size;
                 let tex_id = asset.texture.as_ref().map(TextureHandle::id);
+                let base_actual_scale = asset.actual_scale;
 
                 let canvas_avail = ui.available_size().max(Vec2::new(200.0, 160.0));
                 let (canvas_rect, canvas_resp) =
@@ -2528,31 +2939,48 @@ impl ExpandedMermaidModal {
                     self.canvas.fit_to_rect(canvas_rect, nat_size, 1.0);
                 }
 
+                let eff_scale = self.canvas.canvas_zoom;
+                let draw_size = nat_size * eff_scale;
+                let img_rect =
+                    Rect::from_center_size(canvas_rect.center() + self.canvas.pan, draw_size);
+
+                if tex_id.is_some() {
+                    self.detail.update_and_schedule(
+                        ui.ctx(),
+                        WorkerSlot::ModalDetail(self.owner_id),
+                        &self.tx,
+                        &self.code,
+                        code_hash,
+                        &style_key,
+                        palette,
+                        style,
+                        nat_size,
+                        base_actual_scale,
+                        canvas_rect,
+                        img_rect,
+                        eff_scale,
+                    );
+                }
+
                 {
                     let painter = ui.painter_at(canvas_rect);
-                    painter.rect_filled(
-                        canvas_rect,
-                        CornerRadius::same(6),
-                        palette.preview.bg.to_color32(),
-                    );
-                    paint_dot_grid(
-                        &painter,
-                        canvas_rect,
-                        self.canvas.pan,
-                        self.canvas.canvas_zoom,
-                        palette.ui.border.to_color32(),
-                    );
+                    let bg_color = palette.preview.bg.to_color32();
+                    let border_color = palette.ui.border.to_color32();
+                    painter.rect_filled(canvas_rect, CornerRadius::same(6), bg_color);
+                    paint_dot_grid(&painter, canvas_rect, self.canvas.pan, eff_scale, border_color);
                     if let Some(tid) = tex_id {
-                        let draw_size = nat_size * self.canvas.canvas_zoom;
-                        let img_rect = Rect::from_center_size(
-                            canvas_rect.center() + self.canvas.pan,
-                            draw_size,
-                        );
-                        painter.image(
-                            tid,
+                        self.detail.paint_diagram(
+                            &painter,
+                            canvas_rect,
                             img_rect,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
+                            tid,
+                            base_actual_scale,
+                            code_hash,
+                            &style_key,
+                            eff_scale,
+                            self.canvas.pan,
+                            bg_color,
+                            border_color,
                         );
                     }
                 }
@@ -3125,5 +3553,35 @@ mod tests {
             "CJK flowchart rasterization regressed to {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn viewport_cropped_raster_stays_sharp_on_oversized_svg_and_aligns_coordinates() {
+        // Oversized 8000x2000 SVG with a distinct red box at (5000..5200, 400..600)
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8000" height="2000" viewBox="0 0 8000 2000">
+            <rect x="0" y="0" width="8000" height="2000" fill="#ffffff"/>
+            <rect x="5000" y="400" width="200" height="200" fill="#ff0000"/>
+        </svg>"##;
+        let tree = parse_usvg_tree(svg).expect("parse oversized svg");
+
+        // Full-diagram base raster gets capped at MAX_RASTER_DIM (4096 / 8000 = 0.512x)
+        let base = rasterize_usvg_tree_region(&tree, 2.5, None).expect("base raster");
+        assert!(base.actual_scale < 0.6, "expected base scale to be capped");
+        assert_eq!(base.image.width() as u32, MAX_RASTER_DIM);
+
+        // Viewport-cropped detail tile over (4900..5300, 300..700) renders at full 2.5x!
+        let crop = Rect::from_min_max(pos2(4900.0, 300.0), pos2(5300.0, 700.0));
+        let detail = rasterize_usvg_tree_region(&tree, 2.5, Some(crop)).expect("detail raster");
+        assert!((detail.actual_scale - 2.5).abs() < 0.05);
+        assert_eq!(detail.image.width(), 1000);
+        assert_eq!(detail.image.height(), 1000);
+
+        // Verify coordinate alignment:
+        // Corner (0,0) of tile corresponds to SVG (4900, 300) -> white
+        let corner = detail.image[(10, 10)];
+        assert_eq!((corner.r(), corner.g(), corner.b()), (255, 255, 255));
+        // Center (500,500) of tile corresponds to SVG (5100, 500) -> red
+        let center = detail.image[(500, 500)];
+        assert_eq!((center.r(), center.g(), center.b()), (255, 0, 0));
     }
 }
