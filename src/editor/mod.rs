@@ -23,7 +23,7 @@ use crate::editor::diff::{
 use crate::editor::rect_select::{
     RectSelection, backspace_rect, char_index_to_grid, delete_forward_rect, extract_rect_text,
     grid_to_char_index, measure_mono_char_width, move_rect_head, paint_rect_selection,
-    replace_rect_text, screen_pos_to_grid,
+    replace_rect_text, resolve_row_spans, screen_pos_to_grid,
 };
 use crate::editor::undo::{
     DiffBuffer, EditKind, TextPatch, UndoStack, classify_interactive_patches,
@@ -217,6 +217,14 @@ impl EditorState {
         self.rect_selection
     }
 
+    fn cached_galley_for(&self, text: &str) -> Option<Arc<egui::Galley>> {
+        self.cached_layout_job
+            .as_ref()
+            .and_then(|c| c.galley.as_ref())
+            .map(|g| Arc::clone(&g.galley))
+            .filter(|g| g.text() == text)
+    }
+
     /// Synchronize the last-saved document baseline used for visual diff highlighting
     /// (green = added, amber = modified, red = deleted). `O(1)` when `generation` is unchanged.
     pub fn sync_diff_baseline(&mut self, saved_content: &str, generation: u64) {
@@ -354,7 +362,9 @@ impl EditorState {
 
     pub fn copy_selection(&self, ctx: &egui::Context, text: &str) -> bool {
         if let Some(rect_sel) = self.rect_selection.filter(|r| !r.is_zero_width()) {
-            ctx.copy_text(extract_rect_text(text, rect_sel));
+            let galley = self.cached_galley_for(text);
+            let spans = resolve_row_spans(text, galley.as_deref());
+            ctx.copy_text(extract_rect_text(text, &spans, rect_sel));
             return true;
         }
         let (start_char, end_char) = self.active_char_range(text);
@@ -369,9 +379,12 @@ impl EditorState {
 
     pub fn cut_selection(&mut self, ctx: &egui::Context, text: &mut String) -> bool {
         if let Some(rect_sel) = self.rect_selection.filter(|r| !r.is_zero_width()) {
-            ctx.copy_text(extract_rect_text(text, rect_sel));
+            let galley = self.cached_galley_for(text);
+            let spans = resolve_row_spans(text, galley.as_deref());
+            ctx.copy_text(extract_rect_text(text, &spans, rect_sel));
             let before_cursor = self.current_cursor_pair(text);
-            let (patches, new_sel, new_cursor) = replace_rect_text(text, rect_sel, "", false);
+            let (patches, new_sel, new_cursor) =
+                replace_rect_text(text, &spans, rect_sel, "", false);
             self.rect_selection = new_sel.is_meaningful().then_some(new_sel);
             self.cursor_char = new_cursor;
             self.selection_range = None;
@@ -416,8 +429,11 @@ impl EditorState {
 
     pub fn delete_selection(&mut self, ctx: &egui::Context, text: &mut String) -> bool {
         if let Some(rect_sel) = self.rect_selection.filter(|r| !r.is_zero_width()) {
+            let galley = self.cached_galley_for(text);
+            let spans = resolve_row_spans(text, galley.as_deref());
             let before_cursor = self.current_cursor_pair(text);
-            let (patches, new_sel, new_cursor) = replace_rect_text(text, rect_sel, "", false);
+            let (patches, new_sel, new_cursor) =
+                replace_rect_text(text, &spans, rect_sel, "", false);
             self.rect_selection = new_sel.is_meaningful().then_some(new_sel);
             self.cursor_char = new_cursor;
             self.selection_range = None;
@@ -666,8 +682,12 @@ impl EditorState {
         let (mut line_count, mut max_chars) = self.resolve_text_meta(text, text_hash);
         let base_font_size = zoom.scaled(14.5).round().max(8.0);
         let rect_char_width = measure_mono_char_width(ui, base_font_size);
+        let cached_galley = self.cached_galley_for(text);
+        let visual_row_count = cached_galley
+            .as_ref()
+            .map_or(line_count, |g| g.rows.len().max(1));
         if let Some(sel) = self.rect_selection {
-            self.rect_selection = Some(sel.clamped_to_line_count(line_count));
+            self.rect_selection = Some(sel.clamped_to_row_count(visual_row_count));
         }
 
         let popup_layer = popup::popup_layer_id(popup_id);
@@ -710,16 +730,16 @@ impl EditorState {
             });
             if !rect_arrow_keys.is_empty() {
                 let mut sel = self.rect_selection.unwrap_or_else(|| {
-                    let g = char_index_to_grid(text, self.cursor_char);
+                    let g = char_index_to_grid(text, cached_galley.as_deref(), self.cursor_char);
                     RectSelection::new(g, g)
                 });
                 for key in rect_arrow_keys {
-                    sel = move_rect_head(text, sel, key);
+                    sel = move_rect_head(visual_row_count, sel, key);
                 }
                 self.rect_selection = Some(sel);
                 self.selection_range = None;
                 self.popup_open = false;
-                let new_cursor = grid_to_char_index(text, sel.head);
+                let new_cursor = grid_to_char_index(text, cached_galley.as_deref(), sel.head);
                 self.cursor_char = new_cursor;
                 self.pending_cursor = Some((new_cursor, new_cursor));
                 ui.ctx().request_repaint();
@@ -742,13 +762,9 @@ impl EditorState {
             && pointer_in_editor_rect
             && !ctx_menu_open
         {
-            if let (Some(pos), Some(galley_pos), Some(galley)) = (
-                pointer_pos,
-                self.last_galley_pos,
-                self.cached_layout_job
-                    .as_ref()
-                    .and_then(|c| c.galley.as_ref().map(|g| &g.galley)),
-            ) {
+            if let (Some(pos), Some(galley_pos), Some(galley)) =
+                (pointer_pos, self.last_galley_pos, cached_galley.as_deref())
+            {
                 let grid = screen_pos_to_grid(galley, galley_pos, pos, rect_char_width);
                 let anchor = if shift_held {
                     self.rect_selection.map_or(grid, |r| r.anchor)
@@ -760,32 +776,30 @@ impl EditorState {
                 self.rect_selection = Some(sel);
                 self.selection_range = None;
                 self.popup_open = false;
-                let new_cursor = grid_to_char_index(text, grid);
+                let new_cursor = grid_to_char_index(text, Some(galley), grid);
                 self.cursor_char = new_cursor;
                 self.pending_cursor = Some((new_cursor, new_cursor));
                 self.pending_focus = true;
                 ui.ctx().request_repaint();
             }
         } else if self.rect_drag_active {
-            if primary_down {
-                if let (Some(pos), Some(galley_pos), Some(galley), Some(prev)) = (
-                    ui.ctx().pointer_latest_pos().or(pointer_pos),
-                    self.last_galley_pos,
-                    self.cached_layout_job
-                        .as_ref()
-                        .and_then(|c| c.galley.as_ref().map(|g| &g.galley)),
-                    self.rect_selection,
-                ) {
-                    let head = screen_pos_to_grid(galley, galley_pos, pos, rect_char_width);
-                    let sel = RectSelection::new(prev.anchor, head);
-                    if sel != prev {
-                        self.rect_selection = Some(sel);
-                        let new_cursor = grid_to_char_index(text, head);
-                        self.cursor_char = new_cursor;
-                        self.pending_cursor = Some((new_cursor, new_cursor));
-                        ui.ctx().request_repaint();
-                    }
+            if let (Some(pos), Some(galley_pos), Some(galley), Some(prev)) = (
+                ui.ctx().pointer_latest_pos().or(pointer_pos),
+                self.last_galley_pos,
+                cached_galley.as_deref(),
+                self.rect_selection,
+            ) {
+                let head = screen_pos_to_grid(galley, galley_pos, pos, rect_char_width);
+                let sel = RectSelection::new(prev.anchor, head);
+                if sel != prev {
+                    self.rect_selection = Some(sel);
+                    let new_cursor = grid_to_char_index(text, Some(galley), head);
+                    self.cursor_char = new_cursor;
+                    self.pending_cursor = Some((new_cursor, new_cursor));
+                    ui.ctx().request_repaint();
                 }
+            }
+            if primary_down {
                 self.selection_range = None;
                 self.pending_focus = true;
             } else {
@@ -911,18 +925,25 @@ impl EditorState {
                 if !keep_rect {
                     break;
                 }
+                let active_galley = if rect_mutated {
+                    None
+                } else {
+                    cached_galley.as_deref()
+                };
                 match action {
                     RectInputAction::Copy => {
                         if !active_rect.is_zero_width() {
-                            ui.ctx().copy_text(extract_rect_text(text, active_rect));
+                            let spans = resolve_row_spans(text, active_galley);
+                            ui.ctx().copy_text(extract_rect_text(text, &spans, active_rect));
                         }
                     }
                     RectInputAction::Cut => {
                         if !active_rect.is_zero_width() {
-                            ui.ctx().copy_text(extract_rect_text(text, active_rect));
+                            let spans = resolve_row_spans(text, active_galley);
+                            ui.ctx().copy_text(extract_rect_text(text, &spans, active_rect));
                             let before_cursor = self.current_cursor_pair(text);
                             let (patches, new_sel, new_cursor) =
-                                replace_rect_text(text, active_rect, "", false);
+                                replace_rect_text(text, &spans, active_rect, "", false);
                             active_rect = new_sel;
                             keep_rect = new_sel.is_meaningful();
                             self.cursor_char = new_cursor;
@@ -940,9 +961,10 @@ impl EditorState {
                         }
                     }
                     RectInputAction::Paste(pasted) => {
+                        let spans = resolve_row_spans(text, active_galley);
                         let before_cursor = self.current_cursor_pair(text);
                         let (patches, new_sel, new_cursor) =
-                            replace_rect_text(text, active_rect, &pasted, true);
+                            replace_rect_text(text, &spans, active_rect, &pasted, true);
                         active_rect = new_sel;
                         keep_rect = new_sel.is_meaningful();
                         self.cursor_char = new_cursor;
@@ -959,9 +981,10 @@ impl EditorState {
                         }
                     }
                     RectInputAction::Insert(inserted) => {
+                        let spans = resolve_row_spans(text, active_galley);
                         let before_cursor = self.current_cursor_pair(text);
                         let (patches, new_sel, new_cursor) =
-                            replace_rect_text(text, active_rect, &inserted, true);
+                            replace_rect_text(text, &spans, active_rect, &inserted, true);
                         active_rect = new_sel;
                         keep_rect = new_sel.is_meaningful();
                         self.cursor_char = new_cursor;
@@ -978,8 +1001,10 @@ impl EditorState {
                         }
                     }
                     RectInputAction::Backspace => {
+                        let spans = resolve_row_spans(text, active_galley);
                         let before_cursor = self.current_cursor_pair(text);
-                        let (patches, new_sel, new_cursor) = backspace_rect(text, active_rect);
+                        let (patches, new_sel, new_cursor) =
+                            backspace_rect(text, &spans, active_rect);
                         active_rect = new_sel;
                         keep_rect = new_sel.is_meaningful();
                         self.cursor_char = new_cursor;
@@ -996,9 +1021,10 @@ impl EditorState {
                         }
                     }
                     RectInputAction::Delete => {
+                        let spans = resolve_row_spans(text, active_galley);
                         let before_cursor = self.current_cursor_pair(text);
                         let (patches, new_sel, new_cursor) =
-                            delete_forward_rect(text, active_rect);
+                            delete_forward_rect(text, &spans, active_rect);
                         active_rect = new_sel;
                         keep_rect = new_sel.is_meaningful();
                         self.cursor_char = new_cursor;
@@ -1420,7 +1446,8 @@ impl EditorState {
         // Update cursor & selection from TextEditOutput, restoring selection if right-click clobbered it.
         let prev_cursor = self.cursor_char;
         if let Some(rect_sel) = self.rect_selection {
-            self.cursor_char = grid_to_char_index(text, rect_sel.head).min(max_chars);
+            self.cursor_char =
+                grid_to_char_index(text, Some(&te_output.galley), rect_sel.head).min(max_chars);
             self.selection_range = None;
             if secondary_only_input || self.context_menu_open {
                 ui.memory_mut(|mem| mem.request_focus(editor_id));
@@ -3852,10 +3879,11 @@ mod tests {
         out4.textures_delta.clear();
         assert!(!ed.rect_drag_active);
         let sel = ed.rect_selection().expect("rect selection retained");
-        assert_eq!(sel.line_range(), (0, 2));
+        assert_eq!(sel.row_range(), (0, 2));
         assert_eq!(sel.col_range(), (1, 4));
         assert!(ed.has_selection());
-        assert_eq!(extract_rect_text(&text, sel), "bcd\n234\nVWX");
+        let spans = resolve_row_spans(&text, Some(&galley));
+        assert_eq!(extract_rect_text(&text, &spans, sel), "bcd\n234\nVWX");
 
         // Frame 5: Right-click preserves rectangular selection.
         let mut out5 = ctx.run_ui(
@@ -4001,7 +4029,7 @@ mod tests {
         );
         out2.textures_delta.clear();
         let sel = ed.rect_selection().expect("alt+shift+down created rect sel");
-        assert_eq!(sel.line_range(), (0, 2));
+        assert_eq!(sel.row_range(), (0, 2));
         assert_eq!(sel.col_range(), (0, 0));
 
         // Frame 3: Type "- " into all 3 lines simultaneously.
@@ -4102,5 +4130,141 @@ mod tests {
         assert_eq!(text, "alpha\nbeta\ngamma");
         assert!(ed.redo(&ctx, &mut text));
         assert_eq!(text, "- alpha\n- beta\n- gamma");
+    }
+
+    #[test]
+    fn editor_alt_drag_on_soft_wrapped_lines_selects_true_visual_rectangle() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = "- **Drag & Drop**: Drop `.md` / text files anywhere to open them, or drop images into the editor.\n- **Slash Commands**: Type `/` at the start of a line to insert headings, tables, or code blocks.".to_owned();
+        // Narrow viewport so each logical line wraps across multiple visual rows.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 600.0));
+
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out1.textures_delta.clear();
+
+        let galley_pos = ed.last_galley_pos.expect("galley_pos cached");
+        let galley = ed.cached_galley_for(&text).expect("galley cached");
+        assert!(
+            galley.rows.len() >= 4,
+            "expected wrapped visual rows, got {}",
+            galley.rows.len()
+        );
+
+        let r0 = &galley.rows[0];
+        let r2 = &galley.rows[2];
+        let start_pos = pos2(
+            galley_pos.x + r0.pos.x + r0.glyphs[4].pos.x + 0.5,
+            galley_pos.y + r0.pos.y + r0.size.y * 0.5,
+        );
+        let end_pos = pos2(
+            galley_pos.x + r2.pos.x + r2.glyphs[10].pos.x + 0.5,
+            galley_pos.y + r2.pos.y + r2.size.y * 0.5,
+        );
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    Event::ModifiersChanged(alt),
+                    Event::PointerMoved(start_pos),
+                    Event::PointerButton {
+                        pos: start_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: alt,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out2.textures_delta.clear();
+
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    Event::PointerMoved(end_pos),
+                    Event::PointerButton {
+                        pos: end_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: alt,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Markdown,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out3.textures_delta.clear();
+
+        let sel = ed.rect_selection().expect("wrapped rect selection active");
+        // Must stay a narrow 6-column vertical box across visual rows 0..=2,
+        // NOT expand into logical-line columns 50+ across wrapped rows.
+        assert_eq!(sel.row_range(), (0, 2));
+        assert_eq!(sel.col_range(), (4, 10));
+
+        let spans = resolve_row_spans(&text, Some(&galley));
+        let extracted = extract_rect_text(&text, &spans, sel);
+        let extracted_lines: Vec<&str> = extracted.split('\n').collect();
+        assert_eq!(extracted_lines.len(), 3);
+        for line in &extracted_lines {
+            assert!(line.chars().count() <= 6, "unexpected wide slice: {line:?}");
+        }
     }
 }
