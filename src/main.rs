@@ -17,6 +17,11 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    if mymd::updater::maybe_run_update_helper() {
+        return Ok(());
+    }
+
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
     let startup_cfg = mymd::config::load_config();
     let (startup_locales, locale_warnings) = mymd::i18n::LocaleRegistry::load_default();

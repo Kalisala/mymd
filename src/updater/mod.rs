@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{AppConfig, PendingUpdateRecord};
 
@@ -727,19 +727,19 @@ fn install_error_marker_path() -> PathBuf {
     update_temp_dir().join("install_error.json")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct InstallErrorMarker {
     exit_code: i32,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
-fn read_and_clear_install_error() -> Option<i32> {
+fn read_and_clear_install_error() -> Option<InstallErrorMarker> {
     let path = install_error_marker_path();
     let raw = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
     let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    serde_json::from_str::<InstallErrorMarker>(trimmed)
-        .ok()
-        .map(|m| m.exit_code)
+    serde_json::from_str::<InstallErrorMarker>(trimmed).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -757,7 +757,7 @@ enum PendingUpdateOutcome {
 fn evaluate_pending_update(
     pending: &PendingUpdateRecord,
     running_version: &str,
-    installer_exit_code: Option<i32>,
+    installer_error: Option<InstallErrorMarker>,
 ) -> PendingUpdateOutcome {
     if is_newer_version(&pending.from_version, running_version) {
         PendingUpdateOutcome::Succeeded {
@@ -766,13 +766,41 @@ fn evaluate_pending_update(
             notes: pending.notes.clone(),
         }
     } else {
-        let message = match installer_exit_code {
-            Some(1602) => format!(
+        let message = match installer_error {
+            Some(InstallErrorMarker {
+                exit_code: 1602, ..
+            }) => format!(
                 "Update to v{} was cancelled before completing.",
                 pending.to_version
             ),
-            Some(code) => format!(
-                "Update to v{} failed (Windows Installer exit code {code}).",
+            Some(InstallErrorMarker {
+                exit_code: 1618, ..
+            }) => format!(
+                "Update to v{} could not start because another Windows Installer is currently running (exit code 1618).",
+                pending.to_version
+            ),
+            Some(InstallErrorMarker {
+                exit_code: 1619, ..
+            }) => format!(
+                "Update to v{} failed because Windows Installer could not open the MSI package (exit code 1619).",
+                pending.to_version
+            ),
+            Some(InstallErrorMarker {
+                exit_code: 1625, ..
+            }) => format!(
+                "Update to v{} was blocked by system policy (exit code 1625).",
+                pending.to_version
+            ),
+            Some(InstallErrorMarker {
+                detail: Some(detail),
+                ..
+            }) if !detail.trim().is_empty() => format!(
+                "Update to v{} failed: {}",
+                pending.to_version,
+                detail.trim()
+            ),
+            Some(InstallErrorMarker { exit_code, .. }) => format!(
+                "Update to v{} failed (Windows Installer exit code {exit_code}).",
                 pending.to_version
             ),
             None => format!(
@@ -878,7 +906,8 @@ fn download_and_verify_msi(
     Ok(final_path)
 }
 
-/// Remove stale downloaded `.msi` and `.part` files older than 1 day from `%TEMP%\mymd-update`.
+/// Remove finished helper copies immediately and prune stale temp update files older than 1 day
+/// from `%TEMP%\mymd-update`.
 fn cleanup_stale_update_files() {
     let dir = update_temp_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -890,10 +919,15 @@ fn cleanup_stale_update_files() {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .map_or(true, |modified| modified < cutoff);
+        let is_old_helper = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("mymd-updater-helper-") && n.ends_with(".exe"));
+        let is_stale = is_old_helper
+            || entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map_or(true, |modified| modified < cutoff);
         if is_stale {
             let _ = std::fs::remove_file(path);
         }
@@ -914,73 +948,257 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Launch the downloaded MSI via a detached Windows helper that waits for this `mymd.exe`
-/// process to exit, runs `msiexec /i <msi> /qb` (handling UAC + WiX `<MajorUpgrade>`),
-/// relaunches `mymd.exe` on success, and removes the temporary `.msi`.
+/// Strip Windows verbatim `\\?\` prefix so external tools like `msiexec.exe` accept the path.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{stripped}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Resolve the `mymd.exe` path to relaunch after MSI installation finishes.
+fn resolve_relaunch_exe(preferred: &Path) -> Option<PathBuf> {
+    if preferred.is_file() {
+        return Some(preferred.to_path_buf());
+    }
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let candidate = PathBuf::from(base).join("MyMD").join("mymd.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+const UPDATE_HELPER_FLAG: &str = "--apply-update-helper";
+
+/// Launch the downloaded MSI via a pure-Rust detached self-helper copied into `%TEMP%\mymd-update`.
+///
+/// Using a native copy of `mymd.exe` instead of `powershell.exe` avoids:
+/// - Windows PowerShell 5.1 `Start-Process -ArgumentList` breaking on spaces in usernames/`%TEMP%`
+/// - Windows PowerShell 5.1 UTF-8 BOM issues on `install_error.json`
+/// - Antivirus / Defender / AppLocker blocking hidden inline `powershell.exe -Command`
+/// - Folder locks caused by inheriting `C:\Program Files\MyMD` as the helper's working directory
 #[cfg(windows)]
 pub fn launch_msi_installer(msi_path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
+    let msi_path = strip_verbatim_prefix(msi_path);
     if !msi_path.is_file() {
         return Err("Downloaded installer file is no longer available.".to_owned());
     }
 
-    let current_exe = std::env::current_exe()
-        .map_err(|err| format!("Unable to locate current executable: {err}"))?;
-    let current_pid = std::process::id().to_string();
+    let current_exe = strip_verbatim_prefix(
+        &std::env::current_exe()
+            .map_err(|err| format!("Unable to locate current executable: {err}"))?,
+    );
+    let current_pid = std::process::id();
+
+    let temp_dir = update_temp_dir();
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|err| format!("Failed to prepare temp update folder: {err}"))?;
+
     let error_marker = install_error_marker_path();
     let _ = std::fs::remove_file(&error_marker);
 
-    // Pass paths and PID via environment variables to avoid any shell-escaping pitfalls.
-    // On failure (non-zero msiexec exit code), record the exit code and relaunch MyMD so the
-    // user gets a clear red failure indicator rather than silent exit.
-    let script = concat!(
-        "$pidVal = [int]$env:MYMD_UPDATE_PID; ",
-        "$msi = $env:MYMD_UPDATE_MSI; ",
-        "$exe = $env:MYMD_UPDATE_EXE; ",
-        "$errFile = $env:MYMD_UPDATE_ERR_FILE; ",
-        "try { Wait-Process -Id $pidVal -Timeout 30 -ErrorAction SilentlyContinue } catch {} ",
-        "$code = -1; ",
-        "try { ",
-        "  $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msi, '/qb') -Wait -PassThru; ",
-        "  if ($proc) { $code = [int]$proc.ExitCode } ",
-        "} catch { $code = 1602 } ",
-        "if ($code -ne 0 -and $errFile) { ",
-        "  try { ('{\"exit_code\":' + $code + '}') | Set-Content -LiteralPath $errFile -Encoding UTF8 } catch {} ",
-        "} ",
-        "if ($exe -and (Test-Path -LiteralPath $exe)) { ",
-        "  Start-Process -FilePath $exe ",
-        "} ",
-        "if ($msi -and (Test-Path -LiteralPath $msi)) { ",
-        "  Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue ",
-        "}"
-    );
+    // Copy this executable into %TEMP%\mymd-update so the installed mymd.exe is unlocked once we exit.
+    let helper_exe = temp_dir.join(format!("mymd-updater-helper-{current_pid}.exe"));
+    let _ = std::fs::remove_file(&helper_exe);
+    std::fs::copy(&current_exe, &helper_exe)
+        .map_err(|err| format!("Failed to prepare native update helper: {err}"))?;
 
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        .env("MYMD_UPDATE_PID", current_pid)
-        .env("MYMD_UPDATE_MSI", msi_path.as_os_str())
-        .env("MYMD_UPDATE_EXE", current_exe.as_os_str())
-        .env("MYMD_UPDATE_ERR_FILE", error_marker.as_os_str())
+    Command::new(&helper_exe)
+        .arg(UPDATE_HELPER_FLAG)
+        .arg(current_pid.to_string())
+        .arg(&msi_path)
+        .arg(&current_exe)
+        .current_dir(&temp_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|err| format!("Failed to start installer helper: {err}"))?;
+        .map_err(|err| format!("Failed to start native update helper: {err}"))?;
 
     Ok(())
+}
+
+/// Entry point invoked at the very start of `main()` before any UI/OpenGL initialization.
+/// Returns `true` when invoked as the detached update helper and the process should exit.
+#[cfg(windows)]
+pub fn maybe_run_update_helper() -> bool {
+    let mut args = std::env::args_os();
+    let _self_exe = args.next();
+    let Some(flag) = args.next() else {
+        return false;
+    };
+    if flag != std::ffi::OsStr::new(UPDATE_HELPER_FLAG) {
+        return false;
+    }
+
+    let parent_pid = args
+        .next()
+        .and_then(|s| s.to_str().and_then(|v| v.parse::<u32>().ok()))
+        .unwrap_or(0);
+    let msi_path = args.next().map(PathBuf::from);
+    let relaunch_exe = args.next().map(PathBuf::from);
+
+    run_update_helper_windows(parent_pid, msi_path, relaunch_exe);
+    true
+}
+
+#[cfg(windows)]
+fn run_update_helper_windows(
+    parent_pid: u32,
+    msi_path: Option<PathBuf>,
+    relaunch_exe: Option<PathBuf>,
+) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let temp_dir = update_temp_dir();
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let log_path = temp_dir.join("update-helper.log");
+    let mut log_file = File::create(&log_path).ok();
+
+    let mut log = |msg: &str| {
+        if let Some(f) = log_file.as_mut() {
+            let _ = writeln!(f, "[{}] {msg}", now_unix_secs());
+            let _ = f.flush();
+        }
+    };
+
+    log(&format!(
+        "Helper started: parent_pid={parent_pid}, msi={:?}, relaunch={:?}",
+        msi_path, relaunch_exe
+    ));
+
+    // 1. Wait for the parent mymd.exe process to exit completely so its binary is unlocked.
+    if parent_pid != 0 {
+        let waited = wait_for_pid_exit_windows(parent_pid, 30_000);
+        log(&format!("Parent wait result: {waited}"));
+        std::thread::sleep(Duration::from_millis(350));
+    }
+
+    // 2. Run msiexec.exe with properly quoted UTF-16 arguments and verbose MSI logging.
+    let msi_log_path = temp_dir.join("msiexec.log");
+    let msiexec_exe = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("msiexec.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("msiexec.exe"));
+
+    let write_error = |exit_code: i32, detail: Option<String>| {
+        let marker = InstallErrorMarker { exit_code, detail };
+        if let Ok(json) = serde_json::to_string(&marker) {
+            let _ = std::fs::write(install_error_marker_path(), json.as_bytes());
+        }
+    };
+
+    match msi_path.as_deref() {
+        Some(msi) if msi.is_file() => {
+            log(&format!(
+                "Launching {} /i {:?} /qb /l*v {:?}",
+                msiexec_exe.display(),
+                msi,
+                msi_log_path
+            ));
+            match Command::new(&msiexec_exe)
+                .arg("/i")
+                .arg(msi)
+                .arg("/qb")
+                .arg("/l*v")
+                .arg(&msi_log_path)
+                .current_dir(&temp_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(status) => {
+                    let code = status.code().unwrap_or(-1);
+                    log(&format!("msiexec exited with code {code}"));
+                    // 0 = success, 3010 = success (reboot required), 1641 = success (reboot initiated)
+                    if code != 0 && code != 3010 && code != 1641 {
+                        write_error(code, None);
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("Failed to launch Windows Installer: {err}");
+                    log(&msg);
+                    write_error(-1, Some(msg));
+                }
+            }
+            let _ = std::fs::remove_file(msi);
+        }
+        other => {
+            let msg = format!("Installer package not found: {:?}", other);
+            log(&msg);
+            write_error(1619, Some(msg));
+        }
+    }
+
+    // 3. Relaunch MyMD (preferring the original install path, falling back to Program Files).
+    let target_exe = relaunch_exe
+        .as_deref()
+        .and_then(resolve_relaunch_exe)
+        .or_else(|| resolve_relaunch_exe(Path::new("")));
+
+    if let Some(exe) = target_exe {
+        log(&format!("Relaunching {}", exe.display()));
+        let mut cmd = Command::new(&exe);
+        if let Some(parent) = exe.parent() {
+            cmd.current_dir(parent);
+        }
+        match cmd.spawn() {
+            Ok(child) => log(&format!("Relaunched MyMD (pid={})", child.id())),
+            Err(err) => log(&format!("Failed to relaunch MyMD: {err}")),
+        }
+    } else {
+        log("Unable to locate MyMD executable to relaunch.");
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_pid_exit_windows(pid: u32, timeout_ms: u32) -> &'static str {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    unsafe extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+
+    // SAFETY: Standard Win32 synchronization APIs on a process ID; handle is checked for null
+    // and closed before returning.
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return "already_exited_or_inaccessible";
+        }
+        let wait_res = WaitForSingleObject(handle, timeout_ms);
+        let _ = CloseHandle(handle);
+        match wait_res {
+            WAIT_OBJECT_0 => "exited",
+            WAIT_TIMEOUT => "timeout",
+            _ => "wait_failed",
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1090,14 +1308,64 @@ mod tests {
             }
         );
 
-        let cancelled = evaluate_pending_update(&pending, "0.5.5", Some(1602));
+        let cancelled = evaluate_pending_update(
+            &pending,
+            "0.5.5",
+            Some(InstallErrorMarker {
+                exit_code: 1602,
+                detail: None,
+            }),
+        );
         assert!(matches!(cancelled, PendingUpdateOutcome::Failed { message } if message.contains("cancelled")));
 
-        let failed = evaluate_pending_update(&pending, "0.5.5", Some(1603));
+        let failed = evaluate_pending_update(
+            &pending,
+            "0.5.5",
+            Some(InstallErrorMarker {
+                exit_code: 1603,
+                detail: None,
+            }),
+        );
         assert!(matches!(failed, PendingUpdateOutcome::Failed { message } if message.contains("1603")));
+
+        let open_failed = evaluate_pending_update(
+            &pending,
+            "0.5.5",
+            Some(InstallErrorMarker {
+                exit_code: 1619,
+                detail: None,
+            }),
+        );
+        assert!(matches!(open_failed, PendingUpdateOutcome::Failed { message } if message.contains("1619")));
+
+        let detailed = evaluate_pending_update(
+            &pending,
+            "0.5.5",
+            Some(InstallErrorMarker {
+                exit_code: -1,
+                detail: Some("Access denied".to_owned()),
+            }),
+        );
+        assert!(matches!(detailed, PendingUpdateOutcome::Failed { message } if message.contains("Access denied")));
 
         let incomplete = evaluate_pending_update(&pending, "0.5.5", None);
         assert!(matches!(incomplete, PendingUpdateOutcome::Failed { message } if message.contains("0.5.5")));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_path_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\John Doe\Temp\mymd.msi")),
+            PathBuf::from(r"C:\Users\John Doe\Temp\mymd.msi")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\mymd.msi")),
+            PathBuf::from(r"\\server\share\mymd.msi")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Program Files\MyMD\mymd.exe")),
+            PathBuf::from(r"C:\Program Files\MyMD\mymd.exe")
+        );
     }
 
     #[test]
