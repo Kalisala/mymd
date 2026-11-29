@@ -1597,7 +1597,7 @@ fn lookup_symbol(cmd: &str) -> Option<(&'static str, MathAtomKind)> {
     })
 }
 
-fn transform_styled_text(text: &str, style: MathFontStyle) -> String {
+pub(crate) fn transform_styled_text(text: &str, style: MathFontStyle) -> String {
     match style {
         MathFontStyle::Blackboard => text.chars().map(to_blackboard_bold).collect(),
         MathFontStyle::Calligraphic => text.chars().map(to_calligraphic).collect(),

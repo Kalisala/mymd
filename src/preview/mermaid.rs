@@ -290,6 +290,7 @@ fn load_core_system_fonts(db: &mut usvg::fontdb::Database) {
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\segoeuii.ttf",
+        r"C:\Windows\Fonts\segoeuiz.ttf",
         r"C:\Windows\Fonts\consola.ttf",
         r"C:\Windows\Fonts\consolab.ttf",
         r"C:\Windows\Fonts\arial.ttf",
@@ -331,6 +332,7 @@ fn load_extended_unicode_fonts(db: &mut usvg::fontdb::Database) {
         r"C:\Windows\Fonts\YuGothM.ttc",
         r"C:\Windows\Fonts\malgun.ttf",
         r"C:\Windows\Fonts\seguisym.ttf",
+        r"C:\Windows\Fonts\cambria.ttc",
     ];
     #[cfg(target_os = "macos")]
     let candidates: &[&str] = &[
@@ -377,7 +379,7 @@ fn extended_fontdb() -> &'static Arc<usvg::fontdb::Database> {
     })
 }
 
-fn shared_fontdb_for_svg(svg: &str) -> &'static Arc<usvg::fontdb::Database> {
+pub(crate) fn shared_fontdb_for_svg(svg: &str) -> &'static Arc<usvg::fontdb::Database> {
     if svg.is_ascii() {
         fast_fontdb()
     } else {
@@ -1641,6 +1643,7 @@ pub enum StandaloneMermaidAction {
     JumpToByte(usize),
     CopyText { label: String, text: String },
     ExportSvg { svg: String, suggested_name: String },
+    ExportPdf,
     LoadStarterExample,
     Validate,
     SetViewMode(ViewMode),
@@ -2491,6 +2494,14 @@ impl StandaloneMermaidPreview {
                 }
 
                 if ui
+                    .button(RichText::new(i18n.t("preview.export_pdf_short")).size(fs))
+                    .on_hover_text(i18n.t("preview.export_pdf"))
+                    .clicked()
+                {
+                    actions.push(StandaloneMermaidAction::ExportPdf);
+                }
+
+                if ui
                     .button(RichText::new(i18n.t("diagram.btn_fit")).size(fs))
                     .clicked()
                 {
@@ -2577,6 +2588,13 @@ fn render_standalone_context_menu(
                     kind.to_ascii_lowercase().replace(' ', "-")
                 ),
             });
+            ui.close();
+        }
+        if ui
+            .add(Button::new(i18n.t("preview.export_pdf")).shortcut_text("Ctrl+Shift+E"))
+            .clicked()
+        {
+            actions.push(StandaloneMermaidAction::ExportPdf);
             ui.close();
         }
         if ui.button(i18n.t("mermaid.copy_svg")).clicked() {

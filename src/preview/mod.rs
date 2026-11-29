@@ -2,6 +2,7 @@ pub mod ast;
 pub mod math;
 pub mod mermaid;
 pub mod mermaid_templates;
+pub mod pdf;
 pub mod renderer;
 pub mod syntax;
 
@@ -355,6 +356,14 @@ impl PreviewCache {
                     label: i18n.t("preview.label_markdown_source").to_owned(),
                     text: full_markdown.to_owned(),
                 });
+                ui.close();
+            }
+
+            if ui
+                .add(Button::new(i18n.t("preview.export_pdf")).shortcut_text("Ctrl+Shift+E"))
+                .clicked()
+            {
+                actions.push(PreviewAction::ExportPdf);
                 ui.close();
             }
 

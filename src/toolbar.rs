@@ -528,6 +528,7 @@ pub enum ToolbarAction {
     ClearRecent,
     Save,
     SaveAs,
+    ExportPdf,
     RegisterFileAssociations,
     UnregisterFileAssociations,
     Edit(EditAction),
@@ -1044,6 +1045,13 @@ fn render_file_menu(
             .clicked()
         {
             actions.push(ToolbarAction::SaveAs);
+            ui.close();
+        }
+        if ui
+            .add(Button::new(i18n.t("file_menu.export_pdf")).shortcut_text("Ctrl+Shift+E"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::ExportPdf);
             ui.close();
         }
 

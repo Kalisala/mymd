@@ -127,6 +127,7 @@ pub struct MyMdApp {
     cached_preview_diff: Option<(u64, u64, std::sync::Arc<SourceDiffIndex>)>,
     pending_clear_undo: bool,
     updater: UpdaterController,
+    pending_pdf_export: Option<std::sync::mpsc::Receiver<Result<(String, usize), String>>>,
 }
 
 impl MyMdApp {
@@ -257,6 +258,7 @@ impl MyMdApp {
             cached_preview_diff: None,
             pending_clear_undo: false,
             updater,
+            pending_pdf_export: None,
         }
     }
 
@@ -616,6 +618,16 @@ impl MyMdApp {
         });
         if format_structured && matches!(self.doc.file_type(), FileType::Json | FileType::Xml) {
             self.handle_data_tool_action(ctx, DataToolAction::PrettyPrint);
+        }
+
+        let export_pdf = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::E,
+            ))
+        });
+        if export_pdf {
+            self.export_preview_pdf_dialog(ctx);
         }
 
         // Content zoom keyboard shortcuts (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0)
@@ -1202,6 +1214,7 @@ impl MyMdApp {
                     self.embed_mermaid_init_directive(ctx);
                 }
                 ToolbarAction::ExportMermaidSvg => self.export_current_mermaid_svg(),
+                ToolbarAction::ExportPdf => self.export_preview_pdf_dialog(ctx),
                 ToolbarAction::SetStructuredViewMode(mode) => {
                     self.set_active_structured_mode(self.doc.file_type(), mode);
                 }
@@ -1531,6 +1544,94 @@ impl MyMdApp {
         }
     }
 
+    fn export_preview_pdf_dialog(&mut self, ctx: &egui::Context) {
+        if self.pending_pdf_export.is_some() {
+            return;
+        }
+        let stem = self
+            .doc
+            .path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Untitled");
+        let suggested = format!("{stem}.pdf");
+
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(self.i18n.t("dialog.filter_pdf"), &["pdf"])
+            .set_file_name(&suggested);
+        if let Some(dir) = self.doc.base_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut path) = dialog.save_file() else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("pdf");
+        }
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&suggested)
+            .to_owned();
+
+        let req = crate::preview::pdf::PdfExportRequest {
+            title: stem.to_owned(),
+            content: self.doc.content.clone(),
+            file_type: self.doc.file_type(),
+            base_dir: self.doc.base_dir().map(Path::to_path_buf),
+            palette: self.active_palette.clone(),
+            mermaid_style: self.config.mermaid_style.clone(),
+            csv_delimiter: self.csv_delimiter,
+            csv_has_header: self.csv_has_header,
+            callout_labels: crate::preview::pdf::CalloutLabels::from_i18n(&self.i18n),
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_pdf_export = Some(rx);
+        self.push_toast(
+            self.i18n.t("toast.pdf_exporting").to_owned(),
+            ToastLevel::Info,
+        );
+
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = crate::preview::pdf::export_preview_to_pdf(&req).and_then(|res| {
+                std::fs::write(&path, &res.bytes)
+                    .map(|()| (filename, res.page_count))
+                    .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(outcome);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_pdf_export(&mut self) {
+        let Some(rx) = self.pending_pdf_export.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((filename, pages))) => {
+                self.pending_pdf_export = None;
+                let pages_s = pages.to_string();
+                let msg = self
+                    .i18n
+                    .tf("toast.pdf_exported", &[("name", &filename), ("pages", &pages_s)]);
+                self.push_toast(msg, ToastLevel::Success);
+            }
+            Ok(Err(err)) => {
+                self.pending_pdf_export = None;
+                let msg = self.i18n.tf("toast.pdf_export_error", &[("err", &err)]);
+                self.push_toast(msg, ToastLevel::Error);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_pdf_export = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     fn handle_mermaid_actions(
         &mut self,
         ctx: &egui::Context,
@@ -1556,6 +1657,9 @@ impl MyMdApp {
                     suggested_name,
                 } => {
                     self.export_mermaid_svg_dialog(&svg, &suggested_name);
+                }
+                StandaloneMermaidAction::ExportPdf => {
+                    self.export_preview_pdf_dialog(ctx);
                 }
                 StandaloneMermaidAction::LoadStarterExample => {
                     let name = self.i18n.t("mermaid.starter_example").to_owned();
@@ -1644,6 +1748,9 @@ impl MyMdApp {
                 PreviewAction::ToggleScrollSync => {
                     self.config.scroll_sync = !self.config.scroll_sync;
                 }
+                PreviewAction::ExportPdf => {
+                    self.export_preview_pdf_dialog(ctx);
+                }
                 PreviewAction::ZoomIn => self.config.zoom.zoom_in(),
                 PreviewAction::ZoomOut => self.config.zoom.zoom_out(),
                 PreviewAction::ZoomReset => self.config.zoom.reset(),
@@ -1685,6 +1792,9 @@ impl MyMdApp {
                 }
                 StructuredPreviewAction::SetViewMode(mode) => {
                     self.config.view_mode = mode;
+                }
+                StructuredPreviewAction::ExportPdf => {
+                    self.export_preview_pdf_dialog(ctx);
                 }
                 StructuredPreviewAction::ZoomIn => self.config.zoom.zoom_in(),
                 StructuredPreviewAction::ZoomOut => self.config.zoom.zoom_out(),
@@ -1951,6 +2061,7 @@ impl eframe::App for MyMdApp {
         self.updater.tick(&ctx);
         let update_notices = self.updater.poll(&mut self.config);
         self.handle_update_notices(update_notices);
+        self.poll_pdf_export();
 
         let file_type = self.doc.file_type();
         let structured_mode = self.active_structured_mode(file_type);

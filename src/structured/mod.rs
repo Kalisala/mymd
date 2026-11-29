@@ -412,6 +412,14 @@ pub(crate) fn render_structured_common_menu_items(
         }
     });
 
+    if ui
+        .add(Button::new(i18n.t("preview.export_pdf")).shortcut_text("Ctrl+Shift+E"))
+        .clicked()
+    {
+        actions.push(StructuredPreviewAction::ExportPdf);
+        ui.close();
+    }
+
     ui.menu_button(i18n.t("preview.layout"), |ui| {
         ui.set_min_width(150.0);
         for (mode, key) in [
