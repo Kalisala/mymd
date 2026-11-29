@@ -95,6 +95,8 @@ pub enum Inline {
     Emphasis(Vec<Inline>),
     Strikethrough(Vec<Inline>),
     Code(String),
+    InlineMath(String),
+    DisplayMath(String),
     Link {
         url: String,
         title: String,
@@ -163,7 +165,8 @@ pub(crate) fn parse_markdown_with_offsets(markdown: &str) -> ParsedDocument {
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_HEADING_ATTRIBUTES;
+        | Options::ENABLE_HEADING_ATTRIBUTES
+        | Options::ENABLE_MATH;
 
     let mut iter = Parser::new_ext(markdown, options).into_offset_iter();
     let mut state = ParserState {
@@ -634,8 +637,11 @@ impl<'a> ParserState<'a> {
             Event::InlineHtml(html) | Event::Html(html) => {
                 out.push_inline(Inline::HtmlInline(html.into_string()));
             }
-            Event::InlineMath(math) | Event::DisplayMath(math) => {
-                out.push_inline(Inline::Code(math.into_string()));
+            Event::InlineMath(math) => {
+                out.push_inline(Inline::InlineMath(math.into_string()));
+            }
+            Event::DisplayMath(math) => {
+                out.push_inline(Inline::DisplayMath(math.into_string()));
             }
             Event::TaskListMarker(checked) => {
                 if let Some(info) = task_info
@@ -1033,7 +1039,10 @@ pub(crate) fn collect_plain_text(inlines: &[Inline]) -> String {
     let mut out = String::new();
     for inline in inlines {
         match inline {
-            Inline::Text(s) | Inline::Code(s) => out.push_str(s),
+            Inline::Text(s)
+            | Inline::Code(s)
+            | Inline::InlineMath(s)
+            | Inline::DisplayMath(s) => out.push_str(s),
             Inline::Strong(children)
             | Inline::Emphasis(children)
             | Inline::Strikethrough(children)
@@ -1623,6 +1632,34 @@ https://fenced.test
         assert!(matches!(
             &blocks[3],
             Block::Paragraph(inlines) if matches!(inlines.as_slice(), [Inline::Code(_)])
+        ));
+    }
+
+    #[test]
+    fn parses_inline_and_display_math_without_mangling_currency() {
+        let md = "\
+Inline $E = mc^2$ costs $5 and $10.
+
+$$
+x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}
+$$
+";
+        let blocks = parse_markdown(md);
+        assert_eq!(blocks.len(), 2);
+
+        let Block::Paragraph(inlines0) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(inlines0.iter().any(|i| matches!(i, Inline::InlineMath(s) if s == "E = mc^2")));
+        let plain0 = collect_plain_text(inlines0);
+        assert!(plain0.contains("$5 and $10."));
+
+        let Block::Paragraph(inlines1) = &blocks[1] else {
+            panic!("expected display math paragraph");
+        };
+        assert!(matches!(
+            inlines1.as_slice(),
+            [Inline::DisplayMath(s)] if s.contains(r"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}")
         ));
     }
 }

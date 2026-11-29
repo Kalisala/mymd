@@ -14,6 +14,9 @@ use crate::editor::diff::{
 use crate::i18n::I18n;
 use crate::model::{path_to_file_uri, FileType, PreviewAction, ThemeMode, ThemePalette, ZoomState};
 use crate::preview::ast::{Alignment, Block, CalloutKind, Inline, ListItem};
+use crate::preview::math::{
+    is_math_lang, measure_inline_math_width, render_display_math_block, render_inline_math,
+};
 use crate::preview::mermaid::{MermaidRenderCache, is_mermaid_lang, render_mermaid_block};
 use crate::preview::syntax::SyntaxHighlighter;
 use crate::preview::PreviewContextTarget;
@@ -39,7 +42,10 @@ fn align_tag(align: Align) -> u8 {
 
 fn has_interactive_inlines(inlines: &[Inline]) -> bool {
     inlines.iter().any(|inline| match inline {
-        Inline::Link { .. } | Inline::Image { .. } => true,
+        Inline::Link { .. }
+        | Inline::Image { .. }
+        | Inline::InlineMath(_)
+        | Inline::DisplayMath(_) => true,
         Inline::Strong(children) | Inline::Emphasis(children) | Inline::Strikethrough(children) => {
             has_interactive_inlines(children)
         }
@@ -526,9 +532,13 @@ fn render_block(
             }
         }
         Block::Paragraph(inlines) => {
-            // If a paragraph is solely a standalone image, render it directly cleanly.
+            // If a paragraph is solely a standalone image or display math block, render it directly cleanly.
             if let [Inline::Image { url, alt, title }] = inlines.as_slice() {
                 render_image(ui, url, alt, title, ctx);
+                return;
+            }
+            if let [Inline::DisplayMath(latex)] = inlines.as_slice() {
+                render_display_math(ui, block_idx, latex, ctx);
                 return;
             }
             let style = base_body_style(ctx);
@@ -562,6 +572,8 @@ fn render_block(
         Block::CodeBlock { lang, code } => {
             if is_mermaid_lang(lang.as_deref()) {
                 render_mermaid_block(ui, block_idx, code, ctx);
+            } else if is_math_lang(lang.as_deref()) {
+                render_display_math(ui, block_idx, code, ctx);
             } else {
                 render_code_block(ui, block_idx, lang.as_deref(), code, ctx);
             }
@@ -967,6 +979,59 @@ fn render_code_block(
     }
 }
 
+fn render_display_math(
+    ui: &mut egui::Ui,
+    block_idx: usize,
+    latex: &str,
+    ctx: &mut RenderContext<'_>,
+) {
+    let font_size = scaled_font(ctx.zoom, 18.0);
+    let resp = render_display_math_block(
+        ui,
+        block_idx,
+        latex,
+        font_size,
+        ctx.palette,
+        ctx.zoom.factor,
+    );
+    if ui.rect_contains_pointer(resp.rect) {
+        *ctx.hovered_target = PreviewContextTarget::CodeBlock {
+            lang: Some("math".to_owned()),
+            code: latex.to_owned(),
+            block_byte_offset: ctx.active_block_byte_offset,
+        };
+    }
+}
+
+/// Returns an interlaced zebra-stripe row background with guaranteed perceptible contrast
+/// against `base` (respecting the theme's `stripe` color when it is already clearly distinct,
+/// and darkening/lightening custom themes whose `table_stripe_bg` is nearly identical to `bg`).
+pub(crate) fn effective_table_stripe_bg(
+    base: Color32,
+    stripe: Color32,
+    mode: ThemeMode,
+) -> Color32 {
+    let max_delta = base
+        .r()
+        .abs_diff(stripe.r())
+        .max(base.g().abs_diff(stripe.g()))
+        .max(base.b().abs_diff(stripe.b()));
+    if max_delta >= 9 {
+        return stripe;
+    }
+    match mode {
+        ThemeMode::Light => blend_color(base, Color32::BLACK, 0.055),
+        ThemeMode::Dark => {
+            let luma = (base.r() as u16 + base.g() as u16 + base.b() as u16) / 3;
+            if luma > 34 {
+                blend_color(base, Color32::BLACK, 0.16)
+            } else {
+                blend_color(base, Color32::WHITE, 0.07)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_table(
     ui: &mut egui::Ui,
@@ -980,8 +1045,12 @@ fn render_table(
 ) {
     let border_color = ctx.palette.preview.table_border.to_color32();
     let header_bg = ctx.palette.preview.table_header_bg.to_color32();
-    let stripe_bg = ctx.palette.preview.table_stripe_bg.to_color32();
     let base_bg = ctx.palette.preview.bg.to_color32();
+    let stripe_bg = effective_table_stripe_bg(
+        base_bg,
+        ctx.palette.preview.table_stripe_bg.to_color32(),
+        ctx.palette.mode,
+    );
 
     let cell_pad_x = ctx.zoom.scaled(12.0);
     let cell_pad_y = ctx.zoom.scaled(7.0);
@@ -1313,8 +1382,20 @@ fn measure_inlines_widths(
     let mut line_job = LayoutJob::default();
     line_job.wrap.max_width = f32::INFINITY;
     let mut max_word_w = 0.0_f32;
+    let mut extra_line_w = 0.0_f32;
 
     for run in &runs {
+        if let Some((latex, is_display)) = &run.math {
+            let fs = if *is_display {
+                run.style.font_size * 1.15
+            } else {
+                run.style.font_size
+            };
+            let mw = measure_inline_math_width(ui, latex, fs, run.style.color, ctx.palette.mode);
+            extra_line_w += mw;
+            max_word_w = max_word_w.max(mw);
+            continue;
+        }
         if run.hard_break {
             line_job.append("\n", 0.0, text_format_for_style(run.style, false, ctx));
             continue;
@@ -1334,11 +1415,12 @@ fn measure_inlines_widths(
         }
     }
 
-    let line_w = if line_job.text.is_empty() {
-        0.0
-    } else {
-        ui.fonts_mut(|f| f.layout_job(line_job)).size().x
-    };
+    let line_w = extra_line_w
+        + if line_job.text.is_empty() {
+            0.0
+        } else {
+            ui.fonts_mut(|f| f.layout_job(line_job)).size().x
+        };
 
     (line_w, max_word_w)
 }
@@ -1520,6 +1602,7 @@ struct InlineRun {
     link_title: String,
     hard_break: bool,
     image: Option<(String, String, String)>,
+    math: Option<(String, bool)>,
 }
 
 fn render_inlines(
@@ -1554,7 +1637,7 @@ fn render_inlines(
 
     let has_interactive = runs
         .iter()
-        .any(|r| r.link_url.is_some() || r.image.is_some());
+        .any(|r| r.link_url.is_some() || r.image.is_some() || r.math.is_some());
 
     if !has_interactive {
         let halign = ui.layout().horizontal_placement();
@@ -1617,6 +1700,15 @@ fn render_inline_line_wrapped(
         for run in runs {
             if let Some((url, alt, title)) = &run.image {
                 render_image(ui, url, alt, title, ctx);
+                continue;
+            }
+            if let Some((latex, is_display)) = &run.math {
+                let fs = if *is_display {
+                    run.style.font_size * 1.15
+                } else {
+                    run.style.font_size
+                };
+                render_inline_math(ui, latex, fs, run.style.color, ctx.palette);
                 continue;
             }
             if run.text.is_empty() {
@@ -1703,6 +1795,7 @@ fn flatten_inlines(
                 link_title: link_title.to_owned(),
                 hard_break: false,
                 image: None,
+                math: None,
             }),
             Inline::Strong(children) => {
                 let mut next = style;
@@ -1729,6 +1822,29 @@ fn flatten_inlines(
                     link_title: link_title.to_owned(),
                     hard_break: false,
                     image: None,
+                    math: None,
+                });
+            }
+            Inline::InlineMath(latex) => {
+                out.push(InlineRun {
+                    text: String::new(),
+                    style,
+                    link_url: None,
+                    link_title: String::new(),
+                    hard_break: false,
+                    image: None,
+                    math: Some((latex.clone(), false)),
+                });
+            }
+            Inline::DisplayMath(latex) => {
+                out.push(InlineRun {
+                    text: String::new(),
+                    style,
+                    link_url: None,
+                    link_title: String::new(),
+                    hard_break: false,
+                    image: None,
+                    math: Some((latex.clone(), true)),
                 });
             }
             Inline::Link {
@@ -1746,6 +1862,7 @@ fn flatten_inlines(
                     link_title: String::new(),
                     hard_break: false,
                     image: Some((url.clone(), alt.clone(), title.clone())),
+                    math: None,
                 });
             }
             Inline::SoftBreak => out.push(InlineRun {
@@ -1755,6 +1872,7 @@ fn flatten_inlines(
                 link_title: link_title.to_owned(),
                 hard_break: false,
                 image: None,
+                math: None,
             }),
             Inline::HardBreak => out.push(InlineRun {
                 text: String::new(),
@@ -1763,6 +1881,7 @@ fn flatten_inlines(
                 link_title: String::new(),
                 hard_break: true,
                 image: None,
+                math: None,
             }),
             Inline::FootnoteRef(label) => out.push(InlineRun {
                 text: format!("[{label}]"),
@@ -1775,6 +1894,7 @@ fn flatten_inlines(
                 link_title: link_title.to_owned(),
                 hard_break: false,
                 image: None,
+                math: None,
             }),
             Inline::HtmlInline(html) => {
                 if html.eq_ignore_ascii_case("<br>")
@@ -1788,6 +1908,7 @@ fn flatten_inlines(
                         link_title: String::new(),
                         hard_break: true,
                         image: None,
+                        math: None,
                     });
                 }
             }
@@ -2028,5 +2149,89 @@ mod tests {
                 "expected column to clamp at word floor {min}, got {w}"
             );
         }
+    }
+
+    #[test]
+    fn table_stripe_bg_has_perceptible_contrast_for_builtin_and_flat_custom_themes() {
+        use super::effective_table_stripe_bg;
+        use crate::model::ThemeMode;
+        use crate::theme::ThemeRegistry;
+
+        let registry = ThemeRegistry::new_with_builtins();
+        for theme in registry.all() {
+            let base = theme.preview.bg.to_color32();
+            let stripe = effective_table_stripe_bg(
+                base,
+                theme.preview.table_stripe_bg.to_color32(),
+                theme.mode,
+            );
+            let delta = base
+                .r()
+                .abs_diff(stripe.r())
+                .max(base.g().abs_diff(stripe.g()))
+                .max(base.b().abs_diff(stripe.b()));
+            assert!(
+                delta >= 9,
+                "theme {} has weak table stripe contrast (delta={delta})",
+                theme.id
+            );
+        }
+
+        // Even a custom theme whose stripe color equals bg gets visible interlacing.
+        let white = egui::Color32::from_rgb(255, 255, 255);
+        let light_stripe = effective_table_stripe_bg(white, white, ThemeMode::Light);
+        assert!(light_stripe.r() < white.r() - 8);
+
+        let dark = egui::Color32::from_rgb(40, 44, 52);
+        let dark_stripe = effective_table_stripe_bg(dark, dark, ThemeMode::Dark);
+        assert_ne!(dark_stripe, dark);
+    }
+
+    #[test]
+    fn headless_preview_renders_inline_display_math_and_interlaced_table_cleanly() {
+        use crate::i18n::I18n;
+        use crate::model::ZoomState;
+        use crate::preview::PreviewCache;
+        use crate::theme::ThemeRegistry;
+
+        let md = "\
+# Math & Tables
+
+Inline Euler's identity $e^{i\\pi} + 1 = 0$ and quadratic $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$.
+
+$$
+\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}
+$$
+
+```math
+\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}
+```
+
+| Formula | Meaning | Value |
+| :--- | :---: | ---: |
+| $\\pi$ | Circle ratio | $3.14159$ |
+| $\\sum_{k=1}^{n} k$ | Triangular sum | $\\frac{n(n+1)}{2}$ |
+| $\\sqrt{2}$ | Diagonal | $1.41421$ |
+";
+        let ctx = egui::Context::default();
+        let mut cache = PreviewCache::new();
+        let i18n = I18n::default();
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("github_light");
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(760.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                cache.render(ui, md, 1, None, None, palette, ZoomState::default(), &i18n);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
     }
 }

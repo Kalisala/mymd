@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod math;
 pub mod mermaid;
 pub mod mermaid_templates;
 pub mod renderer;

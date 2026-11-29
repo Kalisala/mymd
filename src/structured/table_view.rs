@@ -967,7 +967,11 @@ fn render_table_data_row(
     } else if row_hovered {
         palette.ui.hover_bg.to_color32()
     } else if vis_idx % 2 == 1 {
-        palette.preview.table_stripe_bg.to_color32()
+        crate::preview::renderer::effective_table_stripe_bg(
+            palette.preview.bg.to_color32(),
+            palette.preview.table_stripe_bg.to_color32(),
+            palette.mode,
+        )
     } else {
         palette.preview.bg.to_color32()
     };
