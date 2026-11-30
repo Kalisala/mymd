@@ -61,6 +61,18 @@ try {
         "-o", $msiPath
     )
 
+    if ($Arch -eq "x64") {
+        # Plain rustc ignores .cargo/config.toml, so this stays baseline x86-64.
+        $cpuCheckDll = Join-Path $outDir "cpu_check.dll"
+        & rustc "wix\cpu_check.rs" --edition 2024 --crate-type cdylib --target x86_64-pc-windows-msvc `
+            -C panic=abort -C opt-level=z -C strip=symbols `
+            -C link-arg=/NOENTRY -C link-arg=/NODEFAULTLIB -o $cpuCheckDll
+        if ($LASTEXITCODE -ne 0) {
+            throw "Building cpu_check.dll failed with exit code $LASTEXITCODE"
+        }
+        $wixArgs += @("-d", "CpuCheckDll=$cpuCheckDll")
+    }
+
     Write-Host "Building MSI: $msiPath"
     & wix @wixArgs
     if ($LASTEXITCODE -ne 0) {

@@ -19,6 +19,22 @@
             Schedule="afterInstallInitialize"
             DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit." />
 
+        <?if $(sys.BUILDARCH) = "x64"?>
+        <!-- The x64 build requires SSE4.2 (.cargo/config.toml). Gate installs and upgrades before
+             anything is changed; `Installed` keeps uninstall and repair available. -->
+        <Binary Id="CpuCheck" SourceFile="$(var.CpuCheckDll)" />
+        <CustomAction Id="CheckCpu" BinaryRef="CpuCheck" DllEntry="CheckCpu" Execute="immediate" Return="check" />
+        <InstallUISequence>
+            <Custom Action="CheckCpu" Before="LaunchConditions" Condition="NOT Installed" />
+        </InstallUISequence>
+        <InstallExecuteSequence>
+            <Custom Action="CheckCpu" Before="LaunchConditions" Condition="NOT Installed" />
+        </InstallExecuteSequence>
+        <Launch
+            Condition="Installed OR CpuSupported = 1"
+            Message="[ProductName] [ProductVersion] requires a processor with SSE4.2 support, which this computer does not have. Nothing has been changed." />
+        <?endif?>
+
         <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
         <Icon Id="MyMD.exe" SourceFile="assets\icon.ico" />
