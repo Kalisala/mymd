@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod highlighter;
+pub mod multi_select;
 pub mod popup;
 pub mod rect_select;
 pub mod undo;
@@ -19,6 +20,12 @@ use egui::{
 use crate::editor::diff::{
     LineDiffMap, compute_line_diff, diff_bg_pattern_shape, paint_diff_bar,
     paint_diff_deletion_ribbon,
+};
+use crate::editor::multi_select::{
+    MultiSelection, NextOccurrenceResult, SelectionSpan, add_cursor_vertically,
+    add_next_occurrence, backspace_multi, delete_forward_multi, extract_multi_text,
+    move_multi_selection, paint_multi_selection, paste_multi_text, replace_multi_text,
+    screen_pos_to_char_index, word_bounds_at,
 };
 use crate::editor::rect_select::{
     RectSelection, backspace_rect, char_index_to_grid, delete_forward_rect, extract_rect_text,
@@ -170,6 +177,11 @@ pub struct EditorState {
     selection_range: Option<(usize, usize)>,
     rect_selection: Option<RectSelection>,
     rect_drag_active: bool,
+    multi_selection: Option<MultiSelection>,
+    multi_drag_active: bool,
+    multi_drag_toggle_idx: Option<usize>,
+    multi_drag_word_anchor: Option<(usize, usize)>,
+    last_ctrl_click: Option<(f64, usize)>,
     last_editor_rect: Option<Rect>,
     last_galley_pos: Option<Pos2>,
     pending_cursor: Option<(usize, usize)>,
@@ -217,6 +229,17 @@ impl EditorState {
         self.rect_selection
     }
 
+    pub fn multi_selection(&self) -> Option<&MultiSelection> {
+        self.multi_selection.as_ref()
+    }
+
+    fn clear_multi_selection(&mut self) {
+        self.multi_selection = None;
+        self.multi_drag_active = false;
+        self.multi_drag_toggle_idx = None;
+        self.multi_drag_word_anchor = None;
+    }
+
     fn cached_galley_for(&self, text: &str) -> Option<Arc<egui::Galley>> {
         self.cached_layout_job
             .as_ref()
@@ -260,6 +283,7 @@ impl EditorState {
         self.undo_stack.clear();
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.clear_multi_selection();
         self.builtin_undoer_disabled = false;
         self.disable_builtin_text_edit_undoer(ctx);
     }
@@ -267,6 +291,10 @@ impl EditorState {
     pub fn has_selection(&self) -> bool {
         self.selection_range.is_some_and(|(a, b)| a != b)
             || self.rect_selection.is_some_and(|r| !r.is_zero_width())
+            || self
+                .multi_selection
+                .as_ref()
+                .is_some_and(MultiSelection::has_non_empty)
     }
 
     pub fn cursor_byte_offset(&self, text: &str) -> usize {
@@ -324,6 +352,7 @@ impl EditorState {
         self.cursor_char = primary;
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.clear_multi_selection();
         self.selection_range = if primary != secondary {
             Some((primary.min(secondary), primary.max(secondary)))
         } else {
@@ -367,6 +396,12 @@ impl EditorState {
             ctx.copy_text(extract_rect_text(text, &spans, rect_sel));
             return true;
         }
+        if let Some(multi_sel) = self.multi_selection.as_ref()
+            && let Some(extracted) = extract_multi_text(text, multi_sel)
+        {
+            ctx.copy_text(extracted);
+            return true;
+        }
         let (start_char, end_char) = self.active_char_range(text);
         if start_char >= end_char {
             return false;
@@ -386,6 +421,30 @@ impl EditorState {
             let (patches, new_sel, new_cursor) =
                 replace_rect_text(text, &spans, rect_sel, "", false);
             self.rect_selection = new_sel.is_meaningful().then_some(new_sel);
+            self.cursor_char = new_cursor;
+            self.selection_range = None;
+            self.pending_cursor = Some((new_cursor, new_cursor));
+            self.pending_focus = true;
+            if !patches.is_empty() {
+                let now = ctx.input(|i| i.time);
+                self.undo_stack.push_patches(
+                    patches,
+                    before_cursor,
+                    (new_cursor, new_cursor),
+                    EditKind::Discrete,
+                    now,
+                );
+            }
+            return true;
+        }
+        if let Some(multi_sel) = self.multi_selection.clone()
+            && let Some(extracted) = extract_multi_text(text, &multi_sel)
+        {
+            ctx.copy_text(extracted);
+            let before_cursor = self.current_cursor_pair(text);
+            let (patches, updated) = replace_multi_text(text, &multi_sel, "");
+            let new_cursor = updated.primary().head;
+            self.multi_selection = updated.is_multi().then_some(updated);
             self.cursor_char = new_cursor;
             self.selection_range = None;
             self.pending_cursor = Some((new_cursor, new_cursor));
@@ -451,6 +510,29 @@ impl EditorState {
             }
             return true;
         }
+        if let Some(multi_sel) = self.multi_selection.clone()
+            && multi_sel.has_non_empty()
+        {
+            let before_cursor = self.current_cursor_pair(text);
+            let (patches, updated) = replace_multi_text(text, &multi_sel, "");
+            let new_cursor = updated.primary().head;
+            self.multi_selection = updated.is_multi().then_some(updated);
+            self.cursor_char = new_cursor;
+            self.selection_range = None;
+            self.pending_cursor = Some((new_cursor, new_cursor));
+            self.pending_focus = true;
+            if !patches.is_empty() {
+                let now = ctx.input(|i| i.time);
+                self.undo_stack.push_patches(
+                    patches,
+                    before_cursor,
+                    (new_cursor, new_cursor),
+                    EditKind::Discrete,
+                    now,
+                );
+            }
+            return true;
+        }
         let (start_char, end_char) = self.active_char_range(text);
         if start_char >= end_char {
             return false;
@@ -480,6 +562,7 @@ impl EditorState {
         self.cursor_char = max_chars;
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.clear_multi_selection();
         self.selection_range = if max_chars > 0 {
             Some((0, max_chars))
         } else {
@@ -689,6 +772,9 @@ impl EditorState {
         if let Some(sel) = self.rect_selection {
             self.rect_selection = Some(sel.clamped_to_row_count(visual_row_count));
         }
+        if let Some(ms) = self.multi_selection.as_mut() {
+            ms.clamp_in_place(max_chars);
+        }
 
         let popup_layer = popup::popup_layer_id(popup_id);
         let pointer_pos = ui.ctx().pointer_interact_pos();
@@ -737,6 +823,7 @@ impl EditorState {
                     sel = move_rect_head(visual_row_count, sel, key);
                 }
                 self.rect_selection = Some(sel);
+                self.clear_multi_selection();
                 self.selection_range = None;
                 self.popup_open = false;
                 let new_cursor = grid_to_char_index(text, cached_galley.as_deref(), sel.head);
@@ -747,14 +834,16 @@ impl EditorState {
         }
 
         // 2b. Mouse rectangular selection: Alt + Left Mouse Drag (bypasses TextEdit linear drag).
-        let (alt_only_for_drag, shift_held, primary_pressed, primary_down) = ui.input(|i| {
-            (
-                i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command,
-                i.modifiers.shift,
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-            )
-        });
+        let (alt_only_for_drag, ctrl_only_for_multi, shift_held, primary_pressed, primary_down) =
+            ui.input(|i| {
+                (
+                    i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command,
+                    (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt,
+                    i.modifiers.shift,
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                )
+            });
         if !self.rect_drag_active
             && alt_only_for_drag
             && primary_pressed
@@ -774,6 +863,7 @@ impl EditorState {
                 let sel = RectSelection::new(anchor, grid);
                 self.rect_drag_active = true;
                 self.rect_selection = Some(sel);
+                self.clear_multi_selection();
                 self.selection_range = None;
                 self.popup_open = false;
                 let new_cursor = grid_to_char_index(text, Some(galley), grid);
@@ -1062,6 +1152,583 @@ impl EditorState {
             }
         }
 
+        // 2d. Keyboard multi-cursor creation: Ctrl+Alt+Up/Down (add cursor above/below)
+        // and Ctrl+D (select word under cursor / add next matching occurrence).
+        if self.rect_selection.is_none()
+            && !self.rect_drag_active
+            && ui.memory(|m| m.has_focus(editor_id))
+        {
+            enum MultiCreateAction {
+                AddAbove,
+                AddBelow,
+                NextOccurrence,
+            }
+            let mut create_actions: Vec<MultiCreateAction> = Vec::new();
+            ui.ctx().input_mut(|input| {
+                input.events.retain(|event| {
+                    if let Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        if (modifiers.ctrl || modifiers.command)
+                            && modifiers.alt
+                            && !modifiers.shift
+                            && matches!(key, Key::ArrowUp | Key::ArrowDown)
+                        {
+                            create_actions.push(if *key == Key::ArrowDown {
+                                MultiCreateAction::AddBelow
+                            } else {
+                                MultiCreateAction::AddAbove
+                            });
+                            return false;
+                        }
+                        if (modifiers.ctrl || modifiers.command)
+                            && !modifiers.alt
+                            && !modifiers.shift
+                            && *key == Key::D
+                        {
+                            create_actions.push(MultiCreateAction::NextOccurrence);
+                            return false;
+                        }
+                    }
+                    true
+                });
+            });
+
+            for action in create_actions {
+                match action {
+                    MultiCreateAction::AddAbove | MultiCreateAction::AddBelow => {
+                        let down = matches!(action, MultiCreateAction::AddBelow);
+                        let ms = add_cursor_vertically(
+                            text,
+                            cached_galley.as_deref(),
+                            self.multi_selection.as_ref(),
+                            self.cursor_char,
+                            down,
+                        );
+                        if ms.is_multi() {
+                            let head = ms.primary().head;
+                            self.multi_selection = Some(ms);
+                            self.selection_range = None;
+                            self.popup_open = false;
+                            self.cursor_char = head;
+                            self.pending_cursor = Some((head, head));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    MultiCreateAction::NextOccurrence => {
+                        let live_range = egui::TextEdit::load_state(ui.ctx(), editor_id)
+                            .and_then(|s| s.cursor.char_range())
+                            .filter(|r| !r.is_empty())
+                            .map(|r| {
+                                let a = r.secondary.index.0.min(max_chars);
+                                let b = r.primary.index.0.min(max_chars);
+                                (a.min(b), a.max(b))
+                            })
+                            .or(self.selection_range);
+                        match add_next_occurrence(
+                            text,
+                            self.multi_selection.as_ref(),
+                            self.cursor_char,
+                            live_range,
+                        ) {
+                            NextOccurrenceResult::NoChange => {}
+                            NextOccurrenceResult::SingleSelection(a, b) => {
+                                self.clear_multi_selection();
+                                self.cursor_char = b;
+                                self.selection_range = Some((a, b));
+                                self.pending_cursor = Some((a, b));
+                                self.popup_open = false;
+                                ui.ctx().request_repaint();
+                            }
+                            NextOccurrenceResult::Multi(ms) => {
+                                let head = ms.primary().head;
+                                self.multi_selection = Some(ms);
+                                self.selection_range = None;
+                                self.popup_open = false;
+                                self.cursor_char = head;
+                                self.pending_cursor = Some((head, head));
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2e. Mouse multi-cursor & multi-selection: Ctrl+Click (add/toggle caret),
+        // Ctrl+Drag (add disjoint selection), Ctrl+Double-Click (add word selection),
+        // and Ctrl+Shift+Click (extend primary span while keeping all other spans).
+        if !self.rect_drag_active {
+            if !self.multi_drag_active
+                && ctrl_only_for_multi
+                && primary_pressed
+                && pointer_on_editor_layer
+                && pointer_in_editor_rect
+                && !ctx_menu_open
+            {
+                if let (Some(pos), Some(galley_pos), Some(galley)) =
+                    (pointer_pos, self.last_galley_pos, cached_galley.as_deref())
+                {
+                    let clicked_char =
+                        screen_pos_to_char_index(galley, galley_pos, pos).min(max_chars);
+                    let click_now = ui.input(|i| i.time);
+                    let is_ctrl_double_click = self.last_ctrl_click.is_some_and(|(prev_t, prev_c)| {
+                        prev_c == clicked_char && click_now > prev_t && (click_now - prev_t) <= 0.35
+                    });
+                    self.last_ctrl_click = if is_ctrl_double_click {
+                        None
+                    } else {
+                        Some((click_now, clicked_char))
+                    };
+                    self.rect_selection = None;
+                    self.popup_open = false;
+
+                    if shift_held && let Some(ms) = self.multi_selection.as_mut() {
+                        ms.set_primary_head(clicked_char, max_chars);
+                        self.multi_drag_active = true;
+                        self.multi_drag_toggle_idx = None;
+                        self.multi_drag_word_anchor = None;
+                        self.selection_range = None;
+                        self.cursor_char = clicked_char;
+                        self.pending_cursor = Some((clicked_char, clicked_char));
+                        self.pending_focus = true;
+                        ui.ctx().request_repaint();
+                    } else {
+                        let mut ms = if let Some(existing) = self.multi_selection.take() {
+                            existing
+                        } else {
+                            let existing_span = egui::TextEdit::load_state(ui.ctx(), editor_id)
+                                .and_then(|s| s.cursor.char_range())
+                                .map(|r| {
+                                    SelectionSpan::new(
+                                        r.secondary.index.0.min(max_chars),
+                                        r.primary.index.0.min(max_chars),
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    if let Some((a, b)) = self.selection_range {
+                                        SelectionSpan::new(a.min(max_chars), b.min(max_chars))
+                                    } else {
+                                        SelectionSpan::caret(self.cursor_char.min(max_chars))
+                                    }
+                                });
+                            MultiSelection::from_unmerged(vec![existing_span], 0, max_chars)
+                        };
+
+                        if is_ctrl_double_click {
+                            let (ws, we) = word_bounds_at(text, clicked_char);
+                            let word_span = SelectionSpan::new(ws, we);
+                            if let Some(caret_idx) = ms.find_caret_at(clicked_char) {
+                                ms.set_span_and_make_primary(caret_idx, word_span, max_chars);
+                            } else {
+                                ms.push_unmerged(word_span, max_chars);
+                            }
+                            self.multi_drag_toggle_idx = None;
+                            self.multi_drag_word_anchor = Some((ws, we));
+                        } else if ms.is_multi()
+                            && let Some(existing_idx) = ms.find_caret_at(clicked_char)
+                        {
+                            ms.set_primary_idx(existing_idx);
+                            self.multi_drag_toggle_idx = Some(existing_idx);
+                            self.multi_drag_word_anchor = None;
+                        } else if ms.len() == 1
+                            && ms.primary().is_empty()
+                            && ms.primary().head == clicked_char
+                        {
+                            self.multi_drag_toggle_idx = None;
+                            self.multi_drag_word_anchor = None;
+                        } else {
+                            ms.push_unmerged(SelectionSpan::caret(clicked_char), max_chars);
+                            self.multi_drag_toggle_idx = None;
+                            self.multi_drag_word_anchor = None;
+                        }
+
+                        let head = ms.primary().head;
+                        self.multi_selection = Some(ms);
+                        self.multi_drag_active = true;
+                        self.selection_range = None;
+                        self.cursor_char = head;
+                        self.pending_cursor = Some((head, head));
+                        self.pending_focus = true;
+                        ui.ctx().request_repaint();
+                    }
+                }
+            } else if self.multi_drag_active {
+                if let (Some(pos), Some(galley_pos), Some(galley), Some(ms)) = (
+                    ui.ctx().pointer_latest_pos().or(pointer_pos),
+                    self.last_galley_pos,
+                    cached_galley.as_deref(),
+                    self.multi_selection.as_mut(),
+                ) {
+                    let dragged_char =
+                        screen_pos_to_char_index(galley, galley_pos, pos).min(max_chars);
+                    if let Some((wa0, wa1)) = self.multi_drag_word_anchor {
+                        let (wb0, wb1) = word_bounds_at(text, dragged_char);
+                        let new_span = if wb0 < wa0 {
+                            SelectionSpan::new(wa1, wb0)
+                        } else {
+                            SelectionSpan::new(wa0, wb1.max(wa1))
+                        };
+                        if new_span != ms.primary() {
+                            ms.set_primary_span(new_span, max_chars);
+                            self.cursor_char = new_span.head;
+                            self.pending_cursor = Some((new_span.head, new_span.head));
+                            ui.ctx().request_repaint();
+                        }
+                    } else if dragged_char != ms.primary().head {
+                        // Dragging away from a pending toggle-remove caret converts it into a
+                        // selection instead of removing it.
+                        self.multi_drag_toggle_idx = None;
+                        ms.set_primary_head(dragged_char, max_chars);
+                        self.cursor_char = dragged_char;
+                        self.pending_cursor = Some((dragged_char, dragged_char));
+                        ui.ctx().request_repaint();
+                    }
+                }
+
+                if primary_down {
+                    self.selection_range = None;
+                    self.pending_focus = true;
+                } else {
+                    self.multi_drag_active = false;
+                    self.multi_drag_word_anchor = None;
+                    if let Some(mut ms) = self.multi_selection.take() {
+                        if let Some(toggle_idx) = self.multi_drag_toggle_idx.take() {
+                            ms.remove_at(toggle_idx);
+                        }
+                        ms.normalize(max_chars);
+                        if ms.is_multi() {
+                            let head = ms.primary().head;
+                            self.cursor_char = head;
+                            self.selection_range = None;
+                            self.pending_cursor = Some((head, head));
+                            self.multi_selection = Some(ms);
+                        } else {
+                            let only = ms.primary();
+                            self.cursor_char = only.head;
+                            self.selection_range = (!only.is_empty())
+                                .then_some((only.min(), only.max()));
+                            self.pending_cursor = Some((only.anchor, only.head));
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+            } else if primary_pressed
+                && pointer_on_editor_layer
+                && !ctrl_only_for_multi
+                && !alt_only_for_drag
+                && let Some(ms) = self.multi_selection.take()
+            {
+                if shift_held {
+                    let p = ms.primary();
+                    self.pending_cursor = Some((p.anchor, p.head));
+                }
+                self.clear_multi_selection();
+            }
+        }
+
+        // 2f. Keyboard navigation, editing & clipboard while multi-selection is active.
+        if let Some(mut active_multi) = self.multi_selection.clone()
+            && !self.multi_drag_active
+            && ui.memory(|m| m.has_focus(editor_id))
+        {
+            enum MultiInputAction {
+                Copy,
+                Cut,
+                Paste(String),
+                Insert(String),
+                Backspace { word: bool },
+                Delete { word: bool },
+                Move { key: Key, shift: bool, word: bool },
+                Escape,
+                CancelPassthrough,
+            }
+
+            let mut actions: Vec<MultiInputAction> = Vec::new();
+            ui.ctx().input_mut(|input| {
+                input.events.retain(|event| match event {
+                    Event::Copy => {
+                        actions.push(MultiInputAction::Copy);
+                        false
+                    }
+                    Event::Cut => {
+                        actions.push(MultiInputAction::Cut);
+                        false
+                    }
+                    Event::Paste(pasted) => {
+                        actions.push(MultiInputAction::Paste(pasted.clone()));
+                        false
+                    }
+                    Event::Text(inserted)
+                        if !inserted.is_empty()
+                            && !inserted.chars().all(|c| c == '\n' || c == '\r') =>
+                    {
+                        actions.push(MultiInputAction::Insert(inserted.clone()));
+                        false
+                    }
+                    Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                        actions.push(MultiInputAction::Insert(nl.to_owned()));
+                        false
+                    }
+                    Event::Key {
+                        key: Key::Tab,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none() => {
+                        actions.push(MultiInputAction::Insert("\t".to_owned()));
+                        false
+                    }
+                    Event::Key {
+                        key: Key::Backspace,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.alt => {
+                        actions.push(MultiInputAction::Backspace {
+                            word: modifiers.ctrl || modifiers.command,
+                        });
+                        false
+                    }
+                    Event::Key {
+                        key: Key::Delete,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.alt => {
+                        actions.push(MultiInputAction::Delete {
+                            word: modifiers.ctrl || modifiers.command,
+                        });
+                        false
+                    }
+                    Event::Key {
+                        key:
+                            key @ (Key::ArrowLeft
+                            | Key::ArrowRight
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::Home
+                            | Key::End),
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.alt => {
+                        actions.push(MultiInputAction::Move {
+                            key: *key,
+                            shift: modifiers.shift,
+                            word: modifiers.ctrl || modifiers.command,
+                        });
+                        false
+                    }
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    } => {
+                        actions.push(MultiInputAction::Escape);
+                        false
+                    }
+                    Event::Key {
+                        key: Key::PageUp | Key::PageDown,
+                        pressed: true,
+                        ..
+                    } => {
+                        actions.push(MultiInputAction::CancelPassthrough);
+                        true
+                    }
+                    Event::Key {
+                        key: Key::A,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.command => {
+                        actions.push(MultiInputAction::CancelPassthrough);
+                        true
+                    }
+                    _ => true,
+                });
+            });
+
+            let now = ui.input(|i| i.time);
+            let mut keep_multi = true;
+            let mut multi_mutated = false;
+
+            for action in actions {
+                if !keep_multi {
+                    break;
+                }
+                let active_galley = if multi_mutated {
+                    None
+                } else {
+                    cached_galley.as_deref()
+                };
+                match action {
+                    MultiInputAction::Copy => {
+                        if let Some(extracted) = extract_multi_text(text, &active_multi) {
+                            ui.ctx().copy_text(extracted);
+                        }
+                    }
+                    MultiInputAction::Cut => {
+                        if let Some(extracted) = extract_multi_text(text, &active_multi) {
+                            ui.ctx().copy_text(extracted);
+                            let before_cursor = self.current_cursor_pair(text);
+                            let (patches, updated) = replace_multi_text(text, &active_multi, "");
+                            let new_cursor = updated.primary().head;
+                            active_multi = updated;
+                            keep_multi = active_multi.is_multi();
+                            self.cursor_char = new_cursor;
+                            self.pending_cursor = Some((new_cursor, new_cursor));
+                            if !patches.is_empty() {
+                                self.undo_stack.push_patches(
+                                    patches,
+                                    before_cursor,
+                                    (new_cursor, new_cursor),
+                                    EditKind::Discrete,
+                                    now,
+                                );
+                                multi_mutated = true;
+                            }
+                        }
+                    }
+                    MultiInputAction::Paste(pasted) => {
+                        let before_cursor = self.current_cursor_pair(text);
+                        let (patches, updated) = paste_multi_text(text, &active_multi, &pasted);
+                        let new_cursor = updated.primary().head;
+                        active_multi = updated;
+                        keep_multi = active_multi.is_multi();
+                        self.cursor_char = new_cursor;
+                        self.pending_cursor = Some((new_cursor, new_cursor));
+                        if !patches.is_empty() {
+                            self.undo_stack.push_patches(
+                                patches,
+                                before_cursor,
+                                (new_cursor, new_cursor),
+                                EditKind::Discrete,
+                                now,
+                            );
+                            multi_mutated = true;
+                        }
+                    }
+                    MultiInputAction::Insert(inserted) => {
+                        let before_cursor = self.current_cursor_pair(text);
+                        let (patches, updated) =
+                            replace_multi_text(text, &active_multi, &inserted);
+                        let new_cursor = updated.primary().head;
+                        active_multi = updated;
+                        keep_multi = active_multi.is_multi();
+                        self.cursor_char = new_cursor;
+                        self.pending_cursor = Some((new_cursor, new_cursor));
+                        if !patches.is_empty() {
+                            self.undo_stack.push_patches(
+                                patches,
+                                before_cursor,
+                                (new_cursor, new_cursor),
+                                EditKind::Discrete,
+                                now,
+                            );
+                            multi_mutated = true;
+                        }
+                    }
+                    MultiInputAction::Backspace { word } => {
+                        let before_cursor = self.current_cursor_pair(text);
+                        let (patches, updated) = backspace_multi(text, &active_multi, word);
+                        let new_cursor = updated.primary().head;
+                        active_multi = updated;
+                        keep_multi = active_multi.is_multi();
+                        self.cursor_char = new_cursor;
+                        self.pending_cursor = Some((new_cursor, new_cursor));
+                        if !patches.is_empty() {
+                            self.undo_stack.push_patches(
+                                patches,
+                                before_cursor,
+                                (new_cursor, new_cursor),
+                                EditKind::Discrete,
+                                now,
+                            );
+                            multi_mutated = true;
+                        }
+                    }
+                    MultiInputAction::Delete { word } => {
+                        let before_cursor = self.current_cursor_pair(text);
+                        let (patches, updated) = delete_forward_multi(text, &active_multi, word);
+                        let new_cursor = updated.primary().head;
+                        active_multi = updated;
+                        keep_multi = active_multi.is_multi();
+                        self.cursor_char = new_cursor;
+                        self.pending_cursor = Some((new_cursor, new_cursor));
+                        if !patches.is_empty() {
+                            self.undo_stack.push_patches(
+                                patches,
+                                before_cursor,
+                                (new_cursor, new_cursor),
+                                EditKind::Discrete,
+                                now,
+                            );
+                            multi_mutated = true;
+                        }
+                    }
+                    MultiInputAction::Move { key, shift, word } => {
+                        let updated = move_multi_selection(
+                            text,
+                            active_galley,
+                            &active_multi,
+                            key,
+                            shift,
+                            word,
+                        );
+                        active_multi = updated;
+                        keep_multi = active_multi.is_multi();
+                        let p = active_multi.primary();
+                        self.cursor_char = p.head;
+                        if keep_multi {
+                            self.pending_cursor = Some((p.head, p.head));
+                        } else {
+                            self.pending_cursor = Some((p.anchor, p.head));
+                            self.selection_range =
+                                (!p.is_empty()).then_some((p.min(), p.max()));
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                    MultiInputAction::Escape => {
+                        let head = active_multi.primary().head;
+                        self.cursor_char = head;
+                        self.selection_range = None;
+                        self.pending_cursor = Some((head, head));
+                        keep_multi = false;
+                        ui.ctx().request_repaint();
+                    }
+                    MultiInputAction::CancelPassthrough => {
+                        keep_multi = false;
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+
+            if keep_multi {
+                self.multi_selection = Some(active_multi);
+                self.selection_range = None;
+            } else {
+                self.clear_multi_selection();
+            }
+
+            if multi_mutated {
+                changed = true;
+                text_hash = hash_str(text);
+                (line_count, max_chars) = self.resolve_text_meta(text, text_hash);
+                ui.ctx().request_repaint();
+            }
+        }
+
         // Apply any pending cursor / focus before TextEdit::show loads its state.
         if let Some((start_char, end_char)) = self.pending_cursor.take() {
             let start_c = CCursor::new(start_char.min(max_chars));
@@ -1072,7 +1739,11 @@ impl EditorState {
                 .set_char_range(Some(CCursorRange::two(start_c, end_c)));
             te_state.store(ui.ctx(), editor_id);
         }
-        if self.pending_focus || self.context_menu_open || self.rect_drag_active {
+        if self.pending_focus
+            || self.context_menu_open
+            || self.rect_drag_active
+            || self.multi_drag_active
+        {
             self.pending_focus = false;
             ui.memory_mut(|mem| mem.request_focus(editor_id));
         }
@@ -1088,6 +1759,7 @@ impl EditorState {
         });
         let primary_on_editor = primary_pressed && pointer_on_editor_layer;
         let preserved_selection_range: Option<CCursorRange> = if self.rect_selection.is_none()
+            && self.multi_selection.is_none()
             && (secondary_only_input || (self.context_menu_open && !primary_on_editor))
         {
             egui::TextEdit::load_state(ui.ctx(), editor_id)
@@ -1108,11 +1780,16 @@ impl EditorState {
         };
 
         // Avoid surrendering focus from TextEdit when clicking an item in the floating popup,
-        // in an open editor context menu, or during an Alt-drag rectangular selection.
+        // in an open editor context menu, or during an Alt/Ctrl-drag selection.
         let prev_surrender = ui
             .ctx()
             .options(|opts| opts.input_options.surrender_focus_on);
-        if pointer_on_popup || ctx_menu_open || secondary_only_input || self.rect_drag_active {
+        if pointer_on_popup
+            || ctx_menu_open
+            || secondary_only_input
+            || self.rect_drag_active
+            || self.multi_drag_active
+        {
             ui.ctx().options_mut(|opts| {
                 opts.input_options.surrender_focus_on = SurrenderFocusOn::Never;
             });
@@ -1143,6 +1820,8 @@ impl EditorState {
         let popup_open = self.popup_open;
         let rect_drag_active = self.rect_drag_active;
         let rect_selection_snapshot = self.rect_selection;
+        let multi_drag_active = self.multi_drag_active;
+        let multi_selection_snapshot = self.multi_selection.clone();
         let initial_text_len = text.len();
         let initial_text_hash = text_hash;
         let before_edit_cursor = self.current_cursor_pair(text);
@@ -1178,6 +1857,7 @@ impl EditorState {
             let mut gutter_x_range: Option<(f32, f32)> = None;
             let diff_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
             let rect_sel_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
+            let multi_sel_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1281,7 +1961,7 @@ impl EditorState {
                 let mut diff_buf = DiffBuffer::new(text);
                 let te_output = egui::TextEdit::multiline(&mut diff_buf)
                     .id(editor_id)
-                    .interactive(!rect_drag_active)
+                    .interactive(!(rect_drag_active || multi_drag_active))
                     .desired_width(f32::INFINITY)
                     .min_size(vec2(editor_width, min_viewport_h))
                     .frame(egui::Frame::NONE)
@@ -1292,7 +1972,8 @@ impl EditorState {
                         vertical_arrows: true,
                         tab: true,
                         escape: (popup_open && file_type == FileType::Markdown)
-                            || rect_selection_snapshot.is_some(),
+                            || rect_selection_snapshot.is_some()
+                            || multi_selection_snapshot.is_some(),
                     })
                     .layouter(&mut layouter)
                     .show(ui);
@@ -1355,6 +2036,20 @@ impl EditorState {
                     te_output.galley_pos,
                     rect_sel,
                     rect_char_width,
+                    palette,
+                    show_carets,
+                );
+            }
+
+            if let Some(multi_sel) = multi_selection_snapshot.as_ref() {
+                let show_carets =
+                    te_output.response.has_focus() || multi_drag_active || ctx_menu_open;
+                paint_multi_selection(
+                    ui,
+                    multi_sel_bg_shape_idx,
+                    &te_output.galley,
+                    te_output.galley_pos,
+                    multi_sel,
                     palette,
                     show_carets,
                 );
@@ -1452,6 +2147,12 @@ impl EditorState {
             if secondary_only_input || self.context_menu_open {
                 ui.memory_mut(|mem| mem.request_focus(editor_id));
             }
+        } else if let Some(multi_sel) = self.multi_selection.as_ref() {
+            self.cursor_char = multi_sel.primary().head.min(max_chars);
+            self.selection_range = None;
+            if secondary_only_input || self.context_menu_open {
+                ui.memory_mut(|mem| mem.request_focus(editor_id));
+            }
         } else if let Some(preserved) = preserved_selection_range {
             let primary = preserved.primary.index.0.min(max_chars);
             let secondary = preserved.secondary.index.0.min(max_chars);
@@ -1524,6 +2225,7 @@ impl EditorState {
         let has_focus = te_output.response.has_focus();
         let should_query = is_markdown
             && self.rect_selection.is_none()
+            && self.multi_selection.is_none()
             && (explicit_trigger
                 || (has_focus
                     && (te_changed
@@ -1630,6 +2332,7 @@ impl EditorState {
         self.cursor_char = new_cursor.min(max_chars);
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.clear_multi_selection();
         self.selection_range = None;
         self.pending_cursor = Some((self.cursor_char, self.cursor_char));
         self.pending_focus = true;
@@ -1676,6 +2379,7 @@ impl EditorState {
     fn apply_format_action_inner(&mut self, text: &mut String, action: FormatAction) -> bool {
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.clear_multi_selection();
         let (start_char, end_char) = self.active_char_range(text);
         let start_byte = char_to_byte(text, start_char);
         let end_byte = char_to_byte(text, end_char);
@@ -1944,6 +2648,7 @@ impl EditorState {
     pub fn insert_text_at_cursor(&mut self, text: &mut String, snippet: &str) -> bool {
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.clear_multi_selection();
         let (start_char, end_char) = self.active_char_range(text);
         if snippet.is_empty() && start_char == end_char {
             return false;
@@ -1974,6 +2679,7 @@ impl EditorState {
         self.cursor_char = char_idx;
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.clear_multi_selection();
         self.selection_range = None;
         self.pending_cursor = Some((char_idx, char_idx));
         self.pending_focus = true;
@@ -4266,5 +4972,437 @@ mod tests {
         for line in &extracted_lines {
             assert!(line.chars().count() <= 6, "unexpected wide slice: {line:?}");
         }
+    }
+
+    #[test]
+    fn editor_ctrl_click_multi_cursor_typing_toggle_off_and_atomic_undo() {
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = "alpha\nbeta\ngamma".to_owned();
+        let original = text.clone();
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0));
+
+        let run_frame = |ed: &mut EditorState, text: &mut String, events: Vec<Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ed.show_for_file_type(
+                        ui,
+                        text,
+                        FileType::Markdown,
+                        CsvDelimiter::Auto,
+                        true,
+                        None,
+                        &[],
+                        &palette,
+                        ZoomState::default(),
+                        true,
+                        &i18n,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        // Frame 1: initial layout + cache galley.
+        run_frame(&mut ed, &mut text, vec![]);
+        let galley_pos = ed.last_galley_pos.expect("galley_pos cached");
+        let galley = ed.cached_galley_for(&text).expect("galley cached");
+        assert!(galley.rows.len() >= 3);
+
+        let pos_at = |row_idx: usize, col: usize| {
+            let r = &galley.rows[row_idx];
+            let x = if col < r.glyphs.len() {
+                r.glyphs[col].pos.x + 0.5
+            } else {
+                r.size.x + 1.0
+            };
+            pos2(
+                galley_pos.x + r.pos.x + x,
+                galley_pos.y + r.pos.y + r.size.y * 0.5,
+            )
+        };
+
+        let p0 = pos_at(0, 0);
+        let p1 = pos_at(1, 0);
+        let p2 = pos_at(2, 0);
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+
+        // Focus editor at (0, 0).
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![
+                Event::PointerMoved(p0),
+                Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![Event::PointerButton {
+                pos: p0,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(ed.multi_selection().is_none());
+
+        // Ctrl+Click row 1 col 0 -> 2 carets.
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![
+                Event::ModifiersChanged(ctrl),
+                Event::PointerMoved(p1),
+                Event::PointerButton {
+                    pos: p1,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: ctrl,
+                },
+            ],
+        );
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: ctrl,
+            }],
+        );
+        assert_eq!(ed.multi_selection().expect("2 carets").len(), 2);
+
+        // Ctrl+Click row 2 col 0 -> 3 carets.
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![
+                Event::PointerMoved(p2),
+                Event::PointerButton {
+                    pos: p2,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: ctrl,
+                },
+            ],
+        );
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![Event::PointerButton {
+                pos: p2,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: ctrl,
+            }],
+        );
+        assert_eq!(ed.multi_selection().expect("3 carets").len(), 3);
+
+        // Ctrl+Click row 1 col 0 again -> toggles that caret off (back to 2 carets: row 0 & row 2).
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![
+                Event::PointerMoved(p1),
+                Event::PointerButton {
+                    pos: p1,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: ctrl,
+                },
+            ],
+        );
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: ctrl,
+            }],
+        );
+        assert_eq!(ed.multi_selection().expect("2 carets after toggle").len(), 2);
+
+        // Type "- " at both remaining carets.
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![
+                Event::ModifiersChanged(Modifiers::NONE),
+                Event::Text("- ".to_owned()),
+            ],
+        );
+        assert_eq!(text, "- alpha\nbeta\n- gamma");
+        assert_eq!(ed.multi_selection().expect("still 2 carets").len(), 2);
+
+        // Escape collapses multi-selection to single cursor.
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(ed.multi_selection().is_none());
+
+        // Single atomic undo reverts both lines at once.
+        assert!(ed.undo(&ctx, &mut text));
+        assert_eq!(text, original);
+    }
+
+    #[test]
+    fn editor_ctrl_drag_disjoint_multi_selection_paste_and_right_click_preserve() {
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = "one two three\nfour five six".to_owned();
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0));
+
+        let run_frame = |ed: &mut EditorState, text: &mut String, events: Vec<Event>| -> Vec<egui::OutputCommand> {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ed.show_for_file_type(
+                        ui,
+                        text,
+                        FileType::Markdown,
+                        CsvDelimiter::Auto,
+                        true,
+                        None,
+                        &[],
+                        &palette,
+                        ZoomState::default(),
+                        true,
+                        &i18n,
+                    );
+                },
+            );
+            let cmds = out.platform_output.commands.clone();
+            out.textures_delta.clear();
+            cmds
+        };
+
+        run_frame(&mut ed, &mut text, vec![]);
+        let galley_pos = ed.last_galley_pos.expect("galley_pos cached");
+        let galley = ed.cached_galley_for(&text).expect("galley cached");
+
+        let pos_at = |row_idx: usize, col: usize| {
+            let r = &galley.rows[row_idx];
+            let x = if col < r.glyphs.len() {
+                r.glyphs[col].pos.x + 0.5
+            } else {
+                r.size.x + 1.0
+            };
+            pos2(
+                galley_pos.x + r.pos.x + x,
+                galley_pos.y + r.pos.y + r.size.y * 0.5,
+            )
+        };
+
+        // Pre-select "one" [0..3] via pending cursor and focus editor.
+        ed.cursor_char = 3;
+        ed.selection_range = Some((0, 3));
+        ed.pending_cursor = Some((0, 3));
+        ed.pending_focus = true;
+        run_frame(&mut ed, &mut text, vec![]);
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let drag_start = pos_at(1, 5); // start of "five"
+        let drag_end = pos_at(1, 9); // end of "five"
+
+        // Ctrl+Drag across "five" on row 1.
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![
+                Event::ModifiersChanged(ctrl),
+                Event::PointerMoved(drag_start),
+                Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: ctrl,
+                },
+            ],
+        );
+        assert!(ed.multi_drag_active);
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![
+                Event::PointerMoved(drag_end),
+                Event::PointerButton {
+                    pos: drag_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: ctrl,
+                },
+            ],
+        );
+        assert!(!ed.multi_drag_active);
+
+        let ms = ed.multi_selection().expect("disjoint multi-selection active").clone();
+        assert_eq!(ms.len(), 2);
+        assert_eq!(
+            extract_multi_text(&text, &ms).as_deref(),
+            Some("one\nfive")
+        );
+
+        // Right-click must preserve the multi-selection.
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![
+                Event::ModifiersChanged(Modifiers::NONE),
+                Event::PointerMoved(drag_start),
+                Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(ed.multi_selection(), Some(&ms));
+
+        // Copy emits joined multi-selection text.
+        let copy_cmds = run_frame(&mut ed, &mut text, vec![Event::Copy]);
+        assert!(
+            copy_cmds
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "one\nfive")),
+            "expected CopyText(\"one\\nfive\"), got {copy_cmds:?}"
+        );
+
+        // Paste 2 lines -> distributes into the 2 disjoint selections.
+        run_frame(&mut ed, &mut text, vec![Event::Paste("FIRST\nSECOND".to_owned())]);
+        assert_eq!(text, "FIRST two three\nfour SECOND six");
+    }
+
+    #[test]
+    fn editor_ctrl_d_and_ctrl_shift_arrows_multi_selection() {
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = "foo bar foo\nbaz foo".to_owned();
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0));
+
+        let run_frame = |ed: &mut EditorState, text: &mut String, events: Vec<Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ed.show_for_file_type(
+                        ui,
+                        text,
+                        FileType::Markdown,
+                        CsvDelimiter::Auto,
+                        true,
+                        None,
+                        &[],
+                        &palette,
+                        ZoomState::default(),
+                        true,
+                        &i18n,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        // Focus editor at char 1 (inside first "foo").
+        ed.cursor_char = 1;
+        ed.pending_cursor = Some((1, 1));
+        ed.pending_focus = true;
+        run_frame(&mut ed, &mut text, vec![]);
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_d = Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        };
+
+        // 1st Ctrl+D selects first "foo".
+        run_frame(&mut ed, &mut text, vec![ctrl_d.clone()]);
+        assert!(ed.multi_selection().is_none());
+        assert_eq!(ed.selection_range, Some((0, 3)));
+
+        // 2nd & 3rd Ctrl+D add the other two "foo"s.
+        run_frame(&mut ed, &mut text, vec![ctrl_d.clone()]);
+        assert_eq!(ed.multi_selection().expect("2 foos").len(), 2);
+        run_frame(&mut ed, &mut text, vec![ctrl_d]);
+        assert_eq!(ed.multi_selection().expect("3 foos").len(), 3);
+
+        // Replace all 3 occurrences by typing "qux".
+        run_frame(&mut ed, &mut text, vec![Event::Text("qux".to_owned())]);
+        assert_eq!(text, "qux bar qux\nbaz qux");
+
+        // Ctrl+Shift+ArrowLeft selects all 3 "qux" words back.
+        run_frame(
+            &mut ed,
+            &mut text,
+            vec![Event::Key {
+                key: Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_shift,
+            }],
+        );
+        let ms = ed.multi_selection().expect("3 qux words selected");
+        assert_eq!(
+            extract_multi_text(&text, ms).as_deref(),
+            Some("qux\nqux\nqux")
+        );
     }
 }

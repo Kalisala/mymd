@@ -326,14 +326,16 @@ pub fn apply_native_window_theme<H: raw_window_handle::HasWindowHandle>(
 pub fn apply_native_window_theme<T>(_window: &T, _palette: &ThemePalette) {}
 
 /// Install a lightweight Windows subclass that suppresses:
-/// 1. Auto-repeated bare `Alt` (`WM_SYSKEYDOWN` with `VK_MENU` and repeat bit set), which
-///    otherwise floods `winit`/`DefWindowProcW`/`egui-winit` at ~30 Hz while holding `Alt`
-///    during rectangular mouse selection.
+/// 1. Auto-repeated bare modifier keydowns (`Shift`, `Ctrl`, `Alt` on `WM_KEYDOWN` / `WM_SYSKEYDOWN`
+///    with the repeat bit set), which otherwise flood `winit`/`DefWindowProcW`/`egui-winit` at ~30 Hz
+///    while holding `Alt`, `Ctrl`, or `Shift` during mouse/keyboard text selection.
 /// 2. Bare `Alt` menu-bar activation (`WM_SYSCOMMAND` with `SC_KEYMENU` and `lParam == 0`),
 ///    preventing Windows from entering a modal menu loop on `Alt` release while keeping
 ///    `Alt+Space`, `Alt+F4`, `Alt+Tab`, and all `Alt+<key>` shortcuts intact.
 #[cfg(target_os = "windows")]
-pub fn install_windows_alt_key_hook<H: raw_window_handle::HasWindowHandle>(handle_provider: &H) {
+pub fn install_windows_modifier_key_hook<H: raw_window_handle::HasWindowHandle>(
+    handle_provider: &H,
+) {
     use std::ffi::c_void;
 
     use raw_window_handle::RawWindowHandle;
@@ -347,9 +349,18 @@ pub fn install_windows_alt_key_hook<H: raw_window_handle::HasWindowHandle>(handl
     let hwnd = win32.hwnd.get() as *mut c_void;
 
     const WM_NCDESTROY: u32 = 0x0082;
+    const WM_KEYDOWN: u32 = 0x0100;
     const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_SYSCOMMAND: u32 = 0x0112;
+    const VK_SHIFT: usize = 0x10;
+    const VK_CONTROL: usize = 0x11;
     const VK_MENU: usize = 0x12;
+    const VK_LSHIFT: usize = 0xA0;
+    const VK_RSHIFT: usize = 0xA1;
+    const VK_LCONTROL: usize = 0xA2;
+    const VK_RCONTROL: usize = 0xA3;
+    const VK_LMENU: usize = 0xA4;
+    const VK_RMENU: usize = 0xA5;
     const SC_KEYMENU: usize = 0xF100;
     const KF_REPEAT_MASK: isize = 1 << 30;
     const SUBCLASS_ID: usize = 0x4D59_4D44_414C; // "MYMDAL"
@@ -384,7 +395,7 @@ pub fn install_windows_alt_key_hook<H: raw_window_handle::HasWindowHandle>(handl
         ) -> isize;
     }
 
-    unsafe extern "system" fn alt_key_subclass_proc(
+    unsafe extern "system" fn modifier_key_subclass_proc(
         hwnd: *mut c_void,
         msg: u32,
         wparam: usize,
@@ -394,13 +405,28 @@ pub fn install_windows_alt_key_hook<H: raw_window_handle::HasWindowHandle>(handl
     ) -> isize {
         if msg == WM_NCDESTROY {
             unsafe {
-                let _ = RemoveWindowSubclass(hwnd, alt_key_subclass_proc, uid_subclass);
+                let _ = RemoveWindowSubclass(hwnd, modifier_key_subclass_proc, uid_subclass);
                 return DefSubclassProc(hwnd, msg, wparam, lparam);
             }
         }
-        // Drop auto-repeated bare Alt keydowns (initial press still goes through so winit
-        // updates ModifiersState::ALT immediately; Alt+<other key> has wparam != VK_MENU).
-        if msg == WM_SYSKEYDOWN && wparam == VK_MENU && (lparam & KF_REPEAT_MASK) != 0 {
+        // Drop auto-repeated bare Shift/Ctrl/Alt keydowns (initial presses still go through so
+        // winit updates ModifiersState immediately; combinations like Ctrl+C / Shift+Arrow have
+        // a non-modifier wparam and auto-repeat normally).
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+            && (lparam & KF_REPEAT_MASK) != 0
+            && matches!(
+                wparam,
+                VK_SHIFT
+                    | VK_CONTROL
+                    | VK_MENU
+                    | VK_LSHIFT
+                    | VK_RSHIFT
+                    | VK_LCONTROL
+                    | VK_RCONTROL
+                    | VK_LMENU
+                    | VK_RMENU
+            )
+        {
             return 0;
         }
         // Prevent bare Alt release from activating a non-existent native menu bar, while
@@ -412,12 +438,12 @@ pub fn install_windows_alt_key_hook<H: raw_window_handle::HasWindowHandle>(handl
     }
 
     unsafe {
-        let _ = SetWindowSubclass(hwnd, alt_key_subclass_proc, SUBCLASS_ID, 0);
+        let _ = SetWindowSubclass(hwnd, modifier_key_subclass_proc, SUBCLASS_ID, 0);
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn install_windows_alt_key_hook<T>(_handle_provider: &T) {}
+pub fn install_windows_modifier_key_hook<T>(_handle_provider: &T) {}
 
 #[cfg(target_os = "windows")]
 fn apply_windows_dwm_theme(hwnd: *mut std::ffi::c_void, palette: &ThemePalette) {

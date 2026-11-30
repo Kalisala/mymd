@@ -181,7 +181,7 @@ impl MyMdApp {
         let active_palette = themes.get(&resolved_id).clone();
         theme::apply_egui_visuals(&cc.egui_ctx, &active_palette);
         theme::apply_native_window_theme(cc, &active_palette);
-        theme::install_windows_alt_key_hook(cc);
+        theme::install_windows_modifier_key_hook(cc);
 
         let doc = if let Some(path) = initial_file {
             match Document::open(path.clone()) {
