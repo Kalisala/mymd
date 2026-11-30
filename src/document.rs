@@ -231,7 +231,7 @@ impl Document {
 
     pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
         let (bytes, endings) = self.disk_format.encode(&self.saved_content, &self.content);
-        std::fs::write(&path, bytes)
+        crate::safe_save::write(&path, &bytes)
             .map_err(|err| format!("Failed to write '{}': {err}", path.display()))?;
         self.disk_format.endings = endings;
         self.path = Some(path);

@@ -28,6 +28,8 @@ const TOOLBAR_BTN_H: f32 = 32.0;
 pub const APP_AUTHOR: &str = "Kai fong Chang";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_LICENSE_NAME: &str = "MIT";
+use crate::editor::code_edit::{IndentStyle, render_line_menu};
+
 pub const LICENSE_TEXT: &str = include_str!("../LICENSE");
 pub const THIRD_PARTY_NOTICES_TEXT: &str = include_str!("../THIRD_PARTY_NOTICES.txt");
 
@@ -1316,6 +1318,10 @@ fn render_edit_menu(
                 actions.push(ToolbarAction::Edit(act));
                 ui.close();
             }
+        }
+
+        if let Some(act) = render_line_menu(ui, file_type, i18n) {
+            actions.push(ToolbarAction::Edit(act));
         }
 
         if file_type.supports_preview() {
@@ -2858,6 +2864,25 @@ pub fn render_outline_panel(
 }
 
 /// Render the bottom status bar (file path, dirty indicator, cursor position, stats, theme, zoom pill).
+const STATUS_RESERVED_WIDTH: f32 = 760.0;
+
+/// Drop characters from the front of `text` until it fits `max_width`.
+fn elide_start(ui: &Ui, text: &str, size: f32, max_width: f32) -> String {
+    let width = |s: String| {
+        ui.painter()
+            .layout_no_wrap(s, FontId::proportional(size), Color32::WHITE)
+            .size()
+            .x
+    };
+    if width(text.to_owned()) <= max_width {
+        return text.to_owned();
+    }
+    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let first_fit =
+        starts.partition_point(|&i| width(format!("…{}", &text[i..])) > max_width);
+    format!("…{}", starts.get(first_fit).map_or("", |&i| &text[i..]))
+}
+
 pub fn render_status_bar(
     ui: &mut Ui,
     doc: &Document,
@@ -2865,6 +2890,7 @@ pub fn render_status_bar(
     active_palette: &ThemePalette,
     zoom: ZoomState,
     structured_status: Option<(&str, bool)>,
+    indent: Option<IndentStyle>,
     update_state: &UpdateState,
     i18n: &I18n,
 ) -> Vec<ToolbarAction> {
@@ -2881,11 +2907,18 @@ pub fn render_status_bar(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| doc.display_title());
 
-        ui.label(
-            RichText::new(path_display)
+        // Leave room for everything else on the bar; the end of a path identifies the file.
+        let max_path_w = (ui.available_width() - STATUS_RESERVED_WIDTH).max(90.0);
+        let shown = elide_start(ui, &path_display, 12.5, max_path_w);
+        let elided = shown != path_display;
+        let path_resp = ui.label(
+            RichText::new(shown)
                 .size(12.5)
                 .color(ui_colors.text_primary.to_color32()),
         );
+        if elided {
+            path_resp.on_hover_text(path_display);
+        }
 
         if doc.is_dirty() {
             ui.label(
@@ -2908,6 +2941,21 @@ pub fn render_status_bar(
             .size(12.5)
             .color(ui_colors.text_muted.to_color32()),
         );
+
+        if let Some(style) = indent {
+            status_sep(ui, ui_colors.border.to_color32());
+            let label = match style {
+                IndentStyle::Tabs => i18n.t("status_bar.indent_tabs").to_owned(),
+                IndentStyle::Spaces(n) => {
+                    i18n.tf("status_bar.indent_spaces", &[("count", &n.to_string())])
+                }
+            };
+            ui.label(
+                RichText::new(label)
+                    .size(12.5)
+                    .color(ui_colors.text_muted.to_color32()),
+            );
+        }
 
         status_sep(ui, ui_colors.border.to_color32());
 
@@ -4375,6 +4423,7 @@ mod tests {
                     &palette,
                     config.zoom,
                     None,
+                    Some(IndentStyle::Spaces(4)),
                     &state,
                     &i18n,
                 );
@@ -4453,6 +4502,7 @@ mod tests {
                         &palette,
                         config.zoom,
                         structured_status,
+                        None,
                         &UpdateState::Idle,
                         &i18n,
                     );

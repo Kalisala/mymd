@@ -1044,6 +1044,13 @@ pub enum EditAction {
     SelectAll,
     Find,
     Replace,
+    Indent,
+    Outdent,
+    ToggleComment,
+    MoveLineUp,
+    MoveLineDown,
+    DuplicateLine,
+    GoToLine,
     TriggerCompletions,
     RevealInPreview,
 }

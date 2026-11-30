@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod intellisense;
 pub mod model;
 pub mod preview;
+pub mod safe_save;
 pub mod shell_integration;
 pub mod structured;
 pub mod theme;

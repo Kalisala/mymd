@@ -1,3 +1,4 @@
+pub mod code_edit;
 pub mod diff;
 pub mod find;
 mod find_icons;
@@ -213,6 +214,7 @@ pub struct EditorState {
     undo_stack: UndoStack,
     builtin_undoer_disabled: bool,
     find: find::FindState,
+    code_input: code_edit::CodeInputState,
 }
 
 impl EditorState {
@@ -289,6 +291,12 @@ impl EditorState {
         self.clear_multi_selection();
         self.builtin_undoer_disabled = false;
         self.disable_builtin_text_edit_undoer(ctx);
+    }
+
+    /// Give the editor keyboard focus on the next frame.
+    pub fn focus(&mut self) {
+        self.pending_focus = true;
+        self.context_menu_open = false;
     }
 
     pub fn has_selection(&self) -> bool {
@@ -766,6 +774,9 @@ impl EditorState {
             }
         }
 
+        changed |= self.handle_code_keys(ui.ctx(), text, file_type);
+        self.show_goto_line(ui, text, palette, i18n);
+
         let mut text_hash = hash_str(text);
         let (mut line_count, mut max_chars) = self.resolve_text_meta(text, text_hash);
         let base_font_size = zoom.scaled(14.5).round().max(8.0);
@@ -953,7 +964,9 @@ impl EditorState {
                         modifiers,
                         ..
                     } if modifiers.is_none() => {
-                        actions.push(RectInputAction::Insert("\t".to_owned()));
+                        actions.push(RectInputAction::Insert(
+                            code_edit::detect_indent(text, file_type).unit(),
+                        ));
                         false
                     }
                     Event::Key {
@@ -1854,6 +1867,7 @@ impl EditorState {
 
         let mut computed_jump_scroll_y: Option<f32> = None;
         let mut find = std::mem::take(&mut self.find);
+        let reveal_caret = std::mem::take(&mut self.code_input.reveal_caret);
         let mut recorded_interactive_patches: Vec<TextPatch> = Vec::new();
 
         let scroll_output = scroll_area.show(ui, |ui| {
@@ -1999,6 +2013,10 @@ impl EditorState {
                 computed_jump_scroll_y = Some((caret_content_y - min_viewport_h * 0.4).max(0.0));
                 ui.ctx().request_repaint();
                 did_scroll_jump = true;
+            }
+
+            if reveal_caret {
+                code_edit::reveal_caret(ui, &te_output, cursor_char_snapshot.min(max_chars));
             }
 
             // Bring the current find hit into view, only when it is off screen.
@@ -2841,6 +2859,10 @@ fn render_editor_context_menu(
             actions.push(EditorContextAction::Edit(act));
             ui.close();
         }
+    }
+
+    if let Some(act) = code_edit::render_line_menu(ui, file_type, i18n) {
+        actions.push(EditorContextAction::Edit(act));
     }
 
     if file_type.supports_preview() {

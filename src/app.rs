@@ -11,6 +11,7 @@ use crate::config;
 use crate::dnd;
 use crate::document::Document;
 use crate::editor::diff::SourceDiffIndex;
+use crate::editor::code_edit::{CodeCommand, IndentStyle, detect_indent};
 use crate::editor::find::FindField;
 use crate::editor::{EditorContextAction, EditorState};
 use crate::i18n::{I18n, LocaleRegistry};
@@ -126,6 +127,7 @@ pub struct MyMdApp {
     file_assoc_registered: bool,
     cached_preview_selection: Option<String>,
     cached_preview_diff: Option<(u64, u64, std::sync::Arc<SourceDiffIndex>)>,
+    cached_indent: Option<(u64, u64, FileType, IndentStyle)>,
     pending_clear_undo: bool,
     updater: UpdaterController,
     pending_pdf_export: Option<std::sync::mpsc::Receiver<Result<(String, usize), String>>>,
@@ -257,6 +259,7 @@ impl MyMdApp {
             file_assoc_registered: shell_integration::is_registered(),
             cached_preview_selection: None,
             cached_preview_diff: None,
+            cached_indent: None,
             pending_clear_undo: false,
             updater,
             pending_pdf_export: None,
@@ -280,6 +283,23 @@ impl MyMdApp {
             .as_ref()
             .map(|(_, _, idx)| std::sync::Arc::clone(idx))
             .filter(|idx| !idx.is_empty())
+    }
+
+    /// Indentation shown in the status bar; only code-like files have one worth showing.
+    fn current_indent(&mut self) -> Option<IndentStyle> {
+        let file_type = self.doc.file_type();
+        if matches!(file_type, FileType::Csv | FileType::Markdown | FileType::PlainText) {
+            return None;
+        }
+        let key = (self.doc.saved_generation(), self.doc.revision, file_type);
+        match self.cached_indent {
+            Some((generation, revision, ft, style)) if (generation, revision, ft) == key => Some(style),
+            _ => {
+                let style = detect_indent(&self.doc.content, file_type);
+                self.cached_indent = Some((key.0, key.1, key.2, style));
+                Some(style)
+            }
+        }
     }
 
     fn active_structured_mode(&self, file_type: FileType) -> StructuredViewMode {
@@ -455,6 +475,29 @@ impl MyMdApp {
             }
             EditAction::Find => self.open_find(ctx, FindField::Query),
             EditAction::Replace => self.open_find(ctx, FindField::Replacement),
+            EditAction::Indent
+            | EditAction::Outdent
+            | EditAction::ToggleComment
+            | EditAction::MoveLineUp
+            | EditAction::MoveLineDown
+            | EditAction::DuplicateLine => {
+                let cmd = match action {
+                    EditAction::Indent => CodeCommand::Indent,
+                    EditAction::Outdent => CodeCommand::Outdent,
+                    EditAction::ToggleComment => CodeCommand::ToggleComment,
+                    EditAction::MoveLineUp => CodeCommand::MoveUp,
+                    EditAction::MoveLineDown => CodeCommand::MoveDown,
+                    _ => CodeCommand::Duplicate,
+                };
+                if editor_visible {
+                    let content = &mut self.doc.content;
+                    if self.editor.run_code_command(ctx, content, file_type, cmd) {
+                        self.doc.mark_modified();
+                    }
+                    self.editor.focus();
+                }
+            }
+            EditAction::GoToLine => self.open_goto_line(ctx),
             EditAction::TriggerCompletions => {
                 if editor_visible && file_type == FileType::Markdown {
                     self.editor.trigger_completions();
@@ -466,12 +509,23 @@ impl MyMdApp {
         }
     }
 
-    fn open_find(&mut self, ctx: &egui::Context, field: FindField) {
-        // Hits are shown in the editor, so make sure it is on screen.
+    fn ensure_editor_visible(&mut self) {
         if self.doc.file_type().supports_preview() && self.config.view_mode == ViewMode::PreviewOnly
         {
             self.config.view_mode = ViewMode::Split;
         }
+    }
+
+    fn open_goto_line(&mut self, ctx: &egui::Context) {
+        self.ensure_editor_visible();
+        self.editor.open_goto_line();
+        ctx.request_repaint();
+    }
+
+    fn open_find(&mut self, ctx: &egui::Context, field: FindField) {
+        // Hits are shown in the editor, so make sure it is on screen.
+        self.ensure_editor_visible();
+        self.editor.close_goto_line();
         self.editor.open_find(&self.doc.content, field);
         ctx.request_repaint();
     }
@@ -484,13 +538,16 @@ impl MyMdApp {
             |mods, key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(mods, key)));
         let find = pressed(Modifiers::COMMAND, Key::F);
         let replace = pressed(Modifiers::COMMAND, Key::H);
+        let goto_line = pressed(Modifiers::COMMAND, Key::G);
         // Shift+F3 must precede F3.
         let prev = pressed(Modifiers::SHIFT, Key::F3);
         let next = pressed(Modifiers::NONE, Key::F3);
         let editor_visible = !self.doc.file_type().supports_preview()
             || self.config.view_mode != ViewMode::PreviewOnly;
 
-        if find {
+        if goto_line {
+            self.open_goto_line(ctx);
+        } else if find {
             self.open_find(ctx, FindField::Query);
         } else if replace {
             self.open_find(ctx, FindField::Replacement);
@@ -503,7 +560,11 @@ impl MyMdApp {
             }
         }
 
-        if editor_visible
+        if editor_visible && self.editor.is_goto_line_open() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.editor.close_goto_line();
+            }
+        } else if editor_visible
             && self.editor.find_wants_escape(ctx)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -2163,6 +2224,7 @@ impl eframe::App for MyMdApp {
             });
 
         // 2. Bottom Status Bar
+        let indent = self.current_indent();
         let structured_status = if file_type == FileType::Mermaid {
             self.mermaid_preview
                 .status_summary()
@@ -2189,6 +2251,7 @@ impl eframe::App for MyMdApp {
                     &self.active_palette,
                     self.config.zoom,
                     structured_status,
+                    indent,
                     self.updater.state(),
                     &self.i18n,
                 ));
