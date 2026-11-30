@@ -65,7 +65,7 @@ pub fn reveal_in_preview_label<'a>(
             StructuredViewMode::Diagram => i18n.t("edit_menu.reveal_in_diagram"),
             StructuredViewMode::Table => i18n.t("edit_menu.reveal_in_table"),
         },
-        FileType::PlainText => i18n.t("edit_menu.reveal_in_preview"),
+        FileType::Code(_) | FileType::PlainText => i18n.t("edit_menu.reveal_in_preview"),
     }
 }
 
@@ -2878,7 +2878,7 @@ fn render_editor_context_menu(
                 ui.close();
             }
         }
-        FileType::PlainText => {}
+        FileType::Code(_) | FileType::PlainText => {}
     }
 }
 

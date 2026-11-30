@@ -418,6 +418,172 @@ impl CsvDelimiter {
     }
 }
 
+/// Programming or configuration language of a `FileType::Code` document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CodeLang {
+    Rust,
+    Python,
+    JavaScript,
+    TypeScript,
+    Go,
+    C,
+    Cpp,
+    CSharp,
+    Java,
+    Kotlin,
+    Swift,
+    Html,
+    Css,
+    Scss,
+    Sql,
+    Shell,
+    PowerShell,
+    Batch,
+    Yaml,
+    Toml,
+    Ini,
+}
+
+impl CodeLang {
+    pub const ALL: &'static [Self] = &[
+        Self::Rust,
+        Self::Python,
+        Self::JavaScript,
+        Self::TypeScript,
+        Self::Go,
+        Self::C,
+        Self::Cpp,
+        Self::CSharp,
+        Self::Java,
+        Self::Kotlin,
+        Self::Swift,
+        Self::Html,
+        Self::Css,
+        Self::Scss,
+        Self::Sql,
+        Self::Shell,
+        Self::PowerShell,
+        Self::Batch,
+        Self::Yaml,
+        Self::Toml,
+        Self::Ini,
+    ];
+
+    /// Proper name of the language, shown untranslated.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::JavaScript => "JavaScript",
+            Self::TypeScript => "TypeScript",
+            Self::Go => "Go",
+            Self::C => "C",
+            Self::Cpp => "C++",
+            Self::CSharp => "C#",
+            Self::Java => "Java",
+            Self::Kotlin => "Kotlin",
+            Self::Swift => "Swift",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::Scss => "SCSS / Less",
+            Self::Sql => "SQL",
+            Self::Shell => "Shell",
+            Self::PowerShell => "PowerShell",
+            Self::Batch => "Batch",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Ini => "INI",
+        }
+    }
+
+    /// Tag understood by the syntax highlighter.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::JavaScript => "javascript",
+            Self::TypeScript => "typescript",
+            Self::Go => "go",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
+            Self::Java => "java",
+            Self::Kotlin => "kotlin",
+            Self::Swift => "swift",
+            Self::Html => "html",
+            Self::Css => "css",
+            Self::Scss => "scss",
+            Self::Sql => "sql",
+            Self::Shell => "shell",
+            Self::PowerShell => "powershell",
+            Self::Batch => "batch",
+            Self::Yaml => "yaml",
+            Self::Toml => "toml",
+            Self::Ini => "ini",
+        }
+    }
+
+    /// File extensions, default first.
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Rust => &["rs"],
+            Self::Python => &["py", "pyi", "pyw"],
+            Self::JavaScript => &["js", "mjs", "cjs", "jsx"],
+            Self::TypeScript => &["ts", "mts", "cts", "tsx"],
+            Self::Go => &["go"],
+            Self::C => &["c", "h"],
+            Self::Cpp => &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+            Self::CSharp => &["cs", "csx"],
+            Self::Java => &["java"],
+            Self::Kotlin => &["kt", "kts"],
+            Self::Swift => &["swift"],
+            Self::Html => &["html", "htm"],
+            Self::Css => &["css"],
+            Self::Scss => &["scss", "less"],
+            Self::Sql => &["sql"],
+            Self::Shell => &["sh", "bash", "zsh"],
+            Self::PowerShell => &["ps1", "psm1", "psd1"],
+            Self::Batch => &["bat", "cmd"],
+            Self::Yaml => &["yaml", "yml"],
+            Self::Toml => &["toml"],
+            Self::Ini => &["ini", "cfg", "conf"],
+        }
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|lang| lang.extensions().contains(&ext))
+    }
+
+    fn default_filename(self) -> &'static str {
+        match self {
+            Self::Rust => "Untitled.rs",
+            Self::Python => "Untitled.py",
+            Self::JavaScript => "Untitled.js",
+            Self::TypeScript => "Untitled.ts",
+            Self::Go => "Untitled.go",
+            Self::C => "Untitled.c",
+            Self::Cpp => "Untitled.cpp",
+            Self::CSharp => "Untitled.cs",
+            Self::Java => "Untitled.java",
+            Self::Kotlin => "Untitled.kt",
+            Self::Swift => "Untitled.swift",
+            Self::Html => "Untitled.html",
+            Self::Css => "Untitled.css",
+            Self::Scss => "Untitled.scss",
+            Self::Sql => "Untitled.sql",
+            Self::Shell => "Untitled.sh",
+            Self::PowerShell => "Untitled.ps1",
+            Self::Batch => "Untitled.bat",
+            Self::Yaml => "Untitled.yaml",
+            Self::Toml => "Untitled.toml",
+            Self::Ini => "Untitled.ini",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum FileType {
     #[default]
@@ -426,6 +592,7 @@ pub enum FileType {
     Json,
     Xml,
     Csv,
+    Code(CodeLang),
     PlainText,
 }
 
@@ -448,7 +615,8 @@ impl FileType {
                 | "atom",
             ) => Self::Xml,
             Some("csv" | "tsv") => Self::Csv,
-            _ => Self::PlainText,
+            Some(ext) => CodeLang::from_extension(ext).map_or(Self::PlainText, Self::Code),
+            None => Self::PlainText,
         }
     }
 
@@ -459,6 +627,7 @@ impl FileType {
             Self::Json => "JSON",
             Self::Xml => "XML",
             Self::Csv => "CSV",
+            Self::Code(lang) => lang.display_name(),
             Self::PlainText => "Plain Text",
         }
     }
@@ -470,6 +639,7 @@ impl FileType {
             Self::Json => i18n.t("file_type.json"),
             Self::Xml => i18n.t("file_type.xml"),
             Self::Csv => i18n.t("file_type.csv"),
+            Self::Code(lang) => lang.display_name(),
             Self::PlainText => i18n.t("file_type.plain_text"),
         }
     }
@@ -481,6 +651,7 @@ impl FileType {
             Self::Json => "Untitled.json",
             Self::Xml => "Untitled.xml",
             Self::Csv => "Untitled.csv",
+            Self::Code(lang) => lang.default_filename(),
             Self::PlainText => "Untitled.txt",
         }
     }
@@ -512,7 +683,7 @@ impl FileType {
                 StructuredViewMode::Tree,
                 StructuredViewMode::Diagram,
             ],
-            Self::Markdown | Self::Mermaid | Self::PlainText => &[],
+            Self::Markdown | Self::Mermaid | Self::Code(_) | Self::PlainText => &[],
         }
     }
 
@@ -1042,6 +1213,26 @@ mod tests {
     }
 
     #[test]
+    fn code_languages_are_detected_unambiguously_and_highlightable() {
+        use crate::preview::code_lexer::LangKind;
+        let mut seen = std::collections::HashSet::new();
+        for &lang in CodeLang::ALL {
+            let ft = FileType::Code(lang);
+            assert_ne!(LangKind::from_tag(Some(lang.tag())), LangKind::Plain, "{lang:?}");
+            assert_eq!(FileType::from_path(Some(Path::new(ft.default_filename()))), ft);
+            assert!(!ft.supports_preview() && !ft.supports_outline());
+            for ext in lang.extensions() {
+                assert!(seen.insert(*ext), "duplicate extension {ext}");
+                let path = format!("x.{}", ext.to_ascii_uppercase());
+                assert_eq!(FileType::from_path(Some(Path::new(&path))), ft);
+            }
+        }
+        for name in ["notes.txt", "LICENSE", ".gitignore", "a.unknown"] {
+            assert_eq!(FileType::from_path(Some(Path::new(name))), FileType::PlainText);
+        }
+    }
+
+    #[test]
     fn file_type_from_path_classifies_extensions_and_untitled() {
         assert_eq!(FileType::from_path(None), FileType::Markdown);
         assert_eq!(
@@ -1086,7 +1277,7 @@ mod tests {
         );
         assert_eq!(
             FileType::from_path(Some(Path::new("Cargo.toml"))),
-            FileType::PlainText
+            FileType::Code(CodeLang::Toml)
         );
         assert_eq!(
             FileType::from_path(Some(Path::new("LICENSE"))),

@@ -64,7 +64,10 @@ impl StructuredPreviewCache {
                 FileType::Json => json::parse_json_for_mode(text, mode),
                 FileType::Xml => xml::parse_xml_for_mode(text, mode),
                 FileType::Csv => csv::parse_csv_for_mode(text, csv_delimiter, csv_has_header, mode),
-                FileType::Markdown | FileType::Mermaid | FileType::PlainText => {
+                FileType::Markdown
+                | FileType::Mermaid
+                | FileType::Code(_)
+                | FileType::PlainText => {
                     StructuredParseOutcome::default()
                 }
             };

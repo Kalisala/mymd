@@ -3,6 +3,7 @@ use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
 use egui::{Color32, FontId, Stroke};
 
 use crate::model::{CsvDelimiter, FileType, ThemePalette, ZoomState};
+use crate::preview::code_lexer::{CodeState, CodeTokenKind, LangKind, scan_code_line};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FenceKind {
@@ -38,6 +39,7 @@ enum LineState {
     Xml(XmlState),
     Csv(CsvLineState),
     Json(JsonLineState),
+    Code(CodeState),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +190,34 @@ struct CsvStyleIds {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct CodeStyleIds {
+    lang: LangKind,
+    base: u16,
+    keyword: u16,
+    ty: u16,
+    string: u16,
+    number: u16,
+    comment: u16,
+    func: u16,
+    punct: u16,
+}
+
+impl CodeStyleIds {
+    fn get(&self, kind: CodeTokenKind) -> u16 {
+        match kind {
+            CodeTokenKind::Plain => self.base,
+            CodeTokenKind::Keyword => self.keyword,
+            CodeTokenKind::Type => self.ty,
+            CodeTokenKind::String => self.string,
+            CodeTokenKind::Number => self.number,
+            CodeTokenKind::Comment => self.comment,
+            CodeTokenKind::Func => self.func,
+            CodeTokenKind::Punct => self.punct,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 enum LangStyleIds {
     PlainText { base: u16 },
     Markdown(MarkdownStyleIds),
@@ -195,6 +225,7 @@ enum LangStyleIds {
     Json(JsonStyleIds),
     Xml(XmlStyleIds),
     Csv(CsvStyleIds),
+    Code(CodeStyleIds),
 }
 
 impl Default for LangStyleIds {
@@ -211,10 +242,10 @@ pub struct HighlightStats {
     pub was_incremental: bool,
 }
 
-/// Per-line incremental diff syntax highlighter for Markdown, JSON, XML, CSV, and PlainText.
+/// Per-line incremental diff syntax highlighter for Markdown, JSON, XML, CSV, source code, and PlainText.
 ///
 /// Retains per-line tokenized spans and cross-line lexer states (`FenceState`, `XmlState`,
-/// `CsvLineState`, `JsonLineState`). When text changes, computes the minimal changed line
+/// `CsvLineState`, `JsonLineState`, `CodeState`). When text changes, computes the minimal changed line
 /// range via byte prefix/suffix diffing, re-lexes only the affected lines, and propagates
 /// cross-line lexer state forward until convergence.
 #[derive(Debug, Clone, Default)]
@@ -605,6 +636,7 @@ fn initial_line_state(file_type: FileType, csv_has_header: bool) -> LineState {
             at_field_start: true,
             is_header: csv_has_header,
         }),
+        FileType::Code(_) => LineState::Code(CodeState::default()),
         FileType::Json => LineState::Json(JsonLineState { in_string: false }),
     }
 }
@@ -715,6 +747,29 @@ fn init_lang_styles(
                 heading_hash,
                 heading_text,
                 mermaid_fenced,
+            })
+        }
+        FileType::Code(lang) => {
+            let mut mk = |color: Color32, bold: bool, italics: bool| {
+                table.intern(TextFormat {
+                    font_id: FontId::monospace(base_size),
+                    color,
+                    italics,
+                    coords: if bold { bold_coords() } else { Default::default() },
+                    ..Default::default()
+                })
+            };
+            // Same palette mapping as fenced code blocks in the preview.
+            LangStyleIds::Code(CodeStyleIds {
+                lang: LangKind::from_tag(Some(lang.tag())),
+                base,
+                keyword: mk(palette.editor.italic.to_color32(), true, false),
+                ty: mk(palette.editor.heading.to_color32(), false, false),
+                string: mk(palette.editor.inline_code_fg.to_color32(), false, false),
+                number: mk(palette.editor.list_marker.to_color32(), false, false),
+                comment: mk(palette.editor.blockquote.to_color32(), false, true),
+                func: mk(palette.editor.link_text.to_color32(), false, false),
+                punct: mk(palette.editor.punctuation.to_color32(), false, false),
             })
         }
         FileType::Mermaid => LangStyleIds::Mermaid(init_mermaid_styles(
@@ -894,6 +949,13 @@ fn lex_single_line(
             if !nl.is_empty() {
                 emitter.push_id(nl.len(), ids.base);
             }
+        }
+        (LineState::Code(code_state), LangStyleIds::Code(ids)) => {
+            let (line, nl) = split_line_ending(full_line);
+            scan_code_line(line, ids.lang, code_state, |len, kind| {
+                emitter.push_id(len, ids.get(kind));
+            });
+            emitter.push_id(nl.len(), ids.base);
         }
         (LineState::Csv(csv_state), LangStyleIds::Csv(ids)) => {
             let (line, nl) = split_line_ending(full_line);
@@ -2716,6 +2778,71 @@ Trailing line without newline";
         assert_layout_job_contiguous(text, incremental);
         assert_layout_job_contiguous(text, full);
         assert_eq!(incremental.sections, full.sections);
+    }
+
+    #[test]
+    fn incremental_code_matches_full_lex_and_stays_local() {
+        use crate::model::CodeLang;
+        let palette = dummy_palette();
+        let zoom = ZoomState::default();
+        let build = |hl: &mut IncrementalHighlighter, text: &str, lang: CodeLang| {
+            hl.build_layout_job(
+                text,
+                FileType::Code(lang),
+                CsvDelimiter::Auto,
+                true,
+                600.0,
+                &palette,
+                zoom,
+            )
+        };
+
+        // A plain edit re-lexes one line; opening a comment propagates to the end.
+        let mut hl = IncrementalHighlighter::new();
+        let mut lines = vec!["let x = \"é\"; // 🚀\r\n".to_owned(); 200];
+        build(&mut hl, &lines.concat(), CodeLang::Rust);
+        lines[100] = "let y = 2;\r\n".to_owned();
+        build(&mut hl, &lines.concat(), CodeLang::Rust);
+        assert_eq!(hl.last_stats().relexed_lines, 1);
+        lines[100] = "/* open\r\n".to_owned();
+        build(&mut hl, &lines.concat(), CodeLang::Rust);
+        assert_eq!(hl.last_stats().relexed_lines, 100);
+
+        // Switching language must not reuse the previous language's spans.
+        let text = "# fn def\n";
+        let as_rust = build(&mut hl, text, CodeLang::Rust);
+        let as_python = build(&mut hl, text, CodeLang::Python);
+        assert_ne!(as_rust.sections, as_python.sections);
+
+        // Random edits always converge to what a full lex produces.
+        let pieces = [
+            "/*", "*/", "\"", "'", "`", "\"\"\"", "r#\"", "\"#", "<<E", "E", "<!--", "-->",
+            "<script>", "</script>", "<#", "#>", "@\"", "\n", "\n", "\r\n", "é", "x ", "#", "\\",
+        ];
+        let mut seed = 7u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % n
+        };
+        for &lang in CodeLang::ALL {
+            let mut hl = IncrementalHighlighter::new();
+            let mut tokens: Vec<&str> = Vec::new();
+            for _ in 0..120 {
+                let at = next(tokens.len() + 1);
+                if tokens.len() > 30 || (at < tokens.len() && next(3) == 0) {
+                    tokens.remove(at.min(tokens.len() - 1));
+                } else {
+                    tokens.insert(at, pieces[next(pieces.len())]);
+                }
+                let text = tokens.concat();
+                if text.is_empty() {
+                    continue;
+                }
+                let incremental = build(&mut hl, &text, lang);
+                let full = build(&mut IncrementalHighlighter::new(), &text, lang);
+                assert_jobs_equivalent(&text, &incremental, &full);
+            }
+        }
     }
 
     #[test]

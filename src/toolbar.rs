@@ -13,7 +13,7 @@ use crate::document::Document;
 use crate::editor::reveal_in_preview_label;
 use crate::i18n::{I18n, LocalePack, LocaleRegistry};
 use crate::model::{
-    AppConfig, CsvDelimiter, DataToolAction, EditAction, EditCapabilities, FileType, FormatAction,
+    AppConfig, CodeLang, CsvDelimiter, DataToolAction, EditAction, EditCapabilities, FileType, FormatAction,
     HeadingAnchor, MAX_ZOOM, MIN_ZOOM, MermaidStyleConfig, MermaidThemePreset, StructuredViewMode,
     ThemeMode, ThemePalette, ViewMode, ZoomState,
 };
@@ -510,7 +510,7 @@ pub fn toolbar_profile_for(file_type: FileType) -> ToolbarProfile {
             file_type,
             groups: CSV_GROUPS,
         },
-        FileType::PlainText => ToolbarProfile {
+        FileType::Code(_) | FileType::PlainText => ToolbarProfile {
             file_type,
             groups: PLAIN_TEXT_GROUPS,
         },
@@ -1025,6 +1025,12 @@ fn render_file_menu(
                     ui.close();
                 }
             }
+            ui.menu_button(i18n.t("file_type.code"), |ui| {
+                if let Some(lang) = code_lang_list(ui, None) {
+                    actions.push(ToolbarAction::NewFileWithType(FileType::Code(lang)));
+                    ui.close();
+                }
+            });
         });
         if ui
             .add(Button::new(i18n.t("file_menu.open")).shortcut_text("Ctrl+O"))
@@ -1414,7 +1420,7 @@ fn render_edit_menu(
                     ui.close();
                 }
             }
-            FileType::PlainText => {}
+            FileType::Code(_) | FileType::PlainText => {}
         }
     });
     ui.spacing_mut().button_padding = prev_pad;
@@ -3007,6 +3013,15 @@ pub fn render_status_bar(
                         ui.close();
                     }
                 }
+                ui.menu_button(i18n.t("file_type.code"), |ui| {
+                    if let Some(lang) = code_lang_list(ui, Some(current_ft)) {
+                        let ft = FileType::Code(lang);
+                        if current_ft != ft {
+                            actions.push(ToolbarAction::SetFileType(ft));
+                        }
+                        ui.close();
+                    }
+                });
             });
             ui.spacing_mut().button_padding = prev_pad;
 
@@ -3019,6 +3034,21 @@ pub fn render_status_bar(
     });
 
     actions
+}
+
+/// Scrollable language list; returns the clicked language.
+fn code_lang_list(ui: &mut Ui, current: Option<FileType>) -> Option<CodeLang> {
+    let mut picked = None;
+    ui.set_min_width(140.0);
+    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        for &lang in CodeLang::ALL {
+            let selected = current == Some(FileType::Code(lang));
+            if ui.selectable_label(selected, lang.display_name()).clicked() {
+                picked = Some(lang);
+            }
+        }
+    });
+    picked
 }
 
 fn blend_tint(base: Color32, accent: Color32, alpha: u8) -> Color32 {
@@ -4191,6 +4221,7 @@ mod tests {
             FileType::Json,
             FileType::Xml,
             FileType::Csv,
+            FileType::Code(CodeLang::Rust),
             FileType::PlainText,
         ] {
             let prof = toolbar_profile_for(ft);
@@ -4376,10 +4407,11 @@ mod tests {
                 FileType::Json,
                 FileType::Xml,
                 FileType::Csv,
+                FileType::Code(CodeLang::Rust),
                 FileType::PlainText,
             ] {
                 let doc = Document::new_empty_with_type(ft);
-                let structured_status = (ft != FileType::Markdown && ft != FileType::PlainText)
+                let structured_status = (ft.supports_preview() && ft != FileType::Markdown)
                     .then_some(("Valid summary", false));
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     render_top_toolbar(

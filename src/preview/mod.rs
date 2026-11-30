@@ -4,6 +4,7 @@ pub mod mermaid;
 pub mod mermaid_templates;
 pub mod pdf;
 pub mod renderer;
+pub(crate) mod code_lexer;
 pub mod syntax;
 
 use std::collections::HashMap;

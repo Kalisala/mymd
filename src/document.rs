@@ -18,6 +18,75 @@ fn hash_content(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// On-disk details that the LF-normalized editor buffer does not carry.
+#[derive(Debug, Clone, Default)]
+struct DiskFormat {
+    has_bom: bool,
+    /// Line ending used for new or edited lines: the file's dominant one.
+    crlf: bool,
+    /// Whether each newline in `saved_content` is stored as CRLF, in order.
+    endings: Vec<bool>,
+}
+
+impl DiskFormat {
+    fn decode(raw: &str) -> (String, Self) {
+        let body = raw.strip_prefix('\u{feff}');
+        let has_bom = body.is_some();
+        let body = body.unwrap_or(raw);
+        let endings: Vec<bool> = body
+            .match_indices('\n')
+            .map(|(i, _)| i > 0 && body.as_bytes()[i - 1] == b'\r')
+            .collect();
+        let crlf_count = endings.iter().filter(|&&is_crlf| is_crlf).count();
+        let format = Self {
+            has_bom,
+            crlf: crlf_count * 2 > endings.len(),
+            endings,
+        };
+        (body.replace("\r\n", "\n"), format)
+    }
+
+    /// Serialize `content`, keeping the stored ending of every line before and after the
+    /// edited region. Returns the bytes and the ending written for each newline.
+    fn encode(&self, saved: &str, content: &str) -> (Vec<u8>, Vec<bool>) {
+        let old: Vec<&str> = saved.split('\n').collect();
+        let new: Vec<&str> = content.split('\n').collect();
+        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..]
+            .iter()
+            .rev()
+            .zip(new[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let mut out = Vec::with_capacity(content.len() + new.len() + 3);
+        if self.has_bom {
+            out.extend_from_slice("\u{feff}".as_bytes());
+        }
+        let mut endings = Vec::with_capacity(new.len());
+        for (i, line) in new.iter().enumerate() {
+            out.extend_from_slice(line.as_bytes());
+            if i + 1 == new.len() {
+                break;
+            }
+            let stored = if i < prefix {
+                self.endings.get(i)
+            } else if i + suffix >= new.len() {
+                self.endings.get(i + old.len() - new.len())
+            } else {
+                None
+            };
+            // A buffer line already ending in `\r` must not become `\r\r\n`.
+            let is_crlf = stored
+                .copied()
+                .unwrap_or(self.crlf && !line.ends_with('\r'));
+            out.extend_from_slice(if is_crlf { b"\r\n" } else { b"\n" });
+            endings.push(is_crlf);
+        }
+        (out, endings)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub path: Option<PathBuf>,
@@ -28,6 +97,7 @@ pub struct Document {
     saved_len: usize,
     saved_hash: u64,
     content_hash: u64,
+    disk_format: DiskFormat,
     pub revision: u64,
     pub headings: Vec<HeadingAnchor>,
     pub stats: DocumentStats,
@@ -45,6 +115,7 @@ impl Document {
             saved_len: 0,
             saved_hash: empty_hash,
             content_hash: empty_hash,
+            disk_format: DiskFormat::default(),
             revision: 1,
             headings: Vec::new(),
             stats: DocumentStats::default(),
@@ -62,6 +133,7 @@ impl Document {
             saved_len: 0,
             saved_hash: empty_hash,
             content_hash: empty_hash,
+            disk_format: DiskFormat::default(),
             revision: 1,
             headings: Vec::new(),
             stats: DocumentStats::default(),
@@ -88,6 +160,7 @@ impl Document {
             saved_len: len,
             saved_hash: h,
             content_hash: h,
+            disk_format: DiskFormat::default(),
             revision: 1,
             headings,
             stats,
@@ -110,6 +183,7 @@ impl Document {
             saved_len: len,
             saved_hash: h,
             content_hash: h,
+            disk_format: DiskFormat::default(),
             revision: 1,
             headings,
             stats,
@@ -121,7 +195,7 @@ impl Document {
             .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
         let raw = String::from_utf8(bytes)
             .map_err(|err| format!("File '{}' is not valid UTF-8: {err}", path.display()))?;
-        let content = raw.replace("\r\n", "\n");
+        let (content, disk_format) = DiskFormat::decode(&raw);
         let headings = if FileType::from_path(Some(&path)) == FileType::Markdown {
             extract_headings(&content)
         } else {
@@ -140,6 +214,7 @@ impl Document {
             saved_len: len,
             saved_hash: h,
             content_hash: h,
+            disk_format,
             revision: 1,
             headings,
             stats,
@@ -155,8 +230,10 @@ impl Document {
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
-        std::fs::write(&path, self.content.as_bytes())
+        let (bytes, endings) = self.disk_format.encode(&self.saved_content, &self.content);
+        std::fs::write(&path, bytes)
             .map_err(|err| format!("Failed to write '{}': {err}", path.display()))?;
+        self.disk_format.endings = endings;
         self.path = Some(path);
         self.file_type_override = None;
         self.saved_content.clear();
@@ -583,7 +660,7 @@ mod tests {
         assert!(!doc.is_dirty());
         assert_eq!(
             std::fs::read_to_string(&file_path).unwrap(),
-            "# Updated\n\nBody text"
+            "# Updated\r\n\r\nBody text"
         );
 
         let second_path = dir.path().join("copy.md");
@@ -592,8 +669,60 @@ mod tests {
         assert!(!doc.is_dirty());
         assert_eq!(
             std::fs::read_to_string(&second_path).unwrap(),
-            "# Updated\n\nBody text"
+            "# Updated\r\n\r\nBody text"
         );
+    }
+
+    #[test]
+    fn save_preserves_line_endings_and_bom_byte_for_byte() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.bat");
+        for raw in [
+            "", "\n", "\r\n", "one", "a\nb\n", "a\r\nb\r\n", "a\r\nb", "a\nb\r\nc\n",
+            "a\r\r\nb\r\n", "a\rb\n", "\u{feff}a\r\nb\r\n", "\u{feff}", "\u{feff}\u{feff}x",
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let mut doc = Document::open(path.clone()).unwrap();
+            for _ in 0..2 {
+                doc.save().unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes(), "{raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn save_after_edit_changes_only_edited_lines() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        for (raw, edited, expected) in [
+            ("a\r\nb\r\nc\r\n", "a\nX\nY\nc\n", "a\r\nX\r\nY\r\nc\r\n"),
+            ("a\nb\nc\n", "a\nX\nY\nc\n", "a\nX\nY\nc\n"),
+            // Mixed: untouched lines keep their own ending; a tie falls back to LF.
+            ("a\nb\r\nc\r\nd\n", "a\nb\nX\nY\nd\n", "a\nb\r\nX\nY\nd\n"),
+            ("a\nb\r\nc\r\nd\r\n", "a\nb\nX\nY\nd\n", "a\nb\r\nX\r\nY\r\nd\r\n"),
+            ("a\nb\r\nc\r\nd\n", "a\nd\n", "a\nd\n"),
+            ("a\r\nb", "a\nb\nc\n", "a\r\nb\r\nc\r\n"),
+            // Raw CRLF in the buffer is not doubled.
+            ("a\r\nb\r\n", "a\nX\r\nb\n", "a\r\nX\r\nb\r\n"),
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let mut doc = Document::open(path.clone()).unwrap();
+            doc.set_content(edited.to_owned());
+            for _ in 0..2 {
+                doc.save().unwrap();
+                assert!(!doc.is_dirty());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{raw:?}");
+            }
+        }
+
+        // Emptying a CRLF file and retyping keeps CRLF.
+        std::fs::write(&path, "a\r\nb\r\n").unwrap();
+        let mut doc = Document::open(path.clone()).unwrap();
+        doc.set_content(String::new());
+        doc.save().unwrap();
+        doc.set_content("x\ny\n".to_owned());
+        doc.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x\r\ny\r\n");
     }
 
     #[test]

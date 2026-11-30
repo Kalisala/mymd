@@ -14,7 +14,7 @@ use crate::editor::diff::SourceDiffIndex;
 use crate::editor::{EditorContextAction, EditorState};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::model::{
-    AppConfig, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
+    AppConfig, CodeLang, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
     FormatAction, PendingUpdateRecord, PreviewAction, StructuredPreviewAction, StructuredViewMode,
     ThemePalette, ViewMode, ZoomState,
 };
@@ -914,6 +914,9 @@ impl MyMdApp {
         ];
         let active_ft = self.doc.file_type();
         let mut dialog = rfd::FileDialog::new();
+        if let FileType::Code(lang) = active_ft {
+            dialog = dialog.add_filter(lang.display_name(), lang.extensions());
+        }
         for &(ft, label, exts) in all_filters {
             if ft == active_ft {
                 dialog = dialog.add_filter(label, exts);
@@ -972,14 +975,18 @@ impl MyMdApp {
                 self.push_toast(msg, ToastLevel::Info);
             }
             PendingAction::OpenDialog => {
+                let code_exts: Vec<&str> = CodeLang::ALL
+                    .iter()
+                    .flat_map(|lang| lang.extensions())
+                    .copied()
+                    .collect();
+                let mut supported_exts = vec![
+                    "md", "markdown", "mdown", "mkd", "mdx", "mmd", "mermaid", "json", "geojson",
+                    "xml", "xhtml", "xsd", "xsl", "xslt", "csv", "tsv", "txt",
+                ];
+                supported_exts.extend(&code_exts);
                 let mut dialog = rfd::FileDialog::new()
-                    .add_filter(
-                        self.i18n.t("dialog.filter_supported"),
-                        &[
-                            "md", "markdown", "mdown", "mkd", "mdx", "mmd", "mermaid", "json",
-                            "geojson", "xml", "xhtml", "xsd", "xsl", "xslt", "csv", "tsv", "txt",
-                        ],
-                    )
+                    .add_filter(self.i18n.t("dialog.filter_supported"), &supported_exts)
                     .add_filter(
                         self.i18n.t("dialog.filter_markdown"),
                         &["md", "markdown", "mdown", "mkd", "mdx"],
@@ -994,6 +1001,7 @@ impl MyMdApp {
                         &["xml", "xhtml", "xsd", "xsl", "xslt"],
                     )
                     .add_filter(self.i18n.t("dialog.filter_csv"), &["csv", "tsv"])
+                    .add_filter(self.i18n.t("dialog.filter_code"), &code_exts)
                     .add_filter(self.i18n.t("dialog.filter_all"), &["*"]);
                 if let Some(dir) = self.doc.base_dir() {
                     dialog = dialog.set_directory(dir);

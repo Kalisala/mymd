@@ -275,7 +275,7 @@ pub fn export_preview_to_pdf(req: &PdfExportRequest) -> Result<PdfExportResult, 
         FileType::Markdown => layout_markdown_pages(req)?,
         FileType::Mermaid => layout_standalone_mermaid_pages(req)?,
         FileType::Csv => layout_csv_pages(req)?,
-        FileType::Json | FileType::Xml => layout_structured_code_pages(req)?,
+        FileType::Json | FileType::Xml | FileType::Code(_) => layout_structured_code_pages(req)?,
         FileType::PlainText => layout_plain_text_pages(req)?,
     };
 
@@ -365,6 +365,7 @@ fn layout_structured_code_pages(
     let lang = match req.file_type {
         FileType::Json => Some("json"),
         FileType::Xml => Some("xml"),
+        FileType::Code(lang) => Some(lang.tag()),
         _ => None,
     };
     let mut layouter = PdfLayouter::new(req, A4_PORTRAIT_W, A4_PORTRAIT_H);
