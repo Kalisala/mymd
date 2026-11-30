@@ -974,7 +974,7 @@ pub fn delete_forward_multi(
 // Painting Multi-Selection Highlights, Inline-Code Overlays & Carets
 // ---------------------------------------------------------------------------
 
-fn row_x_for_col(row: &egui::epaint::text::PlacedRow, col_in_row: usize) -> f32 {
+pub(super) fn row_x_for_col(row: &egui::epaint::text::PlacedRow, col_in_row: usize) -> f32 {
     let n = row.glyphs.len();
     if col_in_row == 0 {
         0.0

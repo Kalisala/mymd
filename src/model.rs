@@ -1042,6 +1042,8 @@ pub enum EditAction {
     Paste,
     Delete,
     SelectAll,
+    Find,
+    Replace,
     TriggerCompletions,
     RevealInPreview,
 }

@@ -1303,6 +1303,21 @@ fn render_edit_menu(
             ui.close();
         }
 
+        ui.separator();
+
+        for (key, shortcut, act) in [
+            ("edit_menu.find", "Ctrl+F", EditAction::Find),
+            ("edit_menu.replace", "Ctrl+H", EditAction::Replace),
+        ] {
+            if ui
+                .add(Button::new(i18n.t(key)).shortcut_text(shortcut))
+                .clicked()
+            {
+                actions.push(ToolbarAction::Edit(act));
+                ui.close();
+            }
+        }
+
         if file_type.supports_preview() {
             ui.separator();
             let reveal_label = reveal_in_preview_label(file_type, structured_mode, i18n);

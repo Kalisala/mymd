@@ -1,4 +1,6 @@
 pub mod diff;
+pub mod find;
+mod find_icons;
 pub mod highlighter;
 pub mod multi_select;
 pub mod popup;
@@ -210,6 +212,7 @@ pub struct EditorState {
     cached_cursor_pos: Option<CachedCursorPos>,
     undo_stack: UndoStack,
     builtin_undoer_disabled: bool,
+    find: find::FindState,
 }
 
 impl EditorState {
@@ -714,6 +717,8 @@ impl EditorState {
                 }
             }
         }
+
+        changed |= self.show_find_bar(ui, text, palette, i18n);
 
         // 1. Intercept popup keys BEFORE TextEdit processes input (Markdown only).
         let keys = if is_markdown {
@@ -1848,6 +1853,7 @@ impl EditorState {
         }
 
         let mut computed_jump_scroll_y: Option<f32> = None;
+        let mut find = std::mem::take(&mut self.find);
         let mut recorded_interactive_patches: Vec<TextPatch> = Vec::new();
 
         let scroll_output = scroll_area.show(ui, |ui| {
@@ -1995,6 +2001,22 @@ impl EditorState {
                 did_scroll_jump = true;
             }
 
+            // Bring the current find hit into view, only when it is off screen.
+            if std::mem::take(&mut find.pending_scroll)
+                && let Some(hit) = find.current_match()
+            {
+                let caret = te_output
+                    .galley
+                    .pos_from_cursor(CCursor::new(hit.c0.min(max_chars)))
+                    .translate(te_output.galley_pos.to_vec2());
+                let clip = ui.clip_rect();
+                if caret.top() < clip.top() || caret.bottom() > clip.bottom() {
+                    let content_y = caret.center().y - content_top;
+                    computed_jump_scroll_y = Some((content_y - min_viewport_h * 0.4).max(0.0));
+                    ui.ctx().request_repaint();
+                }
+            }
+
             // Resolve cached per-line visual diff against last-saved baseline using post-edit text.
             let line_diff_ref: Option<&LineDiffMap> = if let Some(base_gen) = diff_baseline_gen {
                 let post_hash = if recorded_interactive_patches.is_empty() {
@@ -2024,6 +2046,27 @@ impl EditorState {
 
             if let Some(line_diff) = line_diff_ref {
                 paint_diff_background_tints(ui, diff_bg_shape_idx, &te_output, line_diff, palette);
+            }
+
+            if find.open {
+                let post_hash = if recorded_interactive_patches.is_empty() {
+                    text_hash
+                } else {
+                    hash_str(text)
+                };
+                find.refresh(text, post_hash);
+                let plain = rect_selection_snapshot.is_none() && multi_selection_snapshot.is_none();
+                let focused = te_output.response.has_focus();
+                find::paint_find_hits(
+                    ui,
+                    &te_output,
+                    &find,
+                    &find::SelectionLayers {
+                        linear: te_output.cursor_range.filter(|_| plain && focused),
+                        rect: rect_selection_snapshot,
+                        multi: multi_selection_snapshot.as_ref(),
+                    },
+                );
             }
 
             if let Some(rect_sel) = rect_selection_snapshot {
@@ -2084,6 +2127,8 @@ impl EditorState {
 
             te_output
         });
+
+        self.find = find;
 
         if let Some(target_y) = computed_jump_scroll_y {
             let max_scroll = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
@@ -2308,6 +2353,21 @@ impl EditorState {
                     }
                 }
             }
+        }
+
+        self.refresh_find(text, text_hash);
+        if self.show_inline_replace(
+            ui,
+            text,
+            &te_output.galley,
+            te_output.galley_pos,
+            scroll_output.inner_rect,
+            !ctx_menu_open,
+            i18n,
+        ) {
+            changed = true;
+            text_hash = hash_str(text);
+            self.resolve_text_meta(text, text_hash);
         }
 
         let line_col = self.resolve_line_col(text, text_hash, self.cursor_char);
@@ -2767,6 +2827,20 @@ fn render_editor_context_menu(
     {
         actions.push(EditorContextAction::Edit(EditAction::SelectAll));
         ui.close();
+    }
+
+    ui.separator();
+    for (key, shortcut, act) in [
+        ("edit_menu.find", "Ctrl+F", EditAction::Find),
+        ("edit_menu.replace", "Ctrl+H", EditAction::Replace),
+    ] {
+        if ui
+            .add(Button::new(i18n.t(key)).shortcut_text(shortcut))
+            .clicked()
+        {
+            actions.push(EditorContextAction::Edit(act));
+            ui.close();
+        }
     }
 
     if file_type.supports_preview() {

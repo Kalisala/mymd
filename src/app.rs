@@ -11,6 +11,7 @@ use crate::config;
 use crate::dnd;
 use crate::document::Document;
 use crate::editor::diff::SourceDiffIndex;
+use crate::editor::find::FindField;
 use crate::editor::{EditorContextAction, EditorState};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::model::{
@@ -300,7 +301,9 @@ impl MyMdApp {
     }
 
     fn reset_document_view_state(&mut self) {
+        let find = self.editor.take_find_for_new_document();
         self.editor = EditorState::new();
+        self.editor.restore_find(find);
         self.preview = PreviewCache::new();
         self.structured_preview = StructuredPreviewCache::new();
         self.mermaid_preview.reset();
@@ -450,6 +453,8 @@ impl MyMdApp {
                     self.editor.select_all(ctx, &self.doc.content);
                 }
             }
+            EditAction::Find => self.open_find(ctx, FindField::Query),
+            EditAction::Replace => self.open_find(ctx, FindField::Replacement),
             EditAction::TriggerCompletions => {
                 if editor_visible && file_type == FileType::Markdown {
                     self.editor.trigger_completions();
@@ -458,6 +463,51 @@ impl MyMdApp {
             EditAction::RevealInPreview => {
                 self.reveal_cursor_in_preview(ctx);
             }
+        }
+    }
+
+    fn open_find(&mut self, ctx: &egui::Context, field: FindField) {
+        // Hits are shown in the editor, so make sure it is on screen.
+        if self.doc.file_type().supports_preview() && self.config.view_mode == ViewMode::PreviewOnly
+        {
+            self.config.view_mode = ViewMode::Split;
+        }
+        self.editor.open_find(&self.doc.content, field);
+        ctx.request_repaint();
+    }
+
+    fn handle_find_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.expanded_mermaid.is_some() {
+            return;
+        }
+        let pressed =
+            |mods, key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(mods, key)));
+        let find = pressed(Modifiers::COMMAND, Key::F);
+        let replace = pressed(Modifiers::COMMAND, Key::H);
+        // Shift+F3 must precede F3.
+        let prev = pressed(Modifiers::SHIFT, Key::F3);
+        let next = pressed(Modifiers::NONE, Key::F3);
+        let editor_visible = !self.doc.file_type().supports_preview()
+            || self.config.view_mode != ViewMode::PreviewOnly;
+
+        if find {
+            self.open_find(ctx, FindField::Query);
+        } else if replace {
+            self.open_find(ctx, FindField::Replacement);
+        } else if prev || next {
+            if self.editor.is_find_open() && editor_visible {
+                self.editor.find_step(&self.doc.content, next && !prev);
+                ctx.request_repaint();
+            } else {
+                self.open_find(ctx, FindField::Query);
+            }
+        }
+
+        if editor_visible
+            && self.editor.find_wants_escape(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.editor.close_find();
         }
     }
 
@@ -619,6 +669,9 @@ impl MyMdApp {
         if format_structured && matches!(self.doc.file_type(), FileType::Json | FileType::Xml) {
             self.handle_data_tool_action(ctx, DataToolAction::PrettyPrint);
         }
+
+        // After Ctrl+Shift+F, which Ctrl+F would otherwise also match.
+        self.handle_find_shortcuts(ctx);
 
         let export_pdf = ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(
