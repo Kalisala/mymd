@@ -259,6 +259,11 @@ label_link_address = "l'adresse du lien"
 label_image_url = "l'URL de l'image"
 label_selection = "la sélection"
 label_markdown_source = "la source Markdown"
+jump_to_footnote = "Aller à la note de bas de page"
+copy_footnote = "Copier la note de bas de page"
+label_footnote = "la note de bas de page"
+footnote_undefined = "La note de bas de page [^{label}] n'est pas définie."
+back_to_reference = "Retour à la référence"
 
 [structured]
 syntax_error = "Erreur de syntaxe Lig {line}, Col {col} : {message}"

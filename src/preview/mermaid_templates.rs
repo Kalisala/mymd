@@ -1,4 +1,4 @@
-//! Built-in starter example and all 24 Mermaid diagram templates supported by
+//! Built-in starter example and all 25 Mermaid diagram templates supported by
 //! `mermaid-svg`, plus helpers for embedding/updating `%%{init: ...}%%` style
 //! directives in Mermaid source documents.
 
@@ -39,7 +39,7 @@ pub struct MermaidTemplate {
 /// Initial example loaded when creating a new Mermaid diagram document,
 /// demonstrating basic shapes, labeled decisions, subgraphs, and custom styling.
 pub const INITIAL_MERMAID_EXAMPLE: &str = r#"%% Welcome to MyMD Mermaid Editor!
-%% Tip: Pick any of the 24 diagram types from "Templates" above,
+%% Tip: Pick any of the 25 diagram types from "Templates" above,
 %% or switch built-in themes (default, dark, forest, neutral, base) & custom styling.
 flowchart TD
     Start([Choose Diagram Type]) --> Goal{What do you need?}
@@ -61,7 +61,7 @@ flowchart TD
     class Start,Export accent
 "#;
 
-/// All 24 Mermaid diagram templates supported by `mermaid-svg`.
+/// All 25 Mermaid diagram templates supported by `mermaid-svg`.
 pub const MERMAID_TEMPLATES: &[MermaidTemplate] = &[
     // --- Flow & Behavior ---
     MermaidTemplate {
@@ -342,7 +342,7 @@ pub const MERMAID_TEMPLATES: &[MermaidTemplate] = &[
     2025 : Split View & Scroll Sync
          : JSON / XML / CSV Tools
     2026 : Pure-Rust Mermaid Engine
-         : 24 Diagram Templates & Themes
+         : 25 Diagram Templates & Themes
 "#,
     },
     MermaidTemplate {
@@ -385,6 +385,27 @@ pub const MERMAID_TEMPLATES: &[MermaidTemplate] = &[
         Environment
             Subject moved too quickly
             Too dark
+"#,
+    },
+    MermaidTemplate {
+        id: "treeview",
+        name: "TreeView",
+        category: MermaidTemplateCategory::PlanningHierarchy,
+        source: r#"---
+config:
+  treeView:
+    showIcons: true
+---
+treeView-beta
+my-project/
+  src/
+    components/
+      Navbar.tsx ## Global navigation bar
+      Footer.tsx
+    App.tsx :::highlight icon(logos:react) ## Main application component
+    index.ts ## Entry point
+  package.json
+  README.md
 "#,
     },
     // --- Charts & Metrics ---

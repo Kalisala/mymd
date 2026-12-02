@@ -149,11 +149,31 @@ pub enum Block {
     HtmlBlock(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FootnoteDef {
+    pub byte_offset: usize,
+    pub block_idx: Option<usize>,
+    pub preview_text: String,
+    pub blocks: Vec<Block>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParsedDocument {
     pub blocks: Vec<Block>,
     pub block_ranges: Vec<std::ops::Range<usize>>,
     pub heading_byte_offsets: HashMap<String, usize>,
+    pub footnote_defs: HashMap<String, FootnoteDef>,
+    pub footnote_ref_blocks: HashMap<String, (usize, usize)>,
+}
+
+pub(crate) fn lookup_footnote<'a, V>(map: &'a HashMap<String, V>, label: &str) -> Option<&'a V> {
+    if let Some(val) = map.get(label) {
+        return Some(val);
+    }
+    let lower = label.to_lowercase();
+    map.iter()
+        .find(|(k, _)| k.to_lowercase() == lower)
+        .map(|(_, v)| v)
 }
 
 pub fn parse_markdown(markdown: &str) -> Vec<Block> {
@@ -173,14 +193,31 @@ pub(crate) fn parse_markdown_with_offsets(markdown: &str) -> ParsedDocument {
         markdown,
         slug_counts: HashMap::new(),
         heading_byte_offsets: HashMap::new(),
+        footnote_byte_offsets: HashMap::new(),
     };
     let mut block_ranges = Vec::new();
     let mut blocks = state.parse_blocks(&mut iter, None, Some(&mut block_ranges));
     autolink_blocks(&mut blocks);
+
+    let mut footnote_defs = HashMap::new();
+    let mut footnote_ref_blocks = HashMap::new();
+    for (top_idx, block) in blocks.iter().enumerate() {
+        let top_byte_offset = block_ranges.get(top_idx).map_or(0, |r| r.start);
+        collect_footnote_defs(
+            block,
+            top_idx,
+            &state.footnote_byte_offsets,
+            &mut footnote_defs,
+        );
+        collect_footnote_refs(block, top_idx, top_byte_offset, &mut footnote_ref_blocks);
+    }
+
     ParsedDocument {
         blocks,
         block_ranges,
         heading_byte_offsets: state.heading_byte_offsets,
+        footnote_defs,
+        footnote_ref_blocks,
     }
 }
 
@@ -188,6 +225,7 @@ struct ParserState<'a> {
     markdown: &'a str,
     slug_counts: HashMap<String, usize>,
     heading_byte_offsets: HashMap<String, usize>,
+    footnote_byte_offsets: HashMap<String, usize>,
 }
 
 impl<'a> ParserState<'a> {
@@ -329,8 +367,12 @@ impl<'a> ParserState<'a> {
                 Event::Start(Tag::FootnoteDefinition(label)) => {
                     flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let inner = self.parse_blocks(iter, Some(TagEnd::FootnoteDefinition), None);
+                    let label = label.into_string();
+                    self.footnote_byte_offsets
+                        .entry(label.clone())
+                        .or_insert(range.start);
                     blocks.push(Block::FootnoteDefinition {
-                        label: label.into_string(),
+                        label,
                         blocks: inner,
                     });
                     if let Some(r_vec) = out_ranges.as_deref_mut() {
@@ -1062,6 +1104,196 @@ pub(crate) fn collect_plain_text(inlines: &[Inline]) -> String {
     out
 }
 
+pub(crate) fn collect_blocks_plain_text(blocks: &[Block]) -> String {
+    let mut parts = Vec::new();
+    for block in blocks {
+        let text = match block {
+            Block::Heading { inlines, .. } | Block::Paragraph(inlines) => {
+                collect_plain_text(inlines).trim().to_owned()
+            }
+            Block::List { start, items } => items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    let body = collect_blocks_plain_text(&item.blocks);
+                    if body.is_empty() {
+                        return None;
+                    }
+                    let prefix = match start {
+                        Some(n) => format!("{}. ", n + idx as u64),
+                        None => "• ".to_owned(),
+                    };
+                    Some(format!("{prefix}{body}"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Block::BlockQuote(inner)
+            | Block::Callout { blocks: inner, .. }
+            | Block::FootnoteDefinition { blocks: inner, .. } => collect_blocks_plain_text(inner),
+            Block::CodeBlock { code, .. } => code.trim().to_owned(),
+            Block::Table { headers, rows, .. } => {
+                let mut lines = Vec::new();
+                if !headers.is_empty() {
+                    lines.push(
+                        headers
+                            .iter()
+                            .map(|c| collect_plain_text(c).trim().to_owned())
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    );
+                }
+                for row in rows {
+                    lines.push(
+                        row.iter()
+                            .map(|c| collect_plain_text(c).trim().to_owned())
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    );
+                }
+                lines.join("\n")
+            }
+            Block::HorizontalRule => "---".to_owned(),
+            Block::HtmlBlock(html) => html.trim().to_owned(),
+        };
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn collect_footnote_defs(
+    block: &Block,
+    top_idx: usize,
+    byte_offsets: &HashMap<String, usize>,
+    out: &mut HashMap<String, FootnoteDef>,
+) {
+    match block {
+        Block::FootnoteDefinition { label, blocks } => {
+            out.entry(label.clone()).or_insert_with(|| FootnoteDef {
+                byte_offset: byte_offsets.get(label).copied().unwrap_or(0),
+                block_idx: Some(top_idx),
+                preview_text: collect_blocks_plain_text(blocks),
+                blocks: blocks.clone(),
+            });
+            for inner in blocks {
+                collect_footnote_defs(inner, top_idx, byte_offsets, out);
+            }
+        }
+        Block::BlockQuote(inner) | Block::Callout { blocks: inner, .. } => {
+            for b in inner {
+                collect_footnote_defs(b, top_idx, byte_offsets, out);
+            }
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for b in &item.blocks {
+                    collect_footnote_defs(b, top_idx, byte_offsets, out);
+                }
+            }
+        }
+        Block::Heading { .. }
+        | Block::Paragraph(_)
+        | Block::CodeBlock { .. }
+        | Block::Table { .. }
+        | Block::HorizontalRule
+        | Block::HtmlBlock(_) => {}
+    }
+}
+
+fn collect_footnote_refs(
+    block: &Block,
+    top_idx: usize,
+    top_byte_offset: usize,
+    out: &mut HashMap<String, (usize, usize)>,
+) {
+    collect_footnote_refs_inner(block, top_idx, top_byte_offset, None, out);
+}
+
+fn collect_footnote_refs_inner(
+    block: &Block,
+    top_idx: usize,
+    top_byte_offset: usize,
+    skip_label: Option<&str>,
+    out: &mut HashMap<String, (usize, usize)>,
+) {
+    match block {
+        Block::Heading { inlines, .. } | Block::Paragraph(inlines) => {
+            collect_footnote_refs_inlines(inlines, top_idx, top_byte_offset, skip_label, out);
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for b in &item.blocks {
+                    collect_footnote_refs_inner(b, top_idx, top_byte_offset, skip_label, out);
+                }
+            }
+        }
+        Block::BlockQuote(inner) | Block::Callout { blocks: inner, .. } => {
+            for b in inner {
+                collect_footnote_refs_inner(b, top_idx, top_byte_offset, skip_label, out);
+            }
+        }
+        Block::FootnoteDefinition { label, blocks } => {
+            for b in blocks {
+                collect_footnote_refs_inner(
+                    b,
+                    top_idx,
+                    top_byte_offset,
+                    Some(label.as_str()),
+                    out,
+                );
+            }
+        }
+        Block::Table { headers, rows, .. } => {
+            for cell in headers {
+                collect_footnote_refs_inlines(cell, top_idx, top_byte_offset, skip_label, out);
+            }
+            for row in rows {
+                for cell in row {
+                    collect_footnote_refs_inlines(cell, top_idx, top_byte_offset, skip_label, out);
+                }
+            }
+        }
+        Block::CodeBlock { .. } | Block::HorizontalRule | Block::HtmlBlock(_) => {}
+    }
+}
+
+fn collect_footnote_refs_inlines(
+    inlines: &[Inline],
+    top_idx: usize,
+    top_byte_offset: usize,
+    skip_label: Option<&str>,
+    out: &mut HashMap<String, (usize, usize)>,
+) {
+    for inline in inlines {
+        match inline {
+            Inline::FootnoteRef(label) => {
+                if skip_label.is_some_and(|s| s.eq_ignore_ascii_case(label)) {
+                    continue;
+                }
+                out.entry(label.clone())
+                    .or_insert((top_idx, top_byte_offset));
+            }
+            Inline::Strong(children)
+            | Inline::Emphasis(children)
+            | Inline::Strikethrough(children)
+            | Inline::Link {
+                inlines: children, ..
+            } => {
+                collect_footnote_refs_inlines(children, top_idx, top_byte_offset, skip_label, out);
+            }
+            Inline::Text(_)
+            | Inline::Code(_)
+            | Inline::InlineMath(_)
+            | Inline::DisplayMath(_)
+            | Inline::Image { .. }
+            | Inline::SoftBreak
+            | Inline::HardBreak
+            | Inline::HtmlInline(_) => {}
+        }
+    }
+}
+
 fn build_blockquote_or_callout(explicit_kind: Option<CalloutKind>, mut blocks: Vec<Block>) -> Block {
     if let Some(kind) = explicit_kind {
         strip_callout_marker(&mut blocks);
@@ -1661,5 +1893,45 @@ $$
             inlines1.as_slice(),
             [Inline::DisplayMath(s)] if s.contains(r"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}")
         ));
+    }
+
+    #[test]
+    fn parses_footnote_reference_and_indexes_definition_preview_and_offsets() {
+        let md = "\
+Markdown was created in 2004[^1]. See also[^Note] and[^missing].
+
+[^1]: John Gruber and Aaron Swartz collaborated on the original syntax.
+
+[^note]: Multi-part **formatted** `note`.
+
+    Second paragraph with https://example.com.
+";
+        let parsed = parse_markdown_with_offsets(md);
+        assert_eq!(parsed.blocks.len(), 3);
+
+        let Block::Paragraph(inlines0) = &parsed.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(inlines0.iter().any(|i| matches!(i, Inline::FootnoteRef(l) if l == "1")));
+        assert!(inlines0.iter().any(|i| matches!(i, Inline::FootnoteRef(l) if l == "Note")));
+        // GFM footnotes keep undefined [^missing] as literal text rather than a broken reference.
+        assert!(collect_plain_text(inlines0).contains("[^missing]"));
+
+        let def1 = lookup_footnote(&parsed.footnote_defs, "1").expect("footnote 1");
+        assert_eq!(def1.byte_offset, md.find("[^1]:").unwrap());
+        assert_eq!(def1.block_idx, Some(1));
+        assert_eq!(
+            def1.preview_text,
+            "John Gruber and Aaron Swartz collaborated on the original syntax."
+        );
+
+        let def_note = lookup_footnote(&parsed.footnote_defs, "Note").expect("case-insensitive lookup");
+        assert_eq!(def_note.byte_offset, md.find("[^note]:").unwrap());
+        assert_eq!(def_note.block_idx, Some(2));
+        assert!(def_note.preview_text.contains("Multi-part formatted note."));
+        assert!(def_note.preview_text.contains("Second paragraph with https://example.com."));
+
+        assert!(lookup_footnote(&parsed.footnote_defs, "missing").is_none());
+        assert_eq!(lookup_footnote(&parsed.footnote_ref_blocks, "1"), Some(&(0, 0)));
     }
 }

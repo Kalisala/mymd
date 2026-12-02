@@ -259,6 +259,11 @@ label_link_address = "Linkadresse"
 label_image_url = "Bild-URL"
 label_selection = "Auswahl"
 label_markdown_source = "Markdown-Quelle"
+jump_to_footnote = "Zur Fußnote springen"
+copy_footnote = "Fußnote kopieren"
+label_footnote = "Fußnote"
+footnote_undefined = "Fußnote [^{label}] ist nicht definiert."
+back_to_reference = "Zurück zum Verweis"
 
 [structured]
 syntax_error = "Syntaxfehler in Zl {line}, Sp {col}: {message}"

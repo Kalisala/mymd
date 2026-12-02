@@ -259,6 +259,11 @@ label_link_address = "dirección del enlace"
 label_image_url = "URL de imagen"
 label_selection = "selección"
 label_markdown_source = "código Markdown"
+jump_to_footnote = "Ir a la nota al pie"
+copy_footnote = "Copiar nota al pie"
+label_footnote = "nota al pie"
+footnote_undefined = "La nota al pie [^{label}] no está definida."
+back_to_reference = "Volver a la referencia"
 
 [structured]
 syntax_error = "Error de sintaxis en Ln {line}, Col {col}: {message}"

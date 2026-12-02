@@ -33,6 +33,7 @@ mod style;
 mod timeline;
 mod token;
 mod treemap;
+mod treeview;
 mod xychart;
 mod zenuml;
 
@@ -125,7 +126,7 @@ pub fn parse_with_meta(input: &str) -> Result<(Diagram, DiagramMeta), ParseError
     // `trim` does not remove it, so it would otherwise glue onto the header token
     // (`﻿flowchart` → "unknown diagram type"). (#187)
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let (meta, cleaned) = preamble::strip(input);
+    let (mut meta, cleaned) = preamble::strip(input);
     let mut diagram = dispatch(&cleaned)?;
     if let Some(title) = &meta.title {
         apply_title(&mut diagram, title);
@@ -212,6 +213,18 @@ pub fn parse_with_meta(input: &str) -> Result<(Diagram, DiagramMeta), ParseError
             q.point_radius = meta.quadrant_point_radius;
         }
     }
+    if let Diagram::TreeView(tv) = &mut diagram {
+        apply_treeview_config(&mut tv.config, &meta.config);
+        if meta.use_max_width.is_none() {
+            if let Some(v) = meta.config.get("treeView.useMaxWidth") {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => meta.use_max_width = Some(true),
+                    "false" | "0" | "no" => meta.use_max_width = Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
     Ok((diagram, meta))
 }
 
@@ -233,6 +246,7 @@ fn apply_title(diagram: &mut Diagram, title: &str) {
         Diagram::C4(d) => Some(&mut d.title),
         Diagram::Treemap(d) => Some(&mut d.title),
         Diagram::Ishikawa(d) => Some(&mut d.title),
+        Diagram::TreeView(d) => Some(&mut d.title),
         _ => None,
     };
     if let Some(slot) = slot {
@@ -351,6 +365,63 @@ fn apply_radar_config(
     r.curve_tension = num("radar.curveTension");
 }
 
+/// Overlay `config.treeView.*` and `themeVariables.treeView.*` onto a
+/// [`ast::TreeViewConfig`].
+fn apply_treeview_config(
+    cfg: &mut ast::TreeViewConfig,
+    map: &std::collections::BTreeMap<String, String>,
+) {
+    let parse_bool = |k: &str| {
+        map.get(k).and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        })
+    };
+    let parse_px = |k: &str| {
+        map.get(k).and_then(|v| {
+            v.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim_end_matches("px")
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+    };
+
+    if let Some(v) = parse_bool("treeView.showIcons") {
+        cfg.show_icons = v;
+    }
+    if let Some(v) = parse_px("treeView.rowIndent").filter(|&v| v > 0.0) {
+        cfg.row_indent = Some(v);
+    }
+    if let Some(v) = parse_px("treeView.paddingX").filter(|&v| v >= 0.0) {
+        cfg.padding_x = Some(v);
+    }
+    if let Some(v) = parse_px("treeView.paddingY").filter(|&v| v >= 0.0) {
+        cfg.padding_y = Some(v);
+    }
+    if let Some(v) = parse_px("treeView.lineThickness").filter(|&v| v > 0.0) {
+        cfg.line_thickness = Some(v);
+    }
+    if let Some(v) = parse_px("themeVariables.treeView.labelFontSize").filter(|&v| v > 0.0) {
+        cfg.label_font_size = Some(v);
+    }
+    if let Some(v) = map.get("themeVariables.treeView.labelColor") {
+        let s = v.trim().trim_matches('"').trim_matches('\'');
+        if !s.is_empty() {
+            cfg.label_color = Some(s.to_string());
+        }
+    }
+    if let Some(v) = map.get("themeVariables.treeView.lineColor") {
+        let s = v.trim().trim_matches('"').trim_matches('\'');
+        if !s.is_empty() {
+            cfg.line_color = Some(s.to_string());
+        }
+    }
+}
+
 fn dispatch(input: &str) -> Result<Diagram, ParseError> {
     let header_line = input
         .lines()
@@ -395,6 +466,9 @@ fn dispatch(input: &str) -> Result<Diagram, ParseError> {
         "kanban" => kanban::parse(input).map(Diagram::Kanban),
         "treemap-beta" | "treemap" => treemap::parse(input).map(Diagram::Treemap),
         "ishikawa-beta" | "ishikawa" => ishikawa::parse(input).map(Diagram::Ishikawa),
+        "treeView-beta" | "treeView" | "treeview-beta" | "treeview" => {
+            treeview::parse(input).map(Diagram::TreeView)
+        }
         "zenuml" => zenuml::parse(input).map(Diagram::Sequence),
         other => Err(ParseError::UnknownDiagramType(other.to_string())),
     }

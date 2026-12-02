@@ -1503,6 +1503,24 @@ impl MyMdApp {
         self.suppress_sync_for_jump = true;
     }
 
+    fn jump_to_footnote(&mut self, label: &str, byte_offset: usize, ctx: &egui::Context) {
+        self.editor.jump_to_byte(&self.doc.content, byte_offset);
+        if let Some(y) = self.preview.reveal_footnote(label) {
+            self.pending_preview_scroll_y = Some(y);
+        }
+        self.suppress_sync_for_jump = true;
+        ctx.request_repaint();
+    }
+
+    fn jump_to_preview_block(&mut self, block_idx: usize, byte_offset: usize, ctx: &egui::Context) {
+        self.editor.jump_to_byte(&self.doc.content, byte_offset);
+        if let Some(y) = self.preview.reveal_block_index(block_idx) {
+            self.pending_preview_scroll_y = Some(y);
+        }
+        self.suppress_sync_for_jump = true;
+        ctx.request_repaint();
+    }
+
     fn import_theme_dialog(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter(self.i18n.t("dialog.filter_theme_json"), &["json"])
@@ -1812,6 +1830,15 @@ impl MyMdApp {
                 }
                 PreviewAction::JumpToHeading { slug, byte_offset } => {
                     self.jump_to_heading(&slug, byte_offset);
+                }
+                PreviewAction::JumpToFootnote { label, byte_offset } => {
+                    self.jump_to_footnote(&label, byte_offset, ctx);
+                }
+                PreviewAction::JumpToBlock {
+                    block_idx,
+                    byte_offset,
+                } => {
+                    self.jump_to_preview_block(block_idx, byte_offset, ctx);
                 }
                 PreviewAction::JumpToByte(byte_offset) => {
                     if self.config.view_mode == ViewMode::PreviewOnly {

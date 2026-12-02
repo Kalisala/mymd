@@ -1071,6 +1071,8 @@ pub struct EditCapabilities {
 pub enum PreviewAction {
     ToggleTask { byte_offset: usize },
     JumpToHeading { slug: String, byte_offset: usize },
+    JumpToFootnote { label: String, byte_offset: usize },
+    JumpToBlock { block_idx: usize, byte_offset: usize },
     JumpToByte(usize),
     OpenUrl(String),
     CopyCode(String),

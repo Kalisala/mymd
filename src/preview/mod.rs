@@ -17,7 +17,7 @@ use egui::Button;
 use crate::editor::diff::SourceDiffIndex;
 use crate::i18n::I18n;
 use crate::model::{PreviewAction, ThemePalette, ViewMode, ZoomState};
-use crate::preview::ast::{parse_markdown_with_offsets, Block};
+use crate::preview::ast::{lookup_footnote, parse_markdown_with_offsets, Block, FootnoteDef};
 use crate::preview::mermaid::MermaidRenderCache;
 use crate::preview::renderer::{render_blocks, resolve_image_uri, RenderContext};
 use crate::preview::syntax::SyntaxHighlighter;
@@ -35,6 +35,10 @@ pub enum PreviewContextTarget {
     },
     Link {
         url: String,
+        block_byte_offset: Option<usize>,
+    },
+    Footnote {
+        label: String,
         block_byte_offset: Option<usize>,
     },
     CodeBlock {
@@ -55,6 +59,9 @@ impl PreviewContextTarget {
             Self::General => None,
             Self::Block { byte_offset } => Some(*byte_offset),
             Self::Link {
+                block_byte_offset, ..
+            }
+            | Self::Footnote {
                 block_byte_offset, ..
             }
             | Self::CodeBlock {
@@ -79,8 +86,12 @@ pub struct PreviewCache {
     blocks: Vec<Block>,
     block_ranges: Vec<Range<usize>>,
     heading_byte_offsets: HashMap<String, usize>,
+    footnote_defs: HashMap<String, FootnoteDef>,
+    footnote_ref_blocks: HashMap<String, (usize, usize)>,
+    last_clicked_footnote_ref: HashMap<String, (usize, usize)>,
     cached_revision: Option<u64>,
     heading_offsets: HashMap<String, f32>,
+    footnote_offsets: HashMap<String, f32>,
     syntax: SyntaxHighlighter,
     mermaid: MermaidRenderCache,
     layout_key: Option<(u64, u32, u32, String, String)>,
@@ -107,10 +118,46 @@ impl PreviewCache {
             self.blocks = parsed.blocks;
             self.block_ranges = parsed.block_ranges;
             self.heading_byte_offsets = parsed.heading_byte_offsets;
+            self.footnote_defs = parsed.footnote_defs;
+            self.footnote_ref_blocks = parsed.footnote_ref_blocks;
+            self.last_clicked_footnote_ref.clear();
             self.cached_revision = Some(revision);
             self.layout_key = None;
             self.table_metrics_key = None;
             self.highlighted_block = None;
+        }
+    }
+
+    /// Highlight a specific top-level preview block and return its Y offset if measured,
+    /// or schedule a deferred scroll on the next render frame.
+    pub fn reveal_block_index(&mut self, target_idx: usize) -> Option<f32> {
+        if target_idx >= self.blocks.len() {
+            return None;
+        }
+        self.highlighted_block = Some(target_idx);
+        if let Some(Some(y)) = self.block_y_offsets.get(target_idx).copied() {
+            self.pending_reveal_block = None;
+            Some(y)
+        } else {
+            self.pending_reveal_block = Some(target_idx);
+            None
+        }
+    }
+
+    /// Highlight and scroll to the footnote definition matching `label`.
+    pub fn reveal_footnote(&mut self, label: &str) -> Option<f32> {
+        let def = lookup_footnote(&self.footnote_defs, label)?;
+        let target_idx = def.block_idx?;
+        self.highlighted_block = Some(target_idx);
+        if let Some(&y) = lookup_footnote(&self.footnote_offsets, label) {
+            self.pending_reveal_block = None;
+            Some(y)
+        } else if let Some(Some(y)) = self.block_y_offsets.get(target_idx).copied() {
+            self.pending_reveal_block = None;
+            Some(y)
+        } else {
+            self.pending_reveal_block = Some(target_idx);
+            None
         }
     }
 
@@ -135,14 +182,7 @@ impl PreviewCache {
             })
             .unwrap_or(0);
 
-        self.highlighted_block = Some(target_idx);
-        if let Some(Some(y)) = self.block_y_offsets.get(target_idx).copied() {
-            self.pending_reveal_block = None;
-            Some(y)
-        } else {
-            self.pending_reveal_block = Some(target_idx);
-            None
-        }
+        self.reveal_block_index(target_idx)
     }
 
     /// Take the resolved Y offset for a deferred reveal once its block was measured during render.
@@ -208,6 +248,7 @@ impl PreviewCache {
 
         let origin_top = ui.cursor().top();
         self.heading_offsets.clear();
+        self.footnote_offsets.clear();
         let mut actions = Vec::new();
         let mut hovered_target = PreviewContextTarget::General;
 
@@ -220,6 +261,10 @@ impl PreviewCache {
             mermaid: &mut self.mermaid,
             heading_offsets: &mut self.heading_offsets,
             heading_byte_offsets: &self.heading_byte_offsets,
+            footnote_defs: &self.footnote_defs,
+            footnote_ref_blocks: &self.footnote_ref_blocks,
+            last_clicked_footnote_ref: &mut self.last_clicked_footnote_ref,
+            footnote_offsets: &mut self.footnote_offsets,
             block_ranges: &self.block_ranges,
             origin_top,
             actions: &mut actions,
@@ -229,6 +274,7 @@ impl PreviewCache {
             table_base_metrics: &mut self.table_base_metrics,
             highlighted_block: self.highlighted_block,
             force_measure_through: self.pending_reveal_block,
+            active_block_idx: None,
             active_block_byte_offset: None,
             hovered_target: &mut hovered_target,
             diff: diff.filter(|d| !d.is_empty()),
@@ -290,6 +336,27 @@ impl PreviewCache {
                             text: url.clone(),
                         });
                         ui.close();
+                    }
+                }
+                PreviewContextTarget::Footnote { label, .. } => {
+                    if let Some(def) = lookup_footnote(&self.footnote_defs, label) {
+                        had_target_items = true;
+                        if ui.button(i18n.t("preview.jump_to_footnote")).clicked() {
+                            actions.push(PreviewAction::JumpToFootnote {
+                                label: label.clone(),
+                                byte_offset: def.byte_offset,
+                            });
+                            ui.close();
+                        }
+                        if !def.preview_text.is_empty()
+                            && ui.button(i18n.t("preview.copy_footnote")).clicked()
+                        {
+                            actions.push(PreviewAction::CopyText {
+                                label: i18n.t("preview.label_footnote").to_owned(),
+                                text: def.preview_text.clone(),
+                            });
+                            ui.close();
+                        }
                     }
                 }
                 PreviewContextTarget::CodeBlock { code, .. } => {
@@ -441,6 +508,10 @@ impl PreviewCache {
 
     pub fn heading_offset(&self, slug: &str) -> Option<f32> {
         self.heading_offsets.get(slug).copied()
+    }
+
+    pub fn footnote_offset(&self, label: &str) -> Option<f32> {
+        lookup_footnote(&self.footnote_offsets, label).copied()
     }
 }
 

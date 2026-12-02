@@ -46,6 +46,7 @@ mod style;
 mod theme;
 mod timeline;
 mod treemap;
+mod treeview;
 mod xychart;
 
 #[derive(Debug, Error)]
@@ -126,5 +127,6 @@ fn render_body(d: &Diagram, theme: &Theme) -> String {
         Diagram::Kanban(k) => kanban::render(k, theme),
         Diagram::Treemap(t) => treemap::render(t, theme),
         Diagram::Ishikawa(i) => ishikawa::render(i, theme),
+        Diagram::TreeView(tv) => treeview::render(tv, theme),
     }
 }

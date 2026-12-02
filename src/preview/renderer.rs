@@ -13,7 +13,10 @@ use crate::editor::diff::{
 };
 use crate::i18n::I18n;
 use crate::model::{path_to_file_uri, FileType, PreviewAction, ThemeMode, ThemePalette, ZoomState};
-use crate::preview::ast::{Alignment, Block, CalloutKind, Inline, ListItem};
+use crate::preview::ast::{
+    Alignment, Block, CalloutKind, FootnoteDef, Inline, ListItem, collect_blocks_plain_text,
+    lookup_footnote,
+};
 use crate::preview::math::{
     is_math_lang, measure_inline_math_width, render_display_math_block, render_inline_math,
 };
@@ -45,7 +48,8 @@ fn has_interactive_inlines(inlines: &[Inline]) -> bool {
         Inline::Link { .. }
         | Inline::Image { .. }
         | Inline::InlineMath(_)
-        | Inline::DisplayMath(_) => true,
+        | Inline::DisplayMath(_)
+        | Inline::FootnoteRef(_) => true,
         Inline::Strong(children) | Inline::Emphasis(children) | Inline::Strikethrough(children) => {
             has_interactive_inlines(children)
         }
@@ -53,7 +57,6 @@ fn has_interactive_inlines(inlines: &[Inline]) -> bool {
         | Inline::Code(_)
         | Inline::SoftBreak
         | Inline::HardBreak
-        | Inline::FootnoteRef(_)
         | Inline::HtmlInline(_) => false,
     })
 }
@@ -264,6 +267,10 @@ pub(crate) struct RenderContext<'a> {
     pub mermaid: &'a mut MermaidRenderCache,
     pub heading_offsets: &'a mut HashMap<String, f32>,
     pub heading_byte_offsets: &'a HashMap<String, usize>,
+    pub footnote_defs: &'a HashMap<String, FootnoteDef>,
+    pub footnote_ref_blocks: &'a HashMap<String, (usize, usize)>,
+    pub last_clicked_footnote_ref: &'a mut HashMap<String, (usize, usize)>,
+    pub footnote_offsets: &'a mut HashMap<String, f32>,
     pub block_ranges: &'a [Range<usize>],
     pub origin_top: f32,
     pub actions: &'a mut Vec<PreviewAction>,
@@ -273,6 +280,7 @@ pub(crate) struct RenderContext<'a> {
     pub table_base_metrics: &'a mut HashMap<usize, (Vec<f32>, Vec<f32>)>,
     pub highlighted_block: Option<usize>,
     pub force_measure_through: Option<usize>,
+    pub active_block_idx: Option<usize>,
     pub active_block_byte_offset: Option<usize>,
     pub hovered_target: &'a mut PreviewContextTarget,
     pub diff: Option<&'a SourceDiffIndex>,
@@ -360,6 +368,12 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
                 .or_insert((block_top + extra_pad - ctx.origin_top).max(0.0));
         }
 
+        if let Block::FootnoteDefinition { label, .. } = block {
+            ctx.footnote_offsets
+                .entry(label.clone())
+                .or_insert((block_top - ctx.origin_top).max(0.0));
+        }
+
         let must_measure = ctx
             .force_measure_through
             .is_some_and(|target_idx| block_idx <= target_idx);
@@ -381,6 +395,7 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
             None
         };
 
+        ctx.active_block_idx = Some(block_idx);
         ctx.active_block_byte_offset = block_byte_offset;
         render_block(ui, block, block_idx, ctx, 0);
         let block_bottom = ui.cursor().top();
@@ -478,6 +493,7 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
     {
         *ctx.hovered_target = PreviewContextTarget::Block { byte_offset: off };
     }
+    ctx.active_block_idx = None;
     ctx.active_block_byte_offset = None;
 }
 
@@ -606,14 +622,50 @@ fn render_block(
             ui.add_space(ctx.zoom.scaled(6.0));
         }
         Block::FootnoteDefinition { label, blocks } => {
+            let offset = (ui.cursor().top() - ctx.origin_top).max(0.0);
+            ctx.footnote_offsets.insert(label.clone(), offset);
+
+            let ref_target = lookup_footnote(ctx.last_clicked_footnote_ref, label)
+                .or_else(|| lookup_footnote(ctx.footnote_ref_blocks, label))
+                .copied();
+            let link_color = ctx.palette.preview.link.to_color32();
             let muted = ctx.palette.ui.text_muted.to_color32();
+            let label_size = scaled_font(ctx.zoom, 13.5);
+
             ui.horizontal_top(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("[{label}]:"))
-                        .size(scaled_font(ctx.zoom, 12.0))
-                        .color(muted)
-                        .strong(),
-                );
+                if let Some((ref_block_idx, ref_byte_offset)) = ref_target {
+                    let lbl_resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("[{label}]:"))
+                                .size(label_size)
+                                .color(link_color)
+                                .strong(),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if lbl_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        ui.painter().hline(
+                            lbl_resp.rect.left()..=lbl_resp.rect.right(),
+                            lbl_resp.rect.bottom() - 1.0,
+                            Stroke::new(1.0, link_color),
+                        );
+                    }
+                    let lbl_resp = lbl_resp.on_hover_text(ctx.i18n.t("preview.back_to_reference"));
+                    if lbl_resp.clicked() {
+                        ctx.actions.push(PreviewAction::JumpToBlock {
+                            block_idx: ref_block_idx,
+                            byte_offset: ref_byte_offset,
+                        });
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!("[{label}]:"))
+                            .size(label_size)
+                            .color(muted)
+                            .strong(),
+                    );
+                }
                 ui.vertical(|ui| {
                     for (i, inner) in blocks.iter().enumerate() {
                         if i > 0 {
@@ -1403,7 +1455,12 @@ fn measure_inlines_widths(
         if run.text.is_empty() {
             continue;
         }
-        let fmt = text_format_for_style(run.style, run.link_url.is_some(), ctx);
+        let mut run_style = run.style;
+        let is_link = run.link_url.is_some() || run.footnote_ref.is_some();
+        if run.footnote_ref.is_some() {
+            run_style.font_size = (run_style.font_size * 0.72).round().max(8.0);
+        }
+        let fmt = text_format_for_style(run_style, is_link, ctx);
         line_job.append(&run.text, 0.0, fmt.clone());
 
         for word in run.text.split_whitespace() {
@@ -1603,6 +1660,7 @@ struct InlineRun {
     hard_break: bool,
     image: Option<(String, String, String)>,
     math: Option<(String, bool)>,
+    footnote_ref: Option<String>,
 }
 
 fn render_inlines(
@@ -1635,9 +1693,12 @@ fn render_inlines(
     let mut runs = Vec::new();
     flatten_inlines(inlines, base_style, None, "", &mut runs);
 
-    let has_interactive = runs
-        .iter()
-        .any(|r| r.link_url.is_some() || r.image.is_some() || r.math.is_some());
+    let has_interactive = runs.iter().any(|r| {
+        r.link_url.is_some()
+            || r.image.is_some()
+            || r.math.is_some()
+            || r.footnote_ref.is_some()
+    });
 
     if !has_interactive {
         let halign = ui.layout().horizontal_placement();
@@ -1711,6 +1772,10 @@ fn render_inline_line_wrapped(
                 render_inline_math(ui, latex, fs, run.style.color, ctx.palette);
                 continue;
             }
+            if let Some(label) = &run.footnote_ref {
+                render_footnote_ref(ui, label, run.style, ctx);
+                continue;
+            }
             if run.text.is_empty() {
                 continue;
             }
@@ -1743,6 +1808,377 @@ fn render_inline_line_wrapped(
             }
         }
     });
+}
+
+fn render_footnote_ref(
+    ui: &mut egui::Ui,
+    label: &str,
+    style: InlineStyle,
+    ctx: &mut RenderContext<'_>,
+) {
+    let def = lookup_footnote(ctx.footnote_defs, label).cloned();
+    let has_def = def.is_some();
+
+    let base_font_size = style.font_size.round().max(8.0);
+    let normal_line_h = ui.fonts_mut(|f| f.row_height(&FontId::proportional(base_font_size)));
+    let sup_font_size = (style.font_size * 0.72).round().max(8.0);
+
+    let link_color = if has_def {
+        ctx.palette.preview.link.to_color32()
+    } else {
+        blend_color(
+            ctx.palette.preview.link.to_color32(),
+            ctx.palette.ui.text_muted.to_color32(),
+            0.5,
+        )
+    };
+
+    let display = format!("[{label}]");
+    let sup_fmt = TextFormat {
+        font_id: FontId::proportional(sup_font_size),
+        color: link_color,
+        extra_letter_spacing: 0.15,
+        ..Default::default()
+    };
+    let mut job = LayoutJob::default();
+    job.append(&display, 0.0, sup_fmt);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let sup_size = galley.size();
+
+    let pad_left = ctx.zoom.scaled(1.0).max(1.0);
+    let pad_right = ctx.zoom.scaled(0.5).max(0.5);
+    let alloc_size = Vec2::new(
+        sup_size.x + pad_left + pad_right,
+        normal_line_h.max(sup_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(alloc_size, Sense::click());
+
+    let lift = (style.font_size * 0.06).round();
+    let text_pos = egui::pos2(rect.left() + pad_left, rect.top() - lift);
+    let sup_rect = egui::Rect::from_min_size(text_pos, sup_size);
+
+    if resp.hovered() {
+        if has_def {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        *ctx.hovered_target = PreviewContextTarget::Footnote {
+            label: label.to_owned(),
+            block_byte_offset: ctx.active_block_byte_offset,
+        };
+        let hover_bg = Color32::from_rgba_unmultiplied(
+            link_color.r(),
+            link_color.g(),
+            link_color.b(),
+            32,
+        );
+        ui.painter().rect_filled(
+            sup_rect.expand2(Vec2::new(1.5, 0.5)),
+            CornerRadius::same(2),
+            hover_bg,
+        );
+    }
+
+    ui.painter().galley(text_pos, galley, link_color);
+
+    let underline_y = sup_rect.bottom() - 1.0;
+    let underline_color = if resp.hovered() {
+        link_color
+    } else {
+        Color32::from_rgba_unmultiplied(link_color.r(), link_color.g(), link_color.b(), 150)
+    };
+    let underline_w = if resp.hovered() { 1.2 } else { 0.8 };
+    ui.painter().hline(
+        sup_rect.left()..=sup_rect.right(),
+        underline_y,
+        Stroke::new(underline_w, underline_color),
+    );
+
+    let palette = ctx.palette;
+    let zoom = ctx.zoom;
+    let i18n = ctx.i18n;
+    let resp = resp.on_hover_ui(|ui| {
+        render_footnote_tooltip(ui, label, def.as_ref(), palette, zoom, i18n);
+    });
+
+    if resp.clicked()
+        && let Some(def) = def
+    {
+        if let (Some(block_idx), Some(block_byte_offset)) =
+            (ctx.active_block_idx, ctx.active_block_byte_offset)
+        {
+            ctx.last_clicked_footnote_ref
+                .insert(label.to_owned(), (block_idx, block_byte_offset));
+        }
+        ctx.actions.push(PreviewAction::JumpToFootnote {
+            label: label.to_owned(),
+            byte_offset: def.byte_offset,
+        });
+    }
+}
+
+fn take_chars_budget<'a>(text: &'a str, budget: &mut usize, truncated: &mut bool) -> &'a str {
+    if *budget == 0 {
+        if !text.is_empty() {
+            *truncated = true;
+        }
+        return "";
+    }
+    let mut count = 0usize;
+    for (byte_idx, _) in text.char_indices() {
+        if count == *budget {
+            *budget = 0;
+            *truncated = true;
+            return &text[..byte_idx];
+        }
+        count += 1;
+    }
+    *budget -= count;
+    text
+}
+
+fn append_tooltip_inlines(
+    job: &mut LayoutJob,
+    inlines: &[Inline],
+    base_style: InlineStyle,
+    palette: &ThemePalette,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    let mut runs = Vec::new();
+    flatten_inlines(inlines, base_style, None, "", &mut runs);
+    for run in &runs {
+        if *budget == 0 {
+            *truncated = true;
+            break;
+        }
+        if run.hard_break {
+            job.append(
+                "\n",
+                0.0,
+                text_format_for_palette(run.style, false, palette),
+            );
+            continue;
+        }
+        if let Some((latex, _)) = &run.math {
+            let slice = take_chars_budget(latex, budget, truncated);
+            if !slice.is_empty() {
+                let mut math_style = run.style;
+                math_style.code = true;
+                job.append(
+                    slice,
+                    0.0,
+                    text_format_for_palette(math_style, false, palette),
+                );
+            }
+            continue;
+        }
+        if let Some((_, alt, _)) = &run.image {
+            let label = if alt.is_empty() { "[image]" } else { alt.as_str() };
+            let slice = take_chars_budget(label, budget, truncated);
+            if !slice.is_empty() {
+                let mut img_style = run.style;
+                img_style.italic = true;
+                job.append(
+                    slice,
+                    0.0,
+                    text_format_for_palette(img_style, false, palette),
+                );
+            }
+            continue;
+        }
+        if run.text.is_empty() {
+            continue;
+        }
+        let slice = take_chars_budget(&run.text, budget, truncated);
+        if slice.is_empty() {
+            continue;
+        }
+        let mut style = run.style;
+        let is_link = run.link_url.is_some() || run.footnote_ref.is_some();
+        if run.footnote_ref.is_some() {
+            style.font_size = (style.font_size * 0.80).round().max(8.0);
+        }
+        job.append(slice, 0.0, text_format_for_palette(style, is_link, palette));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tooltip_blocks(
+    ui: &mut egui::Ui,
+    blocks: &[Block],
+    body_style: InlineStyle,
+    max_w: f32,
+    palette: &ThemePalette,
+    zoom: ZoomState,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    for block in blocks {
+        if *budget == 0 {
+            *truncated = true;
+            break;
+        }
+        match block {
+            Block::Paragraph(inlines) => {
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = max_w;
+                append_tooltip_inlines(&mut job, inlines, body_style, palette, budget, truncated);
+                if !job.text.is_empty() {
+                    ui.add(egui::Label::new(job).wrap());
+                }
+            }
+            Block::Heading { inlines, .. } => {
+                let mut h_style = body_style;
+                h_style.bold = true;
+                h_style.color = palette.preview.heading.to_color32();
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = max_w;
+                append_tooltip_inlines(&mut job, inlines, h_style, palette, budget, truncated);
+                if !job.text.is_empty() {
+                    ui.add(egui::Label::new(job).wrap());
+                }
+            }
+            Block::List { start, items } => {
+                for (idx, item) in items.iter().enumerate() {
+                    if *budget == 0 {
+                        *truncated = true;
+                        break;
+                    }
+                    let prefix = match start {
+                        Some(n) => format!("{}. ", n + idx as u64),
+                        None => "• ".to_owned(),
+                    };
+                    let item_text = collect_blocks_plain_text(&item.blocks);
+                    let line = format!("{prefix}{item_text}");
+                    let slice = take_chars_budget(&line, budget, truncated);
+                    if !slice.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(slice)
+                                    .size(body_style.font_size)
+                                    .color(body_style.color),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            }
+            Block::BlockQuote(inner) | Block::Callout { blocks: inner, .. } => {
+                let mut quote_style = body_style;
+                quote_style.italic = true;
+                quote_style.color = palette.ui.text_muted.to_color32();
+                render_tooltip_blocks(
+                    ui,
+                    inner,
+                    quote_style,
+                    max_w,
+                    palette,
+                    zoom,
+                    budget,
+                    truncated,
+                );
+            }
+            Block::CodeBlock { code, .. } => {
+                let slice = take_chars_budget(code.trim(), budget, truncated);
+                if !slice.is_empty() {
+                    let mut job = LayoutJob::default();
+                    job.wrap.max_width = max_w;
+                    let mut code_style = body_style;
+                    code_style.code = true;
+                    job.append(
+                        slice,
+                        0.0,
+                        text_format_for_palette(code_style, false, palette),
+                    );
+                    ui.add(egui::Label::new(job).wrap());
+                }
+            }
+            Block::Table { .. }
+            | Block::HorizontalRule
+            | Block::FootnoteDefinition { .. }
+            | Block::HtmlBlock(_) => {
+                let plain = collect_blocks_plain_text(std::slice::from_ref(block));
+                let slice = take_chars_budget(&plain, budget, truncated);
+                if !slice.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(slice)
+                                .size(body_style.font_size)
+                                .color(body_style.color),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn render_footnote_tooltip(
+    ui: &mut egui::Ui,
+    label: &str,
+    def: Option<&FootnoteDef>,
+    palette: &ThemePalette,
+    zoom: ZoomState,
+    i18n: &I18n,
+) {
+    let max_w = zoom.scaled(380.0).max(200.0);
+    ui.set_max_width(max_w);
+    ui.spacing_mut().item_spacing.y = zoom.scaled(4.0);
+
+    let link_color = palette.preview.link.to_color32();
+    let text_color = palette.preview.text.to_color32();
+    let muted_color = palette.ui.text_muted.to_color32();
+
+    ui.label(
+        egui::RichText::new(format!("[^{label}]"))
+            .size(scaled_font(zoom, 11.5))
+            .color(link_color)
+            .strong(),
+    );
+
+    let Some(def) = def else {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(i18n.tf("preview.footnote_undefined", &[("label", label)]))
+                    .size(scaled_font(zoom, 12.5))
+                    .italics()
+                    .color(muted_color),
+            )
+            .wrap(),
+        );
+        return;
+    };
+
+    if def.blocks.is_empty() && def.preview_text.is_empty() {
+        return;
+    }
+
+    let body_style = InlineStyle {
+        font_size: scaled_font(zoom, 13.0),
+        color: text_color,
+        ..InlineStyle::default()
+    };
+
+    let mut budget = 600usize;
+    let mut truncated = false;
+    render_tooltip_blocks(
+        ui,
+        &def.blocks,
+        body_style,
+        max_w,
+        palette,
+        zoom,
+        &mut budget,
+        &mut truncated,
+    );
+    if truncated {
+        ui.label(
+            egui::RichText::new("…")
+                .size(scaled_font(zoom, 12.5))
+                .color(muted_color),
+        );
+    }
 }
 
 fn emit_link_action(url: &str, ctx: &mut RenderContext<'_>) {
@@ -1796,6 +2232,7 @@ fn flatten_inlines(
                 hard_break: false,
                 image: None,
                 math: None,
+                footnote_ref: None,
             }),
             Inline::Strong(children) => {
                 let mut next = style;
@@ -1823,6 +2260,7 @@ fn flatten_inlines(
                     hard_break: false,
                     image: None,
                     math: None,
+                    footnote_ref: None,
                 });
             }
             Inline::InlineMath(latex) => {
@@ -1834,6 +2272,7 @@ fn flatten_inlines(
                     hard_break: false,
                     image: None,
                     math: Some((latex.clone(), false)),
+                    footnote_ref: None,
                 });
             }
             Inline::DisplayMath(latex) => {
@@ -1845,6 +2284,7 @@ fn flatten_inlines(
                     hard_break: false,
                     image: None,
                     math: Some((latex.clone(), true)),
+                    footnote_ref: None,
                 });
             }
             Inline::Link {
@@ -1863,6 +2303,7 @@ fn flatten_inlines(
                     hard_break: false,
                     image: Some((url.clone(), alt.clone(), title.clone())),
                     math: None,
+                    footnote_ref: None,
                 });
             }
             Inline::SoftBreak => out.push(InlineRun {
@@ -1873,6 +2314,7 @@ fn flatten_inlines(
                 hard_break: false,
                 image: None,
                 math: None,
+                footnote_ref: None,
             }),
             Inline::HardBreak => out.push(InlineRun {
                 text: String::new(),
@@ -1882,19 +2324,17 @@ fn flatten_inlines(
                 hard_break: true,
                 image: None,
                 math: None,
+                footnote_ref: None,
             }),
             Inline::FootnoteRef(label) => out.push(InlineRun {
                 text: format!("[{label}]"),
-                style: InlineStyle {
-                    font_size: style.font_size * 0.85,
-                    bold: true,
-                    ..style
-                },
-                link_url: link_url.map(str::to_owned),
-                link_title: link_title.to_owned(),
+                style,
+                link_url: None,
+                link_title: String::new(),
                 hard_break: false,
                 image: None,
                 math: None,
+                footnote_ref: Some(label.clone()),
             }),
             Inline::HtmlInline(html) => {
                 if html.eq_ignore_ascii_case("<br>")
@@ -1909,6 +2349,7 @@ fn flatten_inlines(
                         hard_break: true,
                         image: None,
                         math: None,
+                        footnote_ref: None,
                     });
                 }
             }
@@ -1921,18 +2362,26 @@ fn text_format_for_style(
     is_link: bool,
     ctx: &RenderContext<'_>,
 ) -> TextFormat {
+    text_format_for_palette(style, is_link, ctx.palette)
+}
+
+fn text_format_for_palette(
+    style: InlineStyle,
+    is_link: bool,
+    palette: &ThemePalette,
+) -> TextFormat {
     let mut color = if is_link {
-        ctx.palette.preview.link.to_color32()
+        palette.preview.link.to_color32()
     } else if style.code {
-        ctx.palette.preview.inline_code_fg.to_color32()
+        palette.preview.inline_code_fg.to_color32()
     } else if style.bold {
-        emphasize_color(style.color, ctx.palette.mode)
+        emphasize_color(style.color, palette.mode)
     } else {
         style.color
     };
 
     if style.strikethrough && !is_link {
-        color = blend_color(color, ctx.palette.preview.bg.to_color32(), 0.3);
+        color = blend_color(color, palette.preview.bg.to_color32(), 0.3);
     }
 
     let font_id = if style.code {
@@ -1942,7 +2391,7 @@ fn text_format_for_style(
     };
 
     let background = if style.code {
-        ctx.palette.preview.inline_code_bg.to_color32()
+        palette.preview.inline_code_bg.to_color32()
     } else {
         Color32::TRANSPARENT
     };
@@ -2233,5 +2682,357 @@ $$
         );
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn footnote_ref_renders_as_clickable_superscript_link_with_hover_tooltip_and_jump() {
+        use crate::i18n::I18n;
+        use crate::model::{PreviewAction, ZoomState};
+        use crate::preview::PreviewCache;
+        use crate::theme::ThemeRegistry;
+
+        let md = "\
+Markdown was created in 2004[^1].
+
+[^1]: John Gruber and Aaron Swartz collaborated on the original syntax.
+";
+        let ctx = egui::Context::default();
+        let mut cache = PreviewCache::new();
+        let i18n = I18n::default();
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("github_light");
+        let link_color = palette.preview.link.to_color32();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(760.0, 600.0));
+
+        // Frame 1: Initial render to measure text positions and superscript layout.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                cache.render(ui, md, 1, None, None, palette, ZoomState::default(), &i18n);
+            },
+        );
+        out.textures_delta.clear();
+
+        let mut body_2004_rect: Option<(egui::Rect, f32)> = None;
+        let mut sup_1_rect: Option<(egui::Rect, f32, egui::Color32)> = None;
+        let mut def_1_rect: Option<egui::Rect> = None;
+
+        for cs in &out.shapes {
+            if let egui::Shape::Text(ts) = &cs.shape {
+                let text = ts.galley.text();
+                let rect = egui::Rect::from_min_size(ts.pos, ts.galley.size());
+                let font_size = ts
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map_or(0.0, |s| s.format.font_id.size);
+                let color = ts
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map_or(egui::Color32::TRANSPARENT, |s| s.format.color);
+                if text == "2004" {
+                    body_2004_rect = Some((rect, font_size));
+                } else if text == "[1]" {
+                    sup_1_rect = Some((rect, font_size, color));
+                } else if text == "[1]:" {
+                    def_1_rect = Some(rect);
+                }
+            }
+        }
+
+        let (body_rect, body_fs) = body_2004_rect.expect("expected '2004' text shape");
+        let (sup_rect, sup_fs, sup_color) = sup_1_rect.expect("expected '[1]' superscript shape");
+        let def_rect = def_1_rect.expect("expected '[1]:' footnote definition label shape");
+
+        assert!(
+            sup_fs < body_fs,
+            "superscript font size ({sup_fs}) must be smaller than body ({body_fs})"
+        );
+        assert!(
+            sup_rect.bottom() < body_rect.bottom(),
+            "superscript bottom ({}) must sit above body baseline/bottom ({})",
+            sup_rect.bottom(),
+            body_rect.bottom()
+        );
+        assert!(
+            sup_rect.left() >= body_rect.right() - 1.0,
+            "superscript ({:?}) should follow '2004' ({:?})",
+            sup_rect,
+            body_rect
+        );
+        assert_eq!(sup_color, link_color, "footnote ref should use link color");
+        assert!(
+            cache.footnote_offset("1").is_some_and(|y| y > 0.0),
+            "footnote definition offset should be recorded"
+        );
+
+        // Frame 2 & 3: Move pointer onto the superscript link, then hold still so tooltip appears.
+        let sup_center = sup_rect.center();
+        for (t, send_move) in [(0.1, true), (1.0, false), (1.05, false)] {
+            let events = if send_move {
+                vec![egui::Event::PointerMoved(sup_center)]
+            } else {
+                Vec::new()
+            };
+            let mut hover_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    cache.render(ui, md, 1, None, None, palette, ZoomState::default(), &i18n);
+                },
+            );
+            hover_out.textures_delta.clear();
+            if t >= 1.05 {
+                assert_eq!(
+                    hover_out.platform_output.cursor_icon,
+                    egui::CursorIcon::PointingHand,
+                    "hovering footnote superscript should show pointing hand cursor"
+                );
+                let tooltip_texts: Vec<String> = hover_out
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        egui::Shape::Text(ts) => Some(ts.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    tooltip_texts.iter().any(|s| s == "[^1]"),
+                    "expected tooltip header '[^1]', got: {tooltip_texts:?}"
+                );
+                let note_occurrences = tooltip_texts
+                    .iter()
+                    .filter(|s| s.contains("John Gruber and Aaron Swartz"))
+                    .count();
+                assert!(
+                    note_occurrences >= 2,
+                    "expected footnote body both in definition and in hover tooltip, got: {tooltip_texts:?}"
+                );
+            }
+        }
+
+        // Frame 4 & 5: Click the superscript link and verify JumpToFootnote action + reveal.
+        let mut click_actions = Vec::new();
+        for pressed in [true, false] {
+            let mut click_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.1),
+                    events: vec![
+                        egui::Event::PointerMoved(sup_center),
+                        egui::Event::PointerButton {
+                            pos: sup_center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let acts =
+                        cache.render(ui, md, 1, None, None, palette, ZoomState::default(), &i18n);
+                    click_actions.extend(acts);
+                },
+            );
+            click_out.textures_delta.clear();
+        }
+        assert_eq!(
+            click_actions,
+            vec![PreviewAction::JumpToFootnote {
+                label: "1".to_owned(),
+                byte_offset: md.find("[^1]:").unwrap(),
+            }]
+        );
+        assert!(
+            cache.reveal_footnote("1").is_some_and(|y| y > 0.0),
+            "reveal_footnote should resolve Y offset for footnote definition"
+        );
+
+        // Frame 6 & 7: Click '[1]:' on the footnote definition to jump back to the reference block.
+        let def_center = def_rect.center();
+        let mut back_actions = Vec::new();
+        for pressed in [true, false] {
+            let mut back_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.2),
+                    events: vec![
+                        egui::Event::PointerMoved(def_center),
+                        egui::Event::PointerButton {
+                            pos: def_center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let acts =
+                        cache.render(ui, md, 1, None, None, palette, ZoomState::default(), &i18n);
+                    back_actions.extend(acts);
+                },
+            );
+            back_out.textures_delta.clear();
+        }
+        assert_eq!(
+            back_actions,
+            vec![PreviewAction::JumpToBlock {
+                block_idx: 0,
+                byte_offset: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn undefined_footnote_ref_renders_gracefully_with_fallback_tooltip_and_no_jump() {
+        use crate::i18n::I18n;
+        use crate::model::ZoomState;
+        use crate::preview::ast::{Block, Inline};
+        use crate::preview::mermaid::MermaidRenderCache;
+        use crate::preview::renderer::{RenderContext, render_blocks};
+        use crate::preview::syntax::SyntaxHighlighter;
+        use crate::preview::PreviewContextTarget;
+        use crate::theme::ThemeRegistry;
+        use std::collections::HashMap;
+
+        let blocks = vec![Block::Paragraph(vec![
+            Inline::Text("Missing".to_owned()),
+            Inline::FootnoteRef("99".to_owned()),
+            Inline::Text(".".to_owned()),
+        ])];
+        let ctx = egui::Context::default();
+        let i18n = I18n::default();
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("github_light");
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(760.0, 400.0));
+
+        let run_frame = |raw_input: egui::RawInput| {
+            let mut syntax = SyntaxHighlighter::default();
+            let mut mermaid = MermaidRenderCache::default();
+            let mut heading_offsets = HashMap::new();
+            let heading_byte_offsets = HashMap::new();
+            let footnote_defs = HashMap::new();
+            let footnote_ref_blocks = HashMap::new();
+            let mut last_clicked_footnote_ref = HashMap::new();
+            let mut footnote_offsets = HashMap::new();
+            let block_ranges = [0..12];
+            let mut actions = Vec::new();
+            let mut block_heights = vec![None];
+            let mut block_y_offsets = vec![None];
+            let mut block_jobs = HashMap::new();
+            let mut table_base_metrics = HashMap::new();
+            let mut hovered_target = PreviewContextTarget::General;
+
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let mut rctx = RenderContext {
+                    base_dir: None,
+                    palette,
+                    i18n: &i18n,
+                    zoom: ZoomState::default(),
+                    syntax: &mut syntax,
+                    mermaid: &mut mermaid,
+                    heading_offsets: &mut heading_offsets,
+                    heading_byte_offsets: &heading_byte_offsets,
+                    footnote_defs: &footnote_defs,
+                    footnote_ref_blocks: &footnote_ref_blocks,
+                    last_clicked_footnote_ref: &mut last_clicked_footnote_ref,
+                    footnote_offsets: &mut footnote_offsets,
+                    block_ranges: &block_ranges,
+                    origin_top: ui.cursor().top(),
+                    actions: &mut actions,
+                    block_heights: &mut block_heights,
+                    block_y_offsets: &mut block_y_offsets,
+                    block_jobs: &mut block_jobs,
+                    table_base_metrics: &mut table_base_metrics,
+                    highlighted_block: None,
+                    force_measure_through: None,
+                    active_block_idx: None,
+                    active_block_byte_offset: None,
+                    hovered_target: &mut hovered_target,
+                    diff: None,
+                };
+                render_blocks(ui, &blocks, &mut rctx);
+            });
+            out.textures_delta.clear();
+            (out, actions)
+        };
+
+        let (out, _) = run_frame(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.0),
+            ..Default::default()
+        });
+
+        let sup_rect = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(ts) if ts.galley.text() == "[99]" => {
+                    Some(egui::Rect::from_min_size(ts.pos, ts.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("expected '[99]' superscript shape");
+
+        let sup_center = sup_rect.center();
+        let mut all_actions = Vec::new();
+        for (t, send_move, pressed) in [
+            (0.1, true, None),
+            (1.0, false, None),
+            (1.05, false, None),
+            (1.1, false, Some(true)),
+            (1.15, false, Some(false)),
+        ] {
+            let mut events = Vec::new();
+            if send_move {
+                events.push(egui::Event::PointerMoved(sup_center));
+            }
+            if let Some(p) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: sup_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: p,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let (frame_out, acts) = run_frame(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            });
+            all_actions.extend(acts);
+            if (t - 1.05).abs() < 1e-6 {
+                let texts: Vec<String> = frame_out
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        egui::Shape::Text(ts) => Some(ts.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    texts.iter().any(|s| s.contains("not defined")),
+                    "expected undefined footnote tooltip, got: {texts:?}"
+                );
+            }
+        }
+        assert!(
+            all_actions.is_empty(),
+            "clicking undefined footnote should not emit jump action, got: {all_actions:?}"
+        );
     }
 }

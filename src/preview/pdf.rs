@@ -1377,7 +1377,7 @@ impl<'a> PdfLayouter<'a> {
                     link_url,
                 } => {
                     let draw_x = left + offset_x + *x;
-                    let fill_hex = if link_url.is_some() {
+                    let fill_hex = if link_url.is_some() || style.superscript {
                         link_hex.clone()
                     } else if style.code {
                         code_fg_hex.clone()
@@ -1389,6 +1389,11 @@ impl<'a> PdfLayouter<'a> {
                     } else {
                         style.font_size
                     };
+                    let text_y = if style.superscript {
+                        baseline_y - font_size * 0.42
+                    } else {
+                        baseline_y
+                    };
                     let family = if style.code { MONO_FAMILY } else { SANS_FAMILY };
                     let weight = if style.bold { "bold" } else { "normal" };
                     let fstyle = if style.italic && !style.code {
@@ -1398,7 +1403,7 @@ impl<'a> PdfLayouter<'a> {
                     };
 
                     if style.code && !text.trim().is_empty() {
-                        let py = baseline_y - font_size * 0.92;
+                        let py = text_y - font_size * 0.92;
                         let ph = font_size * 1.24;
                         let _ = writeln!(
                             frag,
@@ -1410,7 +1415,7 @@ impl<'a> PdfLayouter<'a> {
 
                     let _ = writeln!(
                         frag,
-                        r#"<text x="{draw_x:.2}" y="{baseline_y:.2}" font-family="{family}" font-size="{font_size:.2}" font-weight="{weight}" font-style="{fstyle}" fill="{fill_hex}" xml:space="preserve">{}</text>"#,
+                        r#"<text x="{draw_x:.2}" y="{text_y:.2}" font-family="{family}" font-size="{font_size:.2}" font-weight="{weight}" font-style="{fstyle}" fill="{fill_hex}" xml:space="preserve">{}</text>"#,
                         xml_escape(text)
                     );
 
@@ -1529,8 +1534,9 @@ impl<'a> PdfLayouter<'a> {
                 Inline::HardBreak => out.push(InlineAtom::HardBreak),
                 Inline::FootnoteRef(label) => {
                     let mut next = style;
-                    next.font_size = (style.font_size * 0.82).max(7.5);
+                    next.font_size = (style.font_size * 0.72).max(7.0);
                     next.bold = true;
+                    next.superscript = true;
                     let text = format!("[{label}]");
                     let w = estimate_text_width(&text, next.font_size, true, false);
                     out.push(InlineAtom::Word {
@@ -1561,6 +1567,7 @@ struct PdfInlineStyle {
     italic: bool,
     strikethrough: bool,
     code: bool,
+    superscript: bool,
 }
 
 impl Default for PdfInlineStyle {
@@ -1572,6 +1579,7 @@ impl Default for PdfInlineStyle {
             italic: false,
             strikethrough: false,
             code: false,
+            superscript: false,
         }
     }
 }

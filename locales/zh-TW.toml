@@ -259,6 +259,11 @@ label_link_address = "連結網址"
 label_image_url = "圖片網址"
 label_selection = "選取內容"
 label_markdown_source = "Markdown 原始碼"
+jump_to_footnote = "跳至註腳"
+copy_footnote = "複製註腳"
+label_footnote = "註腳"
+footnote_undefined = "找不到註腳 [^{label}] 的定義。"
+back_to_reference = "返回引用處"
 
 [structured]
 syntax_error = "第 {line} 行第 {col} 欄語法錯誤：{message}"

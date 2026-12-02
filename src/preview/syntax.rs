@@ -257,6 +257,10 @@ fn is_mermaid_header(word: &str) -> bool {
             | "treemap"
             | "ishikawa-beta"
             | "ishikawa"
+            | "treeView-beta"
+            | "treeView"
+            | "treeview-beta"
+            | "treeview"
             | "zenuml"
     )
 }

@@ -555,6 +555,7 @@ pub fn diagram_kind_label(diagram: &Diagram) -> &'static str {
         Diagram::Kanban(_) => "Kanban",
         Diagram::Treemap(_) => "Treemap",
         Diagram::Ishikawa(_) => "Ishikawa",
+        Diagram::TreeView(_) => "TreeView",
         _ => "Mermaid",
     }
 }
@@ -3377,7 +3378,7 @@ mod tests {
 
     #[test]
     fn all_mermaid_templates_and_starter_compile_and_rasterize() {
-        assert_eq!(MERMAID_TEMPLATES.len(), 24);
+        assert_eq!(MERMAID_TEMPLATES.len(), 25);
         let reg = ThemeRegistry::new_with_builtins();
         let palette = reg.get("github-light");
 
@@ -3601,5 +3602,41 @@ mod tests {
         // Center (500,500) of tile corresponds to SVG (5100, 500) -> red
         let center = detail.image[(500, 500)];
         assert_eq!((center.r(), center.g(), center.b()), (255, 0, 0));
+    }
+
+    #[test]
+    fn treeview_compiles_and_rasterizes_for_indented_and_box_drawing_in_dark_and_light() {
+        let reg = ThemeRegistry::new_with_builtins();
+        let box_drawing = r#"---
+config:
+  treeView:
+    showIcons: true
+---
+treeView-beta
+├── src/
+│   ├── App.tsx :::highlight icon(logos:react) ## main component
+│   └── index.ts ## entry point
+├── .env icon(none) ## environment variables
+└── package.json
+"#;
+        let indented = r#"treeView-beta
+"Team Drive"/
+  "Quarterly Reports"/
+    "Q1 Review.pdf"
+  Meeting-Notes.txt
+"#;
+        for theme_id in ["github-light", "one-dark"] {
+            let palette = reg.get(theme_id);
+            for src in [box_drawing, indented] {
+                let compiled = compile_mermaid(src, palette)
+                    .unwrap_or_else(|e| panic!("treeView failed on {theme_id}: {:?}", e));
+                assert_eq!(compiled.diagram_kind, "TreeView");
+                assert!(compiled.svg.contains("aria-roledescription=\"treeView\""));
+                let raster = rasterize_svg(&compiled.svg, 1.5)
+                    .unwrap_or_else(|e| panic!("treeView rasterize failed on {theme_id}: {e}"));
+                assert!(raster.image.width() > 40 && raster.image.height() > 40);
+                assert!(raster.image.pixels.iter().any(|p| p.a() > 0));
+            }
+        }
     }
 }

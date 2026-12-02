@@ -348,3 +348,56 @@ pub struct IshikawaNode {
     pub label: String,
     pub children: Vec<IshikawaNode>,
 }
+
+// ---- treeView --------------------------------------------------------------
+
+/// Configuration options for a TreeView diagram (`config.treeView.*` and
+/// `themeVariables.treeView.*`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TreeViewConfig {
+    /// `config.treeView.showIcons` — globally show built-in folder/file icons
+    /// (default `false`; per-node `icon(...)` still renders).
+    pub show_icons: bool,
+    /// `config.treeView.rowIndent` — horizontal indent per nesting level (px).
+    pub row_indent: Option<f64>,
+    /// `config.treeView.paddingX` — horizontal padding around node labels (px).
+    pub padding_x: Option<f64>,
+    /// `config.treeView.paddingY` — vertical padding around rows (px).
+    pub padding_y: Option<f64>,
+    /// `config.treeView.lineThickness` — connector line stroke width (px).
+    pub line_thickness: Option<f64>,
+    /// `themeVariables.treeView.labelFontSize` — label font size override (px).
+    pub label_font_size: Option<f64>,
+    /// `themeVariables.treeView.labelColor` — label text color override.
+    pub label_color: Option<String>,
+    /// `themeVariables.treeView.lineColor` — connector line color override.
+    pub line_color: Option<String>,
+}
+
+/// TreeView diagram AST (`treeView-beta` / `treeView`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TreeViewDiagram {
+    pub title: Option<String>,
+    /// Top-level root nodes in document order.
+    pub roots: Vec<TreeViewNode>,
+    /// `classDef <name> <props>` definitions referenced by `:::class`.
+    pub class_defs: HashMap<String, Style>,
+    /// Preamble configuration options (`config.treeView.*`, `themeVariables.treeView.*`).
+    pub config: TreeViewConfig,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeViewNode {
+    /// Display label (unquoted; trailing `/` retained when written as a directory).
+    pub label: String,
+    /// True when the label ends with `/` (directory — renders in bold).
+    pub is_dir: bool,
+    /// Optional inline description after `##`.
+    pub description: Option<String>,
+    /// Optional explicit icon name from `icon(...)` (e.g. `"logos:react"`, `"none"`).
+    pub icon: Option<String>,
+    /// Optional class name(s) from `:::className` (e.g. `"highlight"`).
+    pub classes: Vec<String>,
+    /// Child nodes in document order.
+    pub children: Vec<TreeViewNode>,
+}

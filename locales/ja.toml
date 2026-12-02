@@ -259,6 +259,11 @@ label_link_address = "リンクのアドレス"
 label_image_url = "画像 URL"
 label_selection = "選択範囲"
 label_markdown_source = "Markdown ソース"
+jump_to_footnote = "脚注へ移動"
+copy_footnote = "脚注をコピー"
+label_footnote = "脚注"
+footnote_undefined = "脚注 [^{label}] は定義されていません。"
+back_to_reference = "参照元へ戻る"
 
 [structured]
 syntax_error = "{line} 行 {col} 列の構文エラー: {message}"
