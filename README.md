@@ -1,5 +1,157 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="assets/icon.svg" width="72" height="72" alt="MyMD logo">
+</p>
 
-# MyMD
+<h1 align="center">MyMD</h1>
+
+<p align="center">
+  A fast, pure-Rust desktop Markdown viewer, editor, diagram studio, and structured-data workspace built with <code>egui</code> / <code>eframe</code>.
+</p>
+
+<p align="center">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.7.7-blue">
+  <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
+  <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
+</p>
+
+---
+
+## Highlights
+
+### Markdown Editor & Live Preview
+- **Flexible Layouts**: Switch seamlessly between **Editor**, **Split**, and **Preview** modes with synchronized scrolling and a resizable split pane.
+- **Rich Markdown Rendering**: Headings, collapsible **Outline** panel, interactive task-list checkboxes (clicking in Preview toggles `- [ ]` / `- [x]` directly in source), GitHub-style callouts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), interlaced tables, local & remote images, and syntax-highlighted fenced code blocks.
+- **Footnotes**: Clickable superscript footnote references with rich hover tooltip previews, jump-to-definition, and jump-back navigation.
+- **Pure-Rust LaTeX Math**: Inline (`$...$`) and display (`$$...$$`) math rendering without external runtimes or WebViews.
+- **Pure-Rust Export to PDF**: Direct PDF generation with vector text, repeating multi-page table headers, math, footnotes, and composited Mermaid diagrams and images.
+- **Bidirectional Navigation**: Right-click to **Reveal in Preview** / **Reveal in Source** with animated target highlighting.
+
+### Power-User Code & Text Editing
+- **Multi-Cursor & Rectangular Selection**:
+  - **`Alt + Drag` straight downward**: Creates synchronized blinking multi-cursors across lines.
+  - **`Alt + Drag` across an area** (or **`Alt + Shift + Arrows`**): Visual-row rectangular/box selection supporting `Tab` indent, `Shift+Tab` outdent, `Delete`/`Backspace`, typing replacement, `Enter`, copy/cut, and row-by-row paste.
+  - **`Ctrl + Click` / `Ctrl + Drag` / `Ctrl + D` / `Ctrl + Alt + ↑/↓`**: Add/toggle arbitrary carets, disjoint selections, or next matching word occurrences.
+- **Code Editing Commands**: Smart `Tab` / `Shift+Tab` indentation (auto-detecting tabs vs. spaces per file), `Ctrl+/` line & block comment toggling, `Alt+↑` / `Alt+↓` line moving, `Ctrl+Shift+D` line duplication, auto-indenting `Enter`, closing-bracket alignment, and `Ctrl+G` Go to Line (`line` or `line:col`).
+- **Find & Replace**: Incremental search (`Ctrl+F` / `Ctrl+H`) with case-sensitive, whole-word, replace, replace-all (single atomic undo), and high-contrast hit rows.
+- **Visual Line Diff & Atomic Undo**: Live gutter & background diff indicators against the last-saved baseline, diff-based memory-efficient undo/redo, and crash-safe saving that preserves UTF-8 BOM and `CRLF`/`LF` line endings.
+- **IntelliSense & Drag-and-Drop**: Trigger completions with `Ctrl+Space` or `/`, `[`, `#`, `:`, `` ``` `` (headings, relative file paths, emojis, code languages, Markdown snippets). Drop `.md`/text files to open them or drop images (`.png`, `.jpg`, `.svg`, `.webp`) to insert relative Markdown image links.
+
+### Pure-Rust Mermaid Diagrams
+- Built-in pure-Rust Mermaid compiler and SVG renderer (`mermaid-svg`) with **25 diagram templates** across Flow & Behavior, Architecture & Data, Planning & Hierarchy, and Charts & Metrics (including Flowchart, Sequence, Class, State, ER, Gantt, Pie, Mindmap, GitGraph, C4, Architecture, ZenUML, XYChart, Sankey, Treemap, Ishikawa, and **TreeView**).
+- Built-in themes (`default`, `dark`, `forest`, `neutral`, `base`), custom color styling modal, `%%{init: ...}%%` directive embedding, detail tiling for crisp zoom, and **Export as SVG**.
+
+### Structured Data & Source Code Files
+- **Structured Data Views** for **JSON**, **XML**, and **CSV/TSV**:
+  - Interactive **Tree**, **Diagram** (with focused windows for large schemas), and sortable **Table** views.
+  - **Pretty-Print**, **Minify**, and **Validate** with clickable line/column diagnostics and bidirectional source reveal.
+- **21 Syntax-Highlighted Code Languages**: Rust, Python, JavaScript, TypeScript, Go, C, C++, C#, Java, Kotlin, Swift, HTML, CSS, SCSS, SQL, Shell, PowerShell, Batch, YAML, TOML, and INI (plus Markdown, Mermaid, JSON, XML, CSV/TSV, and Plain Text).
+
+### Typography, Themes & Localization
+- **Independent System Font Switching**:
+  - **Edit Area**: Restricted strictly to equal-width (monospace) system fonts verified from SFNT `cmap`/`hhea`/`hmtx` tables.
+  - **Preview Area**: Supports any usable installed system text font (with automatic bold face pairing), in-memory monochrome bitmap stripping so outline tinting always works, and automatic visual-height + vertical-metric baseline normalization against inline code pills.
+- **8 Built-In Themes + Custom JSON Themes**: `One Dark`, `Catppuccin Mocha`, `Tokyo Night`, `Dracula`, `Nord`, `GitHub Light`, `Catppuccin Latte`, and `Solarized Light`, plus JSON theme import/export and native Windows DWM dark/light titlebar synchronization.
+- **6 Shipped Locales**: English (`en`), Traditional Chinese (`zh-TW`), Japanese (`ja`), Spanish (`es`), French (`fr`), and German (`de`), backed by externalizable TOML locale files.
+
+### Lightweight Native Packaging & Auto-Updates
+- **Single-Binary Release**: Static CRT, `opt-level = "z"`, fat LTO, and stripped symbols keep the Windows executable around ~3.4 MB MSI.
+- **Non-Blocking Auto-Updater**: Windows-native WinHTTP updater with SHA-256 verification, OLE/MSI header validation, quiet status-bar feedback, and a pure-Rust handoff installer helper.
+
+---
+
+## Keyboard Shortcuts
+
+| Category | Shortcut | Action |
+| :--- | :--- | :--- |
+| **File** | `Ctrl+N` / `Ctrl+O` | New / Open file |
+| | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| | `Ctrl+Shift+E` | Export Preview as PDF |
+| **Formatting (Markdown)** | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Bold / Italic / Link |
+| **Navigation & Search** | `Ctrl+F` / `Ctrl+H` | Find / Replace |
+| | `Ctrl+G` | Go to Line (`line` or `line:col`) |
+| | `Ctrl+Shift+R` | Reveal cursor in Preview / Tree / Diagram / Table |
+| | `Ctrl+Shift+F` | Pretty-Print JSON / XML |
+| **Multi-Cursor & Box** | `Alt + Drag` (downward) | Create synchronized vertical multi-cursors |
+| | `Alt + Drag` (area) / `Alt+Shift+Arrows` | Rectangular (column/box) selection |
+| | `Ctrl + Click` / `Ctrl + Drag` | Add/toggle caret or disjoint selection |
+| | `Ctrl+D` / `Ctrl+Alt+↑/↓` | Select next occurrence / add cursor above or below |
+| **Code Editing** | `Tab` / `Shift+Tab` | Indent / Outdent |
+| | `Ctrl+/` | Toggle line or block comment |
+| | `Alt+↑` / `Alt+↓` | Move line(s) up / down |
+| | `Ctrl+Shift+D` | Duplicate line(s) below |
+| | `Ctrl+Space` | Trigger IntelliSense completions |
+| **Zoom** | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / Zoom out / Reset (`Ctrl + Scroll` also supported) |
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **Rust toolchain** (Edition 2024, latest stable `rustc` & `cargo`).
+- On Windows x64, `.cargo/config.toml` targets `+crt-static,+sse4.2,+popcnt,+cmpxchg16b`.
+- Optional (for Windows MSI packaging): [WiX Toolset v4+](https://wixtoolset.org/) (`dotnet tool install --global wix`).
+
+### Run & Test
+
+```powershell
+# Run in debug mode
+cargo run
+
+# Run the full test suite
+cargo test
+
+# Build optimized release binary
+cargo build --release
+```
+
+### Build Windows MSI Installer
+
+```powershell
+.\wix\build-msi.ps1 -Build -Arch x64 -Notes "Release notes here"
+```
+
+Outputs `target\wix\mymd-<version>-x86_64.msi` and its accompanying SHA-256 metadata manifest `mymd-<version>-x86_64.msi.json`.
+
+---
+
+## Configuration & User Data
+
+MyMD stores settings, custom themes, and custom locale files under the platform config directory (on Windows: `%APPDATA%\mymd\`):
+
+- `config.json` — theme, locale, editor/preview fonts, zoom, layout, recent files, Mermaid styling, and optional `update_feed_url` override.
+- `themes/` — imported/custom `.json` theme palettes.
+- `locales/` — exported/custom `.toml` translation overrides.
+
+---
+
+## Project Structure
+
+```text
+mymd/
+├── assets/               # App icon and SVG UI icons
+├── locales/              # Built-in TOML locales (en, zh-TW, ja, es, fr, de)
+├── src/
+│   ├── app.rs            # Main eframe application shell & global shortcuts
+│   ├── config.rs         # Persistent JSON configuration & recent files
+│   ├── dnd.rs            # File & image drag-and-drop handling
+│   ├── document.rs       # Document model, heading extraction, crash-safe save
+│   ├── fonts.rs          # System font catalog, SFNT metrics & normalization
+│   ├── i18n.rs           # Localization loader & formatter
+│   ├── theme.rs          # Built-in/custom palettes & Windows DWM titlebar sync
+│   ├── toolbar.rs        # Top toolbar, menus, font/theme pickers, status bar
+│   ├── editor/           # Highlighter, multi-cursor, rect select, code edit, find, diff, undo
+│   ├── intellisense/     # Completion engine (paths, headings, emojis, snippets)
+│   ├── preview/          # Markdown AST/renderer, LaTeX math, Mermaid, PDF export
+│   ├── structured/       # JSON/XML/CSV parsers & Tree/Diagram/Table views
+│   └── updater/          # WinHTTP updater client & SHA-256 verification
+├── vendor/mermaid-svg/   # Pure-Rust Mermaid parser & SVG renderer
+└── wix/                  # WiX MSI installer definition, CPU check DLL, build script
+```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 
 Created in [T3 Code](https://t3.codes).
