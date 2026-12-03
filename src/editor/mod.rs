@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob};
 use egui::{
-    Button, CornerRadius, Event, EventFilter, FontId, Key, KeyboardShortcut, Modifiers, Pos2, Rect,
-    ScrollArea, SurrenderFocusOn, pos2, vec2,
+    Button, CornerRadius, Event, EventFilter, FontFamily, FontId, Key, KeyboardShortcut,
+    Modifiers, Pos2, Rect, ScrollArea, SurrenderFocusOn, pos2, vec2,
 };
 
 use crate::editor::diff::{
@@ -32,8 +32,9 @@ use crate::editor::multi_select::{
 };
 use crate::editor::rect_select::{
     RectSelection, backspace_rect, char_index_to_grid, delete_forward_rect, extract_rect_text,
-    grid_to_char_index, measure_mono_char_width, move_rect_head, paint_rect_selection,
-    replace_rect_text, resolve_row_spans, screen_pos_to_grid,
+    grid_to_char_index, measure_mono_char_width_in_family, move_rect_head,
+    multi_caret_blink_visible, paint_rect_selection, rect_to_row_char_spans, replace_rect_text,
+    resolve_row_spans, screen_pos_to_grid,
 };
 use crate::editor::undo::{
     DiffBuffer, EditKind, TextPatch, UndoStack, classify_interactive_patches,
@@ -115,6 +116,7 @@ struct CachedEditorLayoutJob {
     file_type: FileType,
     csv_delimiter: CsvDelimiter,
     csv_has_header: bool,
+    font_generation: u64,
     job: Arc<LayoutJob>,
     galley: Option<CachedEditorGalley>,
 }
@@ -131,6 +133,7 @@ impl CachedEditorLayoutJob {
         file_type: FileType,
         csv_delimiter: CsvDelimiter,
         csv_has_header: bool,
+        font_generation: u64,
     ) -> bool {
         self.text_len == text.len()
             && self.text_hash == text_hash
@@ -140,6 +143,7 @@ impl CachedEditorLayoutJob {
             && self.file_type == file_type
             && self.csv_delimiter == csv_delimiter
             && self.csv_has_header == csv_has_header
+            && self.font_generation == font_generation
             && self.job.text == text
     }
 }
@@ -180,6 +184,8 @@ pub struct EditorState {
     selection_range: Option<(usize, usize)>,
     rect_selection: Option<RectSelection>,
     rect_drag_active: bool,
+    rect_drag_anchor_x: Option<f32>,
+    caret_blink_time: f64,
     multi_selection: Option<MultiSelection>,
     multi_drag_active: bool,
     multi_drag_toggle_idx: Option<usize>,
@@ -215,6 +221,8 @@ pub struct EditorState {
     builtin_undoer_disabled: bool,
     find: find::FindState,
     code_input: code_edit::CodeInputState,
+    custom_font_family: Option<FontFamily>,
+    font_generation: u64,
 }
 
 impl EditorState {
@@ -224,6 +232,22 @@ impl EditorState {
 
     pub fn editor_id() -> egui::Id {
         egui::Id::unique(EDITOR_WIDGET_ID)
+    }
+
+    pub fn set_font(&mut self, font_family: FontFamily, generation: u64) {
+        let custom = (font_family != FontFamily::Monospace).then_some(font_family.clone());
+        if self.custom_font_family != custom || self.font_generation != generation {
+            self.custom_font_family = custom;
+            self.font_generation = generation;
+            self.highlighter.set_font_family(font_family);
+            self.cached_layout_job = None;
+        }
+    }
+
+    pub fn active_font_family(&self) -> FontFamily {
+        self.custom_font_family
+            .clone()
+            .unwrap_or(FontFamily::Monospace)
     }
 
     pub fn set_active_structured_mode(&mut self, mode: StructuredViewMode) {
@@ -288,6 +312,7 @@ impl EditorState {
         self.undo_stack.clear();
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
         self.clear_multi_selection();
         self.builtin_undoer_disabled = false;
         self.disable_builtin_text_edit_undoer(ctx);
@@ -363,6 +388,7 @@ impl EditorState {
         self.cursor_char = primary;
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
         self.clear_multi_selection();
         self.selection_range = if primary != secondary {
             Some((primary.min(secondary), primary.max(secondary)))
@@ -573,6 +599,7 @@ impl EditorState {
         self.cursor_char = max_chars;
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
         self.clear_multi_selection();
         self.selection_range = if max_chars > 0 {
             Some((0, max_chars))
@@ -728,6 +755,18 @@ impl EditorState {
 
         changed |= self.show_find_bar(ui, text, palette, i18n);
 
+        // Apply pending editor focus before keyboard handlers (handle_code_keys / 2a / 2c / 2f)
+        // so a focus-regain frame never skips rect/multi handlers and lets TextEdit mutate only
+        // the single primary cursor.
+        if self.pending_focus && !self.find.open && !self.is_goto_line_open() {
+            self.pending_focus = false;
+            ui.memory_mut(|mem| {
+                if !mem.has_focus(editor_id) {
+                    mem.request_focus(editor_id);
+                }
+            });
+        }
+
         // 1. Intercept popup keys BEFORE TextEdit processes input (Markdown only).
         let keys = if is_markdown {
             popup::intercept_popup_keys(ui.ctx(), self.popup_open)
@@ -779,8 +818,11 @@ impl EditorState {
 
         let mut text_hash = hash_str(text);
         let (mut line_count, mut max_chars) = self.resolve_text_meta(text, text_hash);
+        let editor_font_family = self.active_font_family();
+        let editor_font_generation = self.font_generation;
         let base_font_size = zoom.scaled(14.5).round().max(8.0);
-        let rect_char_width = measure_mono_char_width(ui, base_font_size);
+        let rect_char_width =
+            measure_mono_char_width_in_family(ui, base_font_size, &editor_font_family);
         let cached_galley = self.cached_galley_for(text);
         let visual_row_count = cached_galley
             .as_ref()
@@ -801,6 +843,10 @@ impl EditorState {
         let pointer_in_editor_rect = pointer_pos
             .zip(self.last_editor_rect)
             .is_some_and(|(pos, rect)| rect.contains(pos));
+
+        let now = ui.input(|i| i.time);
+        let mut rect_drag_just_ended = false;
+        let mut multi_drag_just_ended = false;
 
         // 2a. Keyboard rectangular selection: Alt + Shift + Arrow keys (intercepted before TextEdit
         // so egui does not run its slow linear word-jump selection).
@@ -845,11 +891,15 @@ impl EditorState {
                 let new_cursor = grid_to_char_index(text, cached_galley.as_deref(), sel.head);
                 self.cursor_char = new_cursor;
                 self.pending_cursor = Some((new_cursor, new_cursor));
+                self.caret_blink_time = now;
                 ui.ctx().request_repaint();
             }
         }
 
         // 2b. Mouse rectangular selection: Alt + Left Mouse Drag (bypasses TextEdit linear drag).
+        // Dragging straight downward creates synchronized multi-cursors; dragging an area selects
+        // a rectangular block that behaves like selected text (Tab indents, Del deletes, typing
+        // replaces).
         let (alt_only_for_drag, ctrl_only_for_multi, shift_held, primary_pressed, primary_down) =
             ui.input(|i| {
                 (
@@ -878,6 +928,7 @@ impl EditorState {
                 };
                 let sel = RectSelection::new(anchor, grid);
                 self.rect_drag_active = true;
+                self.rect_drag_anchor_x = (!shift_held).then_some(pos.x);
                 self.rect_selection = Some(sel);
                 self.clear_multi_selection();
                 self.selection_range = None;
@@ -886,6 +937,7 @@ impl EditorState {
                 self.cursor_char = new_cursor;
                 self.pending_cursor = Some((new_cursor, new_cursor));
                 self.pending_focus = true;
+                self.caret_blink_time = now;
                 ui.ctx().request_repaint();
             }
         } else if self.rect_drag_active {
@@ -895,13 +947,24 @@ impl EditorState {
                 cached_galley.as_deref(),
                 self.rect_selection,
             ) {
-                let head = screen_pos_to_grid(galley, galley_pos, pos, rect_char_width);
+                let mut head = screen_pos_to_grid(galley, galley_pos, pos, rect_char_width);
+                // Keep straight vertical drags locked to the starting column despite minor hand
+                // jitter (< 60% of one character cell) so dragging downward cleanly creates
+                // multi-cursors instead of an unintended 1-character box selection.
+                if head.row != prev.anchor.row
+                    && self
+                        .rect_drag_anchor_x
+                        .is_some_and(|ax| (pos.x - ax).abs() < rect_char_width * 0.60)
+                {
+                    head.col = prev.anchor.col;
+                }
                 let sel = RectSelection::new(prev.anchor, head);
                 if sel != prev {
                     self.rect_selection = Some(sel);
                     let new_cursor = grid_to_char_index(text, Some(galley), head);
                     self.cursor_char = new_cursor;
                     self.pending_cursor = Some((new_cursor, new_cursor));
+                    self.caret_blink_time = now;
                     ui.ctx().request_repaint();
                 }
             }
@@ -910,11 +973,36 @@ impl EditorState {
                 self.pending_focus = true;
             } else {
                 self.rect_drag_active = false;
-                if let Some(sel) = self.rect_selection
-                    && !sel.is_meaningful()
-                {
-                    self.rect_selection = None;
+                self.rect_drag_anchor_x = None;
+                rect_drag_just_ended = true;
+                self.pending_focus = true;
+                self.caret_blink_time = now;
+                if let Some(sel) = self.rect_selection {
+                    if !sel.is_meaningful() {
+                        self.rect_selection = None;
+                    } else if sel.is_zero_width() {
+                        // Straight downward/upward Alt+drag -> genuine multi-cursors blinking
+                        // together across all touched rows (full multi-cursor typing, navigation,
+                        // Enter, Tab, Backspace, Delete, and atomic undo).
+                        let spans = resolve_row_spans(text, cached_galley.as_deref());
+                        let (row_char_spans, primary_idx) =
+                            rect_to_row_char_spans(text, &spans, sel);
+                        let multi_spans: Vec<SelectionSpan> = row_char_spans
+                            .into_iter()
+                            .map(|(_, h)| SelectionSpan::caret(h.min(max_chars)))
+                            .collect();
+                        let ms = MultiSelection::from_spans(multi_spans, primary_idx, max_chars);
+                        let head = ms.primary().head;
+                        self.rect_selection = None;
+                        self.selection_range = None;
+                        self.cursor_char = head;
+                        self.pending_cursor = Some((head, head));
+                        if ms.is_multi() {
+                            self.multi_selection = Some(ms);
+                        }
+                    }
                 }
+                ui.ctx().request_repaint();
             }
         } else if primary_pressed && pointer_on_editor_layer && !alt_only_for_drag {
             self.rect_selection = None;
@@ -923,6 +1011,7 @@ impl EditorState {
         // 2c. Keyboard & clipboard editing while a rectangular selection is active.
         if let Some(mut active_rect) = self.rect_selection
             && !self.rect_drag_active
+            && !rect_drag_just_ended
             && ui.memory(|m| m.has_focus(editor_id))
         {
             enum RectInputAction {
@@ -930,6 +1019,7 @@ impl EditorState {
                 Cut,
                 Paste(String),
                 Insert(String),
+                Enter,
                 Backspace,
                 Delete,
                 Escape,
@@ -937,6 +1027,7 @@ impl EditorState {
             }
 
             let mut actions: Vec<RectInputAction> = Vec::new();
+            let rect_has_area = !active_rect.is_zero_width();
             ui.ctx().input_mut(|input| {
                 input.events.retain(|event| match event {
                     Event::Copy => {
@@ -958,15 +1049,35 @@ impl EditorState {
                         actions.push(RectInputAction::Insert(inserted.clone()));
                         false
                     }
+                    Event::Ime(egui::ImeEvent::Commit(committed))
+                        if !committed.is_empty()
+                            && !committed.chars().all(|c| c == '\n' || c == '\r') =>
+                    {
+                        actions.push(RectInputAction::Insert(committed.clone()));
+                        false
+                    }
+                    Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                        actions.push(RectInputAction::Enter);
+                        false
+                    }
                     Event::Key {
                         key: Key::Tab,
                         pressed: true,
                         modifiers,
                         ..
-                    } if modifiers.is_none() => {
-                        actions.push(RectInputAction::Insert(
-                            code_edit::detect_indent(text, file_type).unit(),
-                        ));
+                    } => {
+                        if modifiers.is_none() {
+                            actions.push(RectInputAction::Insert(
+                                code_edit::detect_indent(text, file_type).unit(),
+                            ));
+                        }
+                        // Consume all Tab presses while rect_selection is active so TextEdit
+                        // never inserts a single-cursor literal `\t` on the head row.
                         false
                     }
                     Event::Key {
@@ -974,7 +1085,7 @@ impl EditorState {
                         pressed: true,
                         modifiers,
                         ..
-                    } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                    } if !modifiers.alt && (rect_has_area || (!modifiers.ctrl && !modifiers.command)) => {
                         actions.push(RectInputAction::Backspace);
                         false
                     }
@@ -983,7 +1094,7 @@ impl EditorState {
                         pressed: true,
                         modifiers,
                         ..
-                    } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                    } if !modifiers.alt && (rect_has_area || (!modifiers.ctrl && !modifiers.command)) => {
                         actions.push(RectInputAction::Delete);
                         false
                     }
@@ -1004,8 +1115,7 @@ impl EditorState {
                             | Key::Home
                             | Key::End
                             | Key::PageUp
-                            | Key::PageDown
-                            | Key::Enter,
+                            | Key::PageDown,
                         pressed: true,
                         ..
                     } => {
@@ -1025,7 +1135,6 @@ impl EditorState {
                 });
             });
 
-            let now = ui.input(|i| i.time);
             let mut keep_rect = true;
             let mut rect_mutated = false;
 
@@ -1056,6 +1165,7 @@ impl EditorState {
                             keep_rect = new_sel.is_meaningful();
                             self.cursor_char = new_cursor;
                             self.pending_cursor = Some((new_cursor, new_cursor));
+                            self.caret_blink_time = now;
                             if !patches.is_empty() {
                                 self.undo_stack.push_patches(
                                     patches,
@@ -1077,6 +1187,7 @@ impl EditorState {
                         keep_rect = new_sel.is_meaningful();
                         self.cursor_char = new_cursor;
                         self.pending_cursor = Some((new_cursor, new_cursor));
+                        self.caret_blink_time = now;
                         if !patches.is_empty() {
                             self.undo_stack.push_patches(
                                 patches,
@@ -1097,6 +1208,38 @@ impl EditorState {
                         keep_rect = new_sel.is_meaningful();
                         self.cursor_char = new_cursor;
                         self.pending_cursor = Some((new_cursor, new_cursor));
+                        self.caret_blink_time = now;
+                        if !patches.is_empty() {
+                            self.undo_stack.push_patches(
+                                patches,
+                                before_cursor,
+                                (new_cursor, new_cursor),
+                                EditKind::Discrete,
+                                now,
+                            );
+                            rect_mutated = true;
+                        }
+                    }
+                    RectInputAction::Enter => {
+                        let spans = resolve_row_spans(text, active_galley);
+                        let (row_char_spans, primary_idx) =
+                            rect_to_row_char_spans(text, &spans, active_rect);
+                        let multi_spans: Vec<SelectionSpan> = row_char_spans
+                            .into_iter()
+                            .map(|(a, h)| SelectionSpan::new(a.min(max_chars), h.min(max_chars)))
+                            .collect();
+                        let ms = MultiSelection::from_spans(multi_spans, primary_idx, max_chars);
+                        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                        let before_cursor = self.current_cursor_pair(text);
+                        let (patches, updated) = replace_multi_text(text, &ms, nl);
+                        let new_cursor = updated.primary().head;
+                        keep_rect = false;
+                        self.cursor_char = new_cursor;
+                        self.pending_cursor = Some((new_cursor, new_cursor));
+                        self.caret_blink_time = now;
+                        if updated.is_multi() {
+                            self.multi_selection = Some(updated);
+                        }
                         if !patches.is_empty() {
                             self.undo_stack.push_patches(
                                 patches,
@@ -1117,6 +1260,7 @@ impl EditorState {
                         keep_rect = new_sel.is_meaningful();
                         self.cursor_char = new_cursor;
                         self.pending_cursor = Some((new_cursor, new_cursor));
+                        self.caret_blink_time = now;
                         if !patches.is_empty() {
                             self.undo_stack.push_patches(
                                 patches,
@@ -1137,6 +1281,7 @@ impl EditorState {
                         keep_rect = new_sel.is_meaningful();
                         self.cursor_char = new_cursor;
                         self.pending_cursor = Some((new_cursor, new_cursor));
+                        self.caret_blink_time = now;
                         if !patches.is_empty() {
                             self.undo_stack.push_patches(
                                 patches,
@@ -1234,6 +1379,7 @@ impl EditorState {
                             self.popup_open = false;
                             self.cursor_char = head;
                             self.pending_cursor = Some((head, head));
+                            self.caret_blink_time = now;
                             ui.ctx().request_repaint();
                         }
                     }
@@ -1269,6 +1415,7 @@ impl EditorState {
                                 self.popup_open = false;
                                 self.cursor_char = head;
                                 self.pending_cursor = Some((head, head));
+                                self.caret_blink_time = now;
                                 ui.ctx().request_repaint();
                             }
                         }
@@ -1280,7 +1427,7 @@ impl EditorState {
         // 2e. Mouse multi-cursor & multi-selection: Ctrl+Click (add/toggle caret),
         // Ctrl+Drag (add disjoint selection), Ctrl+Double-Click (add word selection),
         // and Ctrl+Shift+Click (extend primary span while keeping all other spans).
-        if !self.rect_drag_active {
+        if !self.rect_drag_active && !rect_drag_just_ended {
             if !self.multi_drag_active
                 && ctrl_only_for_multi
                 && primary_pressed
@@ -1414,6 +1561,9 @@ impl EditorState {
                 } else {
                     self.multi_drag_active = false;
                     self.multi_drag_word_anchor = None;
+                    multi_drag_just_ended = true;
+                    self.pending_focus = true;
+                    self.caret_blink_time = now;
                     if let Some(mut ms) = self.multi_selection.take() {
                         if let Some(toggle_idx) = self.multi_drag_toggle_idx.take() {
                             ms.remove_at(toggle_idx);
@@ -1452,6 +1602,8 @@ impl EditorState {
         // 2f. Keyboard navigation, editing & clipboard while multi-selection is active.
         if let Some(mut active_multi) = self.multi_selection.clone()
             && !self.multi_drag_active
+            && !rect_drag_just_ended
+            && !multi_drag_just_ended
             && ui.memory(|m| m.has_focus(editor_id))
         {
             enum MultiInputAction {
@@ -1488,6 +1640,13 @@ impl EditorState {
                         actions.push(MultiInputAction::Insert(inserted.clone()));
                         false
                     }
+                    Event::Ime(egui::ImeEvent::Commit(committed))
+                        if !committed.is_empty()
+                            && !committed.chars().all(|c| c == '\n' || c == '\r') =>
+                    {
+                        actions.push(MultiInputAction::Insert(committed.clone()));
+                        false
+                    }
                     Event::Key {
                         key: Key::Enter,
                         pressed: true,
@@ -1503,8 +1662,12 @@ impl EditorState {
                         pressed: true,
                         modifiers,
                         ..
-                    } if modifiers.is_none() => {
-                        actions.push(MultiInputAction::Insert("\t".to_owned()));
+                    } => {
+                        if modifiers.is_none() {
+                            actions.push(MultiInputAction::Insert("\t".to_owned()));
+                        }
+                        // Consume all Tab presses while multi_selection is active so TextEdit
+                        // never inserts a single-cursor literal `\t` on only the primary cursor.
                         false
                     }
                     Event::Key {
@@ -1578,6 +1741,7 @@ impl EditorState {
             });
 
             let now = ui.input(|i| i.time);
+            let had_actions = !actions.is_empty();
             let mut keep_multi = true;
             let mut multi_mutated = false;
 
@@ -1733,6 +1897,9 @@ impl EditorState {
             }
 
             if keep_multi {
+                if had_actions {
+                    self.caret_blink_time = now;
+                }
                 self.multi_selection = Some(active_multi);
                 self.selection_range = None;
             } else {
@@ -1748,6 +1915,14 @@ impl EditorState {
         }
 
         // Apply any pending cursor / focus before TextEdit::show loads its state.
+        let editor_event_filter = EventFilter {
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            tab: true,
+            escape: (self.popup_open && file_type == FileType::Markdown)
+                || self.rect_selection.is_some()
+                || self.multi_selection.is_some(),
+        };
         if let Some((start_char, end_char)) = self.pending_cursor.take() {
             let start_c = CCursor::new(start_char.min(max_chars));
             let end_c = CCursor::new(end_char.min(max_chars));
@@ -1760,10 +1935,22 @@ impl EditorState {
         if self.pending_focus
             || self.context_menu_open
             || self.rect_drag_active
+            || rect_drag_just_ended
             || self.multi_drag_active
+            || multi_drag_just_ended
         {
             self.pending_focus = false;
-            ui.memory_mut(|mem| mem.request_focus(editor_id));
+            ui.memory_mut(|mem| {
+                if !mem.has_focus(editor_id) {
+                    mem.request_focus(editor_id);
+                }
+            });
+        }
+        // Always keep the focus-lock filter up to date while focused, even on frames where
+        // TextEdit is temporarily non-interactive (during/ending Alt+drag or Ctrl+drag), so
+        // Tab / Shift+Tab / Escape are never stolen by egui focus navigation on the next frame.
+        if ui.memory(|mem| mem.has_focus(editor_id)) {
+            ui.memory_mut(|mem| mem.set_focus_lock_filter(editor_id, editor_event_filter));
         }
 
         // Preserve any active text selection across right-clicks: egui 0.37's TextCursorState
@@ -1798,7 +1985,7 @@ impl EditorState {
         };
 
         // Avoid surrendering focus from TextEdit when clicking an item in the floating popup,
-        // in an open editor context menu, or during an Alt/Ctrl-drag selection.
+        // in an open editor context menu, or during/ending an Alt/Ctrl-drag selection.
         let prev_surrender = ui
             .ctx()
             .options(|opts| opts.input_options.surrender_focus_on);
@@ -1806,7 +1993,9 @@ impl EditorState {
             || ctx_menu_open
             || secondary_only_input
             || self.rect_drag_active
+            || rect_drag_just_ended
             || self.multi_drag_active
+            || multi_drag_just_ended
         {
             ui.ctx().options_mut(|opts| {
                 opts.input_options.surrender_focus_on = SurrenderFocusOn::Never;
@@ -1827,7 +2016,7 @@ impl EditorState {
 
         let digits = ((line_count as f64).log10().floor() as usize + 1).max(3);
         let gutter_width = if show_line_numbers {
-            (digits as f32) * (base_font_size * 0.62) + 22.0
+            (digits as f32) * (rect_char_width * 0.88).max(base_font_size * 0.62) + 22.0
         } else {
             0.0
         };
@@ -1835,11 +2024,15 @@ impl EditorState {
         let zoom_percent = zoom.percent();
         let active_line_for_gutter = self.resolve_line_col(text, text_hash, self.cursor_char).0;
         let cursor_char_snapshot = self.cursor_char;
-        let popup_open = self.popup_open;
         let rect_drag_active = self.rect_drag_active;
         let rect_selection_snapshot = self.rect_selection;
         let multi_drag_active = self.multi_drag_active;
         let multi_selection_snapshot = self.multi_selection.clone();
+        let caret_blink_time_snapshot = self.caret_blink_time;
+        let suppress_builtin_cursor =
+            rect_selection_snapshot.is_some() || multi_selection_snapshot.is_some();
+        let te_interactive =
+            !(rect_drag_active || rect_drag_just_ended || multi_drag_active || multi_drag_just_ended);
         let initial_text_len = text.len();
         let initial_text_hash = text_hash;
         let before_edit_cursor = self.current_cursor_pair(text);
@@ -1915,6 +2108,7 @@ impl EditorState {
                             file_type,
                             csv_delimiter,
                             csv_has_header,
+                            editor_font_generation,
                         )
                     {
                         if let Some(cg) = cached.galley.as_ref()
@@ -1967,6 +2161,7 @@ impl EditorState {
                         file_type,
                         csv_delimiter,
                         csv_has_header,
+                        font_generation: editor_font_generation,
                         job: job_arc,
                         galley: Some(CachedEditorGalley {
                             font_options: new_opts,
@@ -1979,24 +2174,40 @@ impl EditorState {
                 };
 
                 let mut diff_buf = DiffBuffer::new(text);
+                let saved_cursor_stroke = ui.visuals().text_cursor.stroke;
+                if suppress_builtin_cursor {
+                    ui.visuals_mut().text_cursor.stroke = egui::Stroke::NONE;
+                }
                 let te_output = egui::TextEdit::multiline(&mut diff_buf)
                     .id(editor_id)
-                    .interactive(!(rect_drag_active || multi_drag_active))
+                    .font(FontId::new(base_font_size, editor_font_family.clone()))
+                    .interactive(te_interactive)
                     .desired_width(f32::INFINITY)
                     .min_size(vec2(editor_width, min_viewport_h))
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::symmetric(8, 6))
                     .lock_focus(true)
-                    .event_filter(EventFilter {
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        tab: true,
-                        escape: (popup_open && file_type == FileType::Markdown)
-                            || rect_selection_snapshot.is_some()
-                            || multi_selection_snapshot.is_some(),
-                    })
+                    .event_filter(editor_event_filter)
                     .layouter(&mut layouter)
                     .show(ui);
+                if suppress_builtin_cursor {
+                    ui.visuals_mut().text_cursor.stroke = saved_cursor_stroke;
+                }
+                // `TextEdit::interactive(false)` uses `Sense::hover()`, which makes egui skip
+                // registering `editor_id` in `used_ids` and call `Memory::ignore_focus(editor_id)`
+                // inside `TextEdit::show`, triggering `Focus::end_pass`'s dead-man's-switch on
+                // multi-frame drags. Re-register `editor_id` and re-assert focus + lock filter
+                // right afterward so Alt+drag / Ctrl+drag never drop focus during or after drag.
+                if !te_interactive {
+                    ui.ctx()
+                        .check_for_id_clash(editor_id, te_output.response.rect, "widget");
+                    let layer_id = ui.layer_id();
+                    ui.memory_mut(|mem| {
+                        mem.interested_in_focus(editor_id, layer_id);
+                        mem.request_focus(editor_id);
+                        mem.set_focus_lock_filter(editor_id, editor_event_filter);
+                    });
+                }
                 recorded_interactive_patches = diff_buf.into_patches();
 
                 te_output_opt = Some(te_output);
@@ -2087,9 +2298,17 @@ impl EditorState {
                 );
             }
 
+            let active_caret_stroke = ui.visuals().text_cursor.stroke;
+            let editor_has_focus = ui.memory(|m| m.has_focus(editor_id));
             if let Some(rect_sel) = rect_selection_snapshot {
-                let show_carets =
-                    te_output.response.has_focus() || rect_drag_active || ctx_menu_open;
+                let carets_active =
+                    editor_has_focus || rect_drag_active || rect_drag_just_ended || ctx_menu_open;
+                let show_carets = carets_active
+                    && multi_caret_blink_visible(
+                        ui,
+                        now - caret_blink_time_snapshot,
+                        rect_drag_active || ctx_menu_open,
+                    );
                 paint_rect_selection(
                     ui,
                     rect_sel_bg_shape_idx,
@@ -2099,12 +2318,23 @@ impl EditorState {
                     rect_char_width,
                     palette,
                     show_carets,
+                    active_caret_stroke,
+                    rect_drag_active && rect_sel.is_zero_width(),
                 );
             }
 
             if let Some(multi_sel) = multi_selection_snapshot.as_ref() {
-                let show_carets =
-                    te_output.response.has_focus() || multi_drag_active || ctx_menu_open;
+                let carets_active = editor_has_focus
+                    || multi_drag_active
+                    || multi_drag_just_ended
+                    || rect_drag_just_ended
+                    || ctx_menu_open;
+                let show_carets = carets_active
+                    && multi_caret_blink_visible(
+                        ui,
+                        now - caret_blink_time_snapshot,
+                        multi_drag_active || ctx_menu_open,
+                    );
                 paint_multi_selection(
                     ui,
                     multi_sel_bg_shape_idx,
@@ -2113,6 +2343,7 @@ impl EditorState {
                     multi_sel,
                     palette,
                     show_carets,
+                    active_caret_stroke,
                 );
             }
 
@@ -2136,6 +2367,7 @@ impl EditorState {
                     line_diff_ref,
                     palette,
                     base_font_size,
+                    &editor_font_family,
                 );
             }
 
@@ -2159,7 +2391,12 @@ impl EditorState {
         });
 
         let te_output = scroll_output.inner;
-        self.last_editor_rect = Some(te_output.response.rect);
+        let visible_editor_rect = te_output.response.rect.intersect(scroll_output.inner_rect);
+        self.last_editor_rect = Some(if visible_editor_rect.is_positive() {
+            visible_editor_rect
+        } else {
+            te_output.response.rect
+        });
         self.last_galley_pos = Some(te_output.galley_pos);
 
         if self.rect_drag_active
@@ -2410,6 +2647,7 @@ impl EditorState {
         self.cursor_char = new_cursor.min(max_chars);
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
         self.clear_multi_selection();
         self.selection_range = None;
         self.pending_cursor = Some((self.cursor_char, self.cursor_char));
@@ -2457,6 +2695,7 @@ impl EditorState {
     fn apply_format_action_inner(&mut self, text: &mut String, action: FormatAction) -> bool {
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
         self.clear_multi_selection();
         let (start_char, end_char) = self.active_char_range(text);
         let start_byte = char_to_byte(text, start_char);
@@ -2726,6 +2965,7 @@ impl EditorState {
     pub fn insert_text_at_cursor(&mut self, text: &mut String, snippet: &str) -> bool {
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
         self.clear_multi_selection();
         let (start_char, end_char) = self.active_char_range(text);
         if snippet.is_empty() && start_char == end_char {
@@ -2757,6 +2997,7 @@ impl EditorState {
         self.cursor_char = char_idx;
         self.rect_selection = None;
         self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
         self.clear_multi_selection();
         self.selection_range = None;
         self.pending_cursor = Some((char_idx, char_idx));
@@ -3213,6 +3454,7 @@ fn draw_line_number_gutter(
     line_diff: Option<&LineDiffMap>,
     palette: &ThemePalette,
     base_font_size: f32,
+    font_family: &FontFamily,
 ) {
     let painter = ui.painter();
     painter.rect_filled(gutter_rect, CornerRadius::ZERO, palette.editor.gutter_bg.to_color32());
@@ -3224,7 +3466,7 @@ fn draw_line_number_gutter(
     );
 
     let clip = ui.clip_rect();
-    let gutter_font = FontId::monospace((base_font_size * 0.85).round().max(9.0));
+    let gutter_font = FontId::new((base_font_size * 0.85).round().max(9.0), font_family.clone());
     let normal_color = palette.editor.gutter_text.to_color32();
     let active_color = palette.editor.text.to_color32();
     let num_right_x = gutter_rect.right() - 10.0;
@@ -3577,6 +3819,7 @@ mod tests {
             file_type: FileType::Csv,
             csv_delimiter: CsvDelimiter::Auto,
             csv_has_header: true,
+            font_generation: 1,
             job: Arc::new(job),
             galley: None,
         };
@@ -3590,9 +3833,10 @@ mod tests {
             FileType::Csv,
             CsvDelimiter::Auto,
             true,
+            1,
         ));
 
-        // Changing file_type, csv_delimiter, or csv_has_header invalidates cache
+        // Changing file_type, csv_delimiter, csv_has_header, theme, or font_generation invalidates cache
         assert!(!cached.matches(
             text,
             hash_str(text),
@@ -3602,6 +3846,7 @@ mod tests {
             FileType::PlainText,
             CsvDelimiter::Auto,
             true,
+            1,
         ));
         assert!(!cached.matches(
             text,
@@ -3612,6 +3857,7 @@ mod tests {
             FileType::Csv,
             CsvDelimiter::Semicolon,
             true,
+            1,
         ));
         assert!(!cached.matches(
             text,
@@ -3622,6 +3868,7 @@ mod tests {
             FileType::Csv,
             CsvDelimiter::Auto,
             false,
+            1,
         ));
         assert!(!cached.matches(
             text,
@@ -3632,6 +3879,18 @@ mod tests {
             FileType::Csv,
             CsvDelimiter::Auto,
             true,
+            1,
+        ));
+        assert!(!cached.matches(
+            text,
+            hash_str(text),
+            500,
+            100,
+            &palette.id,
+            FileType::Csv,
+            CsvDelimiter::Auto,
+            true,
+            2,
         ));
     }
 
@@ -5500,5 +5759,372 @@ mod tests {
             extract_multi_text(&text, ms).as_deref(),
             Some("qux\nqux\nqux")
         );
+    }
+
+    #[test]
+    fn editor_alt_drag_downward_creates_blinking_multi_cursors_and_types_at_all_fronts() {
+        let ctx = egui::Context::default();
+        let palette = highlighter::test_helpers::dummy_palette();
+        crate::theme::apply_egui_visuals(&ctx, &palette);
+        let i18n = I18n::default();
+        let mut ed = EditorState::new();
+        let mut text = "alpha\nbeta\ngamma".to_owned();
+        let original = text.clone();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0));
+        let caret_color = palette.editor.caret.to_color32();
+
+        let count_caret_lines = |shapes: &[egui::epaint::ClippedShape]| -> usize {
+            fn walk(shape: &egui::Shape, color: egui::Color32) -> usize {
+                match shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == color
+                            && (points[0].x - points[1].x).abs() < 0.1
+                            && (points[1].y - points[0].y).abs() >= 6.0 =>
+                    {
+                        1
+                    }
+                    egui::Shape::Vec(v) => v.iter().map(|s| walk(s, color)).sum(),
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|cs| walk(&cs.shape, caret_color)).sum()
+        };
+
+        let run_frame =
+            |ed: &mut EditorState, text: &mut String, time: f64, events: Vec<Event>| -> usize {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ed.show_for_file_type(
+                            ui,
+                            text,
+                            FileType::Markdown,
+                            CsvDelimiter::Auto,
+                            true,
+                            None,
+                            &[],
+                            &palette,
+                            ZoomState::default(),
+                            true,
+                            &i18n,
+                        );
+                    },
+                );
+                let carets = count_caret_lines(&out.shapes);
+                out.textures_delta.clear();
+                carets
+            };
+
+        // Frame 1: warm layout (editor intentionally unfocused before Alt+drag).
+        run_frame(&mut ed, &mut text, 1.0, vec![]);
+        assert!(!ctx.memory(|m| m.has_focus(EditorState::editor_id())));
+        let galley_pos = ed.last_galley_pos.expect("galley_pos cached");
+        let galley = ed.cached_galley_for(&text).expect("galley cached");
+        assert_eq!(galley.rows.len(), 3);
+
+        let r0 = &galley.rows[0];
+        let r2 = &galley.rows[2];
+        // Click slightly left of col 0 midpoint, then drag straight down with +1.5px horizontal jitter.
+        let start_pos = pos2(
+            galley_pos.x + r0.pos.x + 1.0,
+            galley_pos.y + r0.pos.y + r0.size.y * 0.5,
+        );
+        let end_pos = pos2(
+            start_pos.x + 1.5,
+            galley_pos.y + r2.pos.y + r2.size.y * 0.5,
+        );
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+
+        // Press Alt + Left Mouse at row 0 col 0.
+        run_frame(
+            &mut ed,
+            &mut text,
+            1.1,
+            vec![
+                Event::ModifiersChanged(alt),
+                Event::PointerMoved(start_pos),
+                Event::PointerButton {
+                    pos: start_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt,
+                },
+            ],
+        );
+        assert!(ed.rect_drag_active);
+        assert!(ctx.memory(|m| m.has_focus(EditorState::editor_id())));
+
+        // Drag straight downward across 3 rows (with minor x jitter).
+        let drag_carets = run_frame(
+            &mut ed,
+            &mut text,
+            1.2,
+            vec![Event::PointerMoved(end_pos)],
+        );
+        assert_eq!(drag_carets, 3, "all 3 rows show solid carets while dragging");
+        assert!(ctx.memory(|m| m.has_focus(EditorState::editor_id())));
+
+        // Release mouse -> converts to 3-cursor MultiSelection, keeps editor focus, all 3 carets on.
+        let release_carets = run_frame(
+            &mut ed,
+            &mut text,
+            1.3,
+            vec![
+                Event::PointerButton {
+                    pos: end_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: alt,
+                },
+                Event::ModifiersChanged(Modifiers::NONE),
+            ],
+        );
+        assert!(!ed.rect_drag_active);
+        assert!(ed.rect_selection().is_none());
+        assert_eq!(ed.multi_selection().expect("3 multi-cursors").len(), 3);
+        assert!(ctx.memory(|m| m.has_focus(EditorState::editor_id())));
+        assert_eq!(release_carets, 3, "exactly 3 carets visible on release (no extra TextEdit cursor)");
+
+        // Blink cycle: during off phase (t = 1.3 + 0.65 = 1.95), all 3 carets hide together.
+        let off_carets = run_frame(&mut ed, &mut text, 1.95, vec![]);
+        assert_eq!(off_carets, 0, "all 3 carets blink off in unison");
+
+        // Next on phase (t = 1.3 + 1.15 = 2.45): all 3 carets reappear together.
+        let on_carets = run_frame(&mut ed, &mut text, 2.45, vec![]);
+        assert_eq!(on_carets, 3, "all 3 carets blink back on in unison");
+
+        // Typing affects all 3 cursor fronts immediately and resets carets to visible.
+        let typed_carets = run_frame(&mut ed, &mut text, 2.5, vec![Event::Text("- ".to_owned())]);
+        assert_eq!(text, "- alpha\n- beta\n- gamma");
+        assert_eq!(ed.multi_selection().expect("still 3 carets").len(), 3);
+        assert_eq!(typed_carets, 3);
+
+        // Escape exits multi-cursor while keeping focus; single undo reverts all 3 lines.
+        run_frame(
+            &mut ed,
+            &mut text,
+            2.6,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(ed.multi_selection().is_none());
+        assert!(ctx.memory(|m| m.has_focus(EditorState::editor_id())));
+        assert!(ed.undo(&ctx, &mut text));
+        assert_eq!(text, original);
+    }
+
+    #[test]
+    fn editor_alt_drag_area_supports_tab_indent_shift_tab_delete_and_typing_replacement() {
+        let ctx = egui::Context::default();
+        let palette = highlighter::test_helpers::dummy_palette();
+        crate::theme::apply_egui_visuals(&ctx, &palette);
+        let i18n = I18n::default();
+        let mut ed = EditorState::new();
+        let mut text = "abcdef\n123456\nUVWXYZ".to_owned();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 300.0));
+
+        let run_frame = |ed: &mut EditorState, text: &mut String, time: f64, events: Vec<Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ed.show_for_file_type(
+                        ui,
+                        text,
+                        FileType::Markdown,
+                        CsvDelimiter::Auto,
+                        true,
+                        None,
+                        &[],
+                        &palette,
+                        ZoomState::default(),
+                        true,
+                        &i18n,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        run_frame(&mut ed, &mut text, 1.0, vec![]);
+        let galley_pos = ed.last_galley_pos.expect("galley_pos cached");
+        let galley = ed.cached_galley_for(&text).expect("galley cached");
+        let r0 = &galley.rows[0];
+        let r2 = &galley.rows[2];
+        let start_pos = pos2(
+            galley_pos.x + r0.pos.x + r0.glyphs[1].pos.x + 0.5,
+            galley_pos.y + r0.pos.y + r0.size.y * 0.5,
+        );
+        let end_pos = pos2(
+            galley_pos.x + r2.pos.x + r2.glyphs[4].pos.x + 0.5,
+            galley_pos.y + r2.pos.y + r2.size.y * 0.5,
+        );
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+
+        // Alt+drag area (rows 0..=2, cols 1..4 -> "bcd" / "234" / "VWX").
+        run_frame(
+            &mut ed,
+            &mut text,
+            1.1,
+            vec![
+                Event::ModifiersChanged(alt),
+                Event::PointerMoved(start_pos),
+                Event::PointerButton {
+                    pos: start_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt,
+                },
+            ],
+        );
+        run_frame(&mut ed, &mut text, 1.2, vec![Event::PointerMoved(end_pos)]);
+        run_frame(
+            &mut ed,
+            &mut text,
+            1.3,
+            vec![
+                Event::PointerButton {
+                    pos: end_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: alt,
+                },
+                Event::ModifiersChanged(Modifiers::NONE),
+            ],
+        );
+        assert!(ctx.memory(|m| m.has_focus(EditorState::editor_id())));
+        let sel = ed.rect_selection().expect("rect area selected");
+        assert_eq!(sel.row_range(), (0, 2));
+        assert_eq!(sel.col_range(), (1, 4));
+
+        // Tab indents the selected area's lines, keeps editor focus, and preserves the box selection shifted right.
+        run_frame(
+            &mut ed,
+            &mut text,
+            1.4,
+            vec![Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(text, "    abcdef\n    123456\n    UVWXYZ");
+        assert!(ctx.memory(|m| m.has_focus(EditorState::editor_id())));
+        let indented_sel = ed.rect_selection().expect("rect selection preserved after Tab");
+        assert_eq!(indented_sel.row_range(), (0, 2));
+        assert_eq!(indented_sel.col_range(), (5, 8));
+
+        // Shift+Tab outdents the area and shifts the box back to (1, 4).
+        run_frame(
+            &mut ed,
+            &mut text,
+            1.5,
+            vec![Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            }],
+        );
+        assert_eq!(text, "abcdef\n123456\nUVWXYZ");
+        assert!(ctx.memory(|m| m.has_focus(EditorState::editor_id())));
+        assert_eq!(ed.rect_selection().expect("rect preserved after Shift+Tab").col_range(), (1, 4));
+
+        // Del deletes ONLY the selected rectangular area.
+        run_frame(
+            &mut ed,
+            &mut text,
+            1.6,
+            vec![Event::Key {
+                key: Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(text, "aef\n156\nUYZ");
+
+        // Undo and re-drag area, then type "XY" to replace only the selected rectangular area.
+        assert!(ed.undo(&ctx, &mut text));
+        assert_eq!(text, "abcdef\n123456\nUVWXYZ");
+        run_frame(&mut ed, &mut text, 1.7, vec![]);
+        run_frame(
+            &mut ed,
+            &mut text,
+            1.8,
+            vec![
+                Event::ModifiersChanged(alt),
+                Event::PointerMoved(start_pos),
+                Event::PointerButton {
+                    pos: start_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt,
+                },
+            ],
+        );
+        run_frame(&mut ed, &mut text, 1.9, vec![Event::PointerMoved(end_pos)]);
+        run_frame(
+            &mut ed,
+            &mut text,
+            2.0,
+            vec![
+                Event::PointerButton {
+                    pos: end_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: alt,
+                },
+                Event::ModifiersChanged(Modifiers::NONE),
+            ],
+        );
+        run_frame(&mut ed, &mut text, 2.1, vec![Event::Text("XY".to_owned())]);
+        assert_eq!(text, "aXYef\n1XY56\nUXYYZ");
+
+        // Modified Tab (e.g. Alt still held) must never leak a single-row `\t` into TextEdit.
+        let alt_tab = Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: alt,
+        };
+        run_frame(&mut ed, &mut text, 2.2, vec![alt_tab]);
+        assert_eq!(text, "aXYef\n1XY56\nUXYYZ");
+
+        // IME Commit (e.g. CJK input on Windows) must apply to all rows/cursors, not just the head row.
+        run_frame(
+            &mut ed,
+            &mut text,
+            2.3,
+            vec![Event::Ime(egui::ImeEvent::Commit("中".to_owned()))],
+        );
+        assert_eq!(text, "aXY中ef\n1XY中56\nUXY中YZ");
     }
 }

@@ -1951,7 +1951,7 @@ fn layout_text_box(
     let family = if mono {
         FontFamily::Monospace
     } else {
-        FontFamily::Proportional
+        crate::fonts::preview_prose_family_from_ui(ui)
     };
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;

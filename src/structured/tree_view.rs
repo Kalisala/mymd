@@ -11,8 +11,8 @@ use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{StructuredMenuContext, TreeNode, ValueKind};
 use crate::structured::{
-    blend_color, render_filter_text_edit_context_menu, render_structured_common_menu_items,
-    scaled_font, value_kind_color,
+    blend_color, preview_data_family, render_filter_text_edit_context_menu,
+    render_structured_common_menu_items, scaled_font, value_kind_color,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -810,6 +810,7 @@ fn render_tree_row(
 
     if text_right_limit > x + 8.0 {
         let font_sz = scaled_font(zoom, 12.5);
+        let data_family = preview_data_family(ui);
         let mut job = LayoutJob::default();
         let label_color = match row.kind {
             ValueKind::Object
@@ -826,7 +827,7 @@ fn render_tree_row(
             &row.display_label,
             0.0,
             TextFormat {
-                font_id: FontId::new(font_sz, FontFamily::Monospace),
+                font_id: FontId::new(font_sz, data_family.clone()),
                 color: label_color,
                 ..Default::default()
             },
@@ -836,7 +837,7 @@ fn render_tree_row(
                 ": ",
                 0.0,
                 TextFormat {
-                    font_id: FontId::new(font_sz, FontFamily::Monospace),
+                    font_id: FontId::new(font_sz, data_family.clone()),
                     color: palette.ui.text_muted.to_color32(),
                     ..Default::default()
                 },
@@ -845,7 +846,7 @@ fn render_tree_row(
                 val_preview,
                 0.0,
                 TextFormat {
-                    font_id: FontId::new(font_sz, FontFamily::Monospace),
+                    font_id: FontId::new(font_sz, data_family.clone()),
                     color: dot_color,
                     ..Default::default()
                 },

@@ -934,6 +934,8 @@ pub struct PendingUpdateRecord {
 pub struct AppConfig {
     pub theme_id: String,
     pub locale: String,
+    pub editor_font: Option<String>,
+    pub preview_font: Option<String>,
     pub zoom: ZoomState,
     pub view_mode: ViewMode,
     pub scroll_sync: bool,
@@ -954,6 +956,8 @@ impl Default for AppConfig {
         Self {
             theme_id: "one-dark".to_owned(),
             locale: "en".to_owned(),
+            editor_font: None,
+            preview_font: None,
             zoom: ZoomState::default(),
             view_mode: ViewMode::Split,
             scroll_sync: true,

@@ -64,6 +64,8 @@ lines_tooltip = "Mostrar u ocultar números de línea"
 switch_to_light = "Cambiar a tema claro"
 switch_to_dark = "Cambiar a tema oscuro"
 language_tooltip = "Cambiar idioma de la interfaz"
+fonts = "Fuentes"
+fonts_tooltip = "Fuentes — Editor: {editor} | Vista previa: {preview}"
 
 [file_menu]
 new = "Nuevo"
@@ -181,6 +183,23 @@ light_themes = "Temas claros"
 active = "Activo"
 import_json = "Importar tema JSON…"
 export_json = "Exportar tema JSON…"
+
+[fonts]
+section_editor = "Editor"
+section_preview = "Vista previa"
+editor_hint = "Solo fuentes monoespaciadas"
+preview_hint = "Todas las fuentes del sistema"
+filter_hint = "Filtrar fuentes…"
+default_editor = "Predeterminada (Hack)"
+default_preview = "Predeterminada (Ubuntu Light)"
+default_short = "Predeterminada"
+active = "Activa"
+mono_badge = "Mono"
+count = "{count} fuentes"
+scanning = "Buscando fuentes del sistema…"
+no_matches = "Sin fuentes coincidentes"
+reset_defaults = "Restablecer predeterminadas"
+refresh = "Actualizar fuentes"
 
 [language]
 section_header = "Idiomas"

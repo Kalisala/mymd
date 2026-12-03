@@ -222,11 +222,53 @@ pub fn grid_to_char_index(text: &str, galley: Option<&egui::Galley>, pos: GridPo
     grid_to_char_index_with_spans(text, &spans, pos)
 }
 
-fn grid_to_char_index_with_spans(text: &str, spans: &[RowSpan], pos: GridPos) -> usize {
+pub fn grid_to_char_index_with_spans(text: &str, spans: &[RowSpan], pos: GridPos) -> usize {
     let target_row = pos.row.min(spans.len().saturating_sub(1));
     let span = spans[target_row];
     let row_chars = text[span.start_byte..span.end_byte].chars().count();
     span.start_char + pos.col.min(row_chars)
+}
+
+/// Convert each visual row of `sel` into a `(anchor_char, head_char)` pair clamped to that row's
+/// content, returning `(row_char_spans, primary_index)`.
+pub fn rect_to_row_char_spans(
+    text: &str,
+    spans: &[RowSpan],
+    sel: RectSelection,
+) -> (Vec<(usize, usize)>, usize) {
+    if spans.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let (min_row, max_row) = sel.row_range();
+    let last = max_row.min(spans.len().saturating_sub(1));
+    let first = min_row.min(last);
+    let target_head_row = sel.head.row.clamp(first, last);
+
+    let mut out = Vec::with_capacity(last - first + 1);
+    let mut primary_idx = 0usize;
+    for row in first..=last {
+        let anchor_c = grid_to_char_index_with_spans(
+            text,
+            spans,
+            GridPos {
+                row,
+                col: sel.anchor.col,
+            },
+        );
+        let head_c = grid_to_char_index_with_spans(
+            text,
+            spans,
+            GridPos {
+                row,
+                col: sel.head.col,
+            },
+        );
+        if row == target_head_row {
+            primary_idx = out.len();
+        }
+        out.push((anchor_c, head_c));
+    }
+    (out, primary_idx)
 }
 
 /// Extend or move `sel.head` in response to `Alt + Shift + Arrow` keys.
@@ -511,12 +553,8 @@ pub fn screen_pos_to_grid(
 
     let mut target_row_idx = rows.len() - 1;
     for (ri, row) in rows.iter().enumerate() {
-        let row_top = row.pos.y;
-        let row_bot = row_top + row.size.y;
-        if (ri == 0 && local.y < row_bot)
-            || (local.y >= row_top && local.y < row_bot)
-            || ri + 1 == rows.len()
-        {
+        let row_bot = row.pos.y + row.size.y;
+        if local.y < row_bot || ri + 1 == rows.len() {
             target_row_idx = ri;
             break;
         }
@@ -562,6 +600,37 @@ fn row_x_for_col(row: &egui::epaint::text::PlacedRow, col_in_row: usize, char_wi
     }
 }
 
+/// Compute whether synchronized multi-carets are currently in the "on" phase of their blink cycle,
+/// scheduling the next wake-up repaint just like `egui::text_selection::visuals::paint_text_cursor`.
+pub fn multi_caret_blink_visible(
+    ui: &egui::Ui,
+    time_since_activity: f64,
+    force_solid: bool,
+) -> bool {
+    if force_solid {
+        return true;
+    }
+    if !ui.input(|i| i.focused) {
+        return false;
+    }
+    let tc = &ui.visuals().text_cursor;
+    if !tc.blink {
+        return true;
+    }
+    let on_duration = tc.on_duration.max(0.05);
+    let off_duration = tc.off_duration.max(0.05);
+    let total_duration = on_duration + off_duration;
+    let elapsed = time_since_activity.max(0.0);
+    let time_in_cycle = (elapsed % (total_duration as f64)) as f32;
+    let (visible, wake_in) = if time_in_cycle < on_duration {
+        (true, on_duration - time_in_cycle)
+    } else {
+        (false, total_duration - time_in_cycle)
+    };
+    ui.request_repaint_after_secs(wake_in);
+    visible
+}
+
 /// Paint rectangular selection backgrounds behind `TextEdit` text (using `bg_shape_idx`),
 /// translucent foreground overlays over spans that paint their own section background
 /// (such as inline code pills), and multi-line vertical carets at `sel.head.col`.
@@ -575,6 +644,8 @@ pub fn paint_rect_selection(
     char_width: f32,
     palette: &ThemePalette,
     show_carets: bool,
+    caret_stroke: Stroke,
+    clamp_zero_width_to_eol: bool,
 ) {
     let rows = &galley.rows;
     if rows.is_empty() {
@@ -591,7 +662,11 @@ pub fn paint_rect_selection(
     let virtual_fill = sel_fill.gamma_multiply(0.35);
     let code_overlay_fill =
         Color32::from_rgba_unmultiplied(sel_fill.r(), sel_fill.g(), sel_fill.b(), 145);
-    let caret_color = palette.ui.accent.to_color32();
+    let effective_caret_stroke = if caret_stroke.width > 0.0 && caret_stroke.color != Color32::TRANSPARENT {
+        caret_stroke
+    } else {
+        Stroke::new(2.0, palette.editor.caret.to_color32())
+    };
     let safe_cw = char_width.max(1.0);
 
     // Collect sorted byte ranges of sections that paint an opaque background (e.g., inline code)
@@ -693,10 +768,15 @@ pub fn paint_rect_selection(
         }
 
         if show_carets {
-            let cx = row_base_x + row_x_for_col(row, sel.head.col, safe_cw);
+            let caret_col = if clamp_zero_width_to_eol && min_col == max_col {
+                sel.head.col.min(n)
+            } else {
+                sel.head.col
+            };
+            let cx = (row_base_x + row_x_for_col(row, caret_col, safe_cw)).round() + 0.5;
             painter.line_segment(
-                [pos2(cx, r_top), pos2(cx, r_bot)],
-                Stroke::new(1.5, caret_color),
+                [pos2(cx, r_top + 1.0), pos2(cx, (r_bot - 1.0).max(r_top + 2.0))],
+                effective_caret_stroke,
             );
         }
     }
@@ -708,7 +788,16 @@ pub fn paint_rect_selection(
 
 /// Measure monospace character advance width for virtual-column calculations.
 pub fn measure_mono_char_width(ui: &egui::Ui, base_font_size: f32) -> f32 {
-    let font_id = egui::FontId::monospace(base_font_size);
+    measure_mono_char_width_in_family(ui, base_font_size, &egui::FontFamily::Monospace)
+}
+
+/// Measure monospace character advance width in the active editor font family.
+pub fn measure_mono_char_width_in_family(
+    ui: &egui::Ui,
+    base_font_size: f32,
+    font_family: &egui::FontFamily,
+) -> f32 {
+    let font_id = egui::FontId::new(base_font_size, font_family.clone());
     ui.fonts_mut(|f| f.glyph_width(&font_id, ' '))
         .max(base_font_size * 0.5)
 }

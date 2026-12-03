@@ -64,6 +64,8 @@ lines_tooltip = "Zeilennummern im Editor ein-/ausblenden"
 switch_to_light = "Zu hellem Design wechseln"
 switch_to_dark = "Zu dunklem Design wechseln"
 language_tooltip = "Oberflächensprache wechseln"
+fonts = "Schrift"
+fonts_tooltip = "Schriftarten — Editor: {editor} | Vorschau: {preview}"
 
 [file_menu]
 new = "Neu"
@@ -181,6 +183,23 @@ light_themes = "Helle Designs"
 active = "Aktiv"
 import_json = "Design-JSON importieren…"
 export_json = "Design-JSON exportieren…"
+
+[fonts]
+section_editor = "Editor"
+section_preview = "Vorschau"
+editor_hint = "Nur dicktengleiche (Monospace-)Schriften"
+preview_hint = "Alle Systemschriften"
+filter_hint = "Schriftarten filtern…"
+default_editor = "Standard (Hack)"
+default_preview = "Standard (Ubuntu Light)"
+default_short = "Standard"
+active = "Aktiv"
+mono_badge = "Mono"
+count = "{count} Schriftarten"
+scanning = "Systemschriften werden gesucht…"
+no_matches = "Keine passenden Schriftarten"
+reset_defaults = "Auf Standard zurücksetzen"
+refresh = "Schriften aktualisieren"
 
 [language]
 section_header = "Sprachen"

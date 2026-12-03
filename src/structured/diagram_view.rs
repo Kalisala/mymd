@@ -16,7 +16,8 @@ use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{DiagramBadgeKind, DiagramGraph, DiagramNode, StructuredMenuContext};
 use crate::structured::{
-    blend_color, render_structured_common_menu_items, scaled_font, value_kind_color,
+    blend_color, preview_data_family, preview_prose_family, render_structured_common_menu_items,
+    scaled_font, value_kind_color,
 };
 
 const COL_GAP: f32 = 64.0;
@@ -351,6 +352,8 @@ impl DiagramViewState {
             } else {
                 None
             };
+            let prose_family = preview_prose_family(ui);
+            let data_family = preview_data_family(ui);
             self.layout = compute_diagram_layout_windowed(
                 graph,
                 &self.collapsed_nodes,
@@ -360,9 +363,9 @@ impl DiagramViewState {
                     let font = FontId::new(
                         sz * TEXT_RASTER_SCALE,
                         if bold {
-                            FontFamily::Proportional
+                            prose_family.clone()
                         } else {
-                            FontFamily::Monospace
+                            data_family.clone()
                         },
                     );
                     ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE))
@@ -585,6 +588,8 @@ impl DiagramViewState {
                         })
                     })
             });
+            let card_prose_family = preview_prose_family(&cards_ui);
+            let card_data_family = preview_data_family(&cards_ui);
             paint_diagram_card(
                 cards_ui.painter(),
                 node,
@@ -603,6 +608,8 @@ impl DiagramViewState {
                 diff,
                 palette,
                 i18n,
+                &card_prose_family,
+                &card_data_family,
             );
 
             let card_border_w = if is_selected { 2.0 } else { 1.0 };
@@ -1403,6 +1410,8 @@ fn paint_diagram_card(
     diff: Option<&SourceDiffIndex>,
     palette: &ThemePalette,
     i18n: &I18n,
+    prose_family: &FontFamily,
+    data_family: &FontFamily,
 ) {
     let glyph_scale = scale / TEXT_RASTER_SCALE;
     let rounding = CornerRadius::same((6.0 * scale).round().clamp(3.0, 12.0) as u8);
@@ -1576,7 +1585,7 @@ fn paint_diagram_card(
             painter,
             format!("{}:", prop.key),
             BASE_PROP_FONT,
-            FontFamily::Monospace,
+            data_family.clone(),
             key_color,
         );
         let val_color = value_kind_color(prop.kind, palette);
@@ -1584,7 +1593,7 @@ fn paint_diagram_card(
             painter,
             &prop.value,
             BASE_PROP_FONT,
-            FontFamily::Monospace,
+            data_family.clone(),
             val_color,
         );
 
@@ -1637,7 +1646,7 @@ fn paint_diagram_card(
             painter,
             i18n.tf("diagram.more_props", &[("count", &overflow_str)]),
             BASE_FOOTER_FONT,
-            FontFamily::Proportional,
+            prose_family.clone(),
             footer_color,
         );
         let footer_size = footer_galley.size() * glyph_scale;
@@ -1685,14 +1694,14 @@ fn paint_diagram_card(
         painter,
         &node.title,
         BASE_TITLE_FONT,
-        FontFamily::Proportional,
+        prose_family.clone(),
         title_color,
     );
     let badge_galley = layout_diagram_text(
         painter,
         &node.badge,
         BASE_BADGE_FONT,
-        FontFamily::Monospace,
+        data_family.clone(),
         badge_tint,
     );
     let title_size = title_galley.size() * glyph_scale;
@@ -2601,6 +2610,8 @@ mod tests {
                 None,
                 &palette,
                 &i18n,
+                &FontFamily::Proportional,
+                &FontFamily::Monospace,
             );
         });
         let last_rect = out_card

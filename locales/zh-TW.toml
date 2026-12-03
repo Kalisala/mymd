@@ -64,6 +64,8 @@ lines_tooltip = "切換編輯器行號"
 switch_to_light = "切換為淺色主題"
 switch_to_dark = "切換為深色主題"
 language_tooltip = "切換介面語言"
+fonts = "字型"
+fonts_tooltip = "字型 — 編輯區：{editor}｜預覽區：{preview}"
 
 [file_menu]
 new = "新增"
@@ -181,6 +183,23 @@ light_themes = "淺色主題"
 active = "使用中"
 import_json = "匯入主題 JSON…"
 export_json = "匯出主題 JSON…"
+
+[fonts]
+section_editor = "編輯區"
+section_preview = "預覽區"
+editor_hint = "僅限等寬字型"
+preview_hint = "所有系統字型"
+filter_hint = "搜尋字型…"
+default_editor = "預設 (Hack)"
+default_preview = "預設 (Ubuntu Light)"
+default_short = "預設"
+active = "使用中"
+mono_badge = "等寬"
+count = "共 {count} 種字型"
+scanning = "正在掃描系統字型…"
+no_matches = "找不到符合的字型"
+reset_defaults = "重設為預設值"
+refresh = "重新整理字型"
 
 [language]
 section_header = "介面語言"

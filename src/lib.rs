@@ -3,6 +3,7 @@ pub mod config;
 pub mod dnd;
 pub mod document;
 pub mod editor;
+pub mod fonts;
 pub mod i18n;
 pub mod intellisense;
 pub mod model;

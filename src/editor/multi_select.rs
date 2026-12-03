@@ -1006,6 +1006,7 @@ pub fn paint_multi_selection(
     sel: &MultiSelection,
     palette: &ThemePalette,
     show_carets: bool,
+    caret_stroke: Stroke,
 ) {
     let rows = &galley.rows;
     if rows.is_empty() {
@@ -1017,7 +1018,11 @@ pub fn paint_multi_selection(
     let sel_fill = palette.ui.selection_bg.to_color32();
     let code_overlay_fill =
         Color32::from_rgba_unmultiplied(sel_fill.r(), sel_fill.g(), sel_fill.b(), 145);
-    let caret_color = palette.ui.accent.to_color32();
+    let effective_caret_stroke = if caret_stroke.width > 0.0 && caret_stroke.color != Color32::TRANSPARENT {
+        caret_stroke
+    } else {
+        Stroke::new(2.0, palette.editor.caret.to_color32())
+    };
 
     let bg_section_ranges: Vec<std::ops::Range<usize>> = galley
         .job
@@ -1122,7 +1127,7 @@ pub fn paint_multi_selection(
                 let x = (galley_pos.x + local_caret.left()).round() + 0.5;
                 painter.line_segment(
                     [pos2(x, top + 1.0), pos2(x, (bot - 1.0).max(top + 2.0))],
-                    Stroke::new(1.5, caret_color),
+                    effective_caret_stroke,
                 );
             }
         }

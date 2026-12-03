@@ -38,6 +38,10 @@ impl StructuredPreviewCache {
         Self::default()
     }
 
+    pub fn invalidate_font_cache(&mut self) {
+        self.doc_version = self.doc_version.wrapping_add(1);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_parsed_for_mode(
         &mut self,
@@ -540,6 +544,19 @@ pub(crate) fn render_filter_text_edit_context_menu(
 #[inline]
 pub(crate) fn scaled_font(zoom: ZoomState, base: f32) -> f32 {
     zoom.scaled(base).round().max(8.0)
+}
+
+pub(crate) fn preview_prose_family(ui: &egui::Ui) -> egui::FontFamily {
+    crate::fonts::preview_prose_family_from_ui(ui)
+}
+
+pub(crate) fn preview_data_family(ui: &egui::Ui) -> egui::FontFamily {
+    let prose = crate::fonts::preview_prose_family_from_ui(ui);
+    if prose == egui::FontFamily::Proportional {
+        egui::FontFamily::Monospace
+    } else {
+        prose
+    }
 }
 
 pub(crate) fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {

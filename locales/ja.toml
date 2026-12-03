@@ -64,6 +64,8 @@ lines_tooltip = "行番号の表示切り替え"
 switch_to_light = "ライトテーマに切り替え"
 switch_to_dark = "ダークテーマに切り替え"
 language_tooltip = "UI 言語を切り替え"
+fonts = "フォント"
+fonts_tooltip = "フォント — エディタ: {editor} | プレビュー: {preview}"
 
 [file_menu]
 new = "新規"
@@ -181,6 +183,23 @@ light_themes = "ライトテーマ"
 active = "適用中"
 import_json = "テーマ JSON をインポート…"
 export_json = "テーマ JSON をエクスポート…"
+
+[fonts]
+section_editor = "エディタ"
+section_preview = "プレビュー"
+editor_hint = "等幅フォントのみ"
+preview_hint = "すべてのシステムフォント"
+filter_hint = "フォントを検索…"
+default_editor = "デフォルト (Hack)"
+default_preview = "デフォルト (Ubuntu Light)"
+default_short = "デフォルト"
+active = "使用中"
+mono_badge = "等幅"
+count = "{count} 件のフォント"
+scanning = "システムフォントをスキャン中…"
+no_matches = "一致するフォントがありません"
+reset_defaults = "デフォルトに戻す"
+refresh = "フォントを更新"
 
 [language]
 section_header = "言語"

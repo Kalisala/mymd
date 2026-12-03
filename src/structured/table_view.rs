@@ -10,8 +10,8 @@ use crate::i18n::I18n;
 use crate::model::{StructuredPreviewAction, ThemePalette, ZoomState};
 use crate::structured::model::{StructuredMenuContext, TableColumn, TableDataset};
 use crate::structured::{
-    blend_color, render_filter_text_edit_context_menu, render_structured_common_menu_items,
-    scaled_font,
+    blend_color, preview_data_family, preview_prose_family, render_filter_text_edit_context_menu,
+    render_structured_common_menu_items, scaled_font,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,11 +519,13 @@ impl TableViewState {
             return;
         }
         self.base_widths_key = Some(key);
+        let prose_family = preview_prose_family(ui);
+        let data_family = preview_data_family(ui);
         self.base_col_widths = compute_base_column_widths(dataset, |text, is_header| {
             let font = if is_header {
-                FontId::new(12.5, FontFamily::Proportional)
+                FontId::new(12.5, prose_family.clone())
             } else {
-                FontId::new(12.5, FontFamily::Monospace)
+                FontId::new(12.5, data_family.clone())
             };
             ui.fonts_mut(|f| {
                 f.layout_no_wrap(
@@ -840,12 +842,13 @@ fn render_table_header(
             palette.preview.heading.to_color32()
         };
 
+        let prose_family = preview_prose_family(ui);
         let ind_galley = if sort_indicator.is_empty() {
             None
         } else {
             Some(ui.painter().layout_no_wrap(
                 sort_indicator.to_owned(),
-                FontId::new(scaled_font(zoom, 10.0), FontFamily::Proportional),
+                FontId::new(scaled_font(zoom, 10.0), prose_family.clone()),
                 text_color,
             ))
         };
@@ -854,7 +857,7 @@ fn render_table_header(
         let avail_name_w = (col_w - cell_pad_x * 2.0 - ind_w).max(8.0);
         let name_galley = ui.painter().layout_no_wrap(
             col.name.clone(),
-            FontId::new(font_sz, FontFamily::Proportional),
+            FontId::new(font_sz, prose_family),
             text_color,
         );
 
@@ -1114,9 +1117,10 @@ fn render_table_data_row(
         } else {
             palette.preview.text.to_color32()
         };
+        let data_family = preview_data_family(ui);
         let galley = ui.painter().layout_no_wrap(
             cell_text.to_owned(),
-            FontId::new(font_sz, FontFamily::Monospace),
+            FontId::new(font_sz, data_family),
             text_color,
         );
         let avail_w = (col_w - cell_pad_x * 2.0).max(4.0);

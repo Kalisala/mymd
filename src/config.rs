@@ -137,6 +137,8 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.theme_id = "github-light".to_owned();
         cfg.locale = "zh-TW".to_owned();
+        cfg.editor_font = Some("Consolas".to_owned());
+        cfg.preview_font = Some("Georgia".to_owned());
         cfg.zoom = ZoomState::new(1.25);
         cfg.view_mode = ViewMode::PreviewOnly;
         cfg.scroll_sync = false;
@@ -153,10 +155,12 @@ mod tests {
         std::fs::write(&cfg_path, "{ not valid json").unwrap();
         assert_eq!(load_config_from(&cfg_path), AppConfig::default());
 
-        // Legacy config without updater fields deserializes cleanly with defaults.
+        // Legacy config without updater or font fields deserializes cleanly with defaults.
         std::fs::write(&cfg_path, r#"{"theme_id": "one-dark", "locale": "ja"}"#).unwrap();
         let legacy = load_config_from(&cfg_path);
         assert_eq!(legacy.locale, "ja");
+        assert_eq!(legacy.editor_font, None);
+        assert_eq!(legacy.preview_font, None);
         assert!(legacy.auto_check_updates);
         assert_eq!(legacy.last_update_check_unix, 0);
         assert_eq!(legacy.skipped_update_version, None);

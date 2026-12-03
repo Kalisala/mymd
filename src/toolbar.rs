@@ -1,16 +1,17 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use egui::containers::menu::MenuButton;
+use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::text::LayoutJob;
 use egui::{
     Align, Align2, Atom, AtomKind, AtomPaintArgs, Button, Color32, CornerRadius, FontId, Frame,
-    Id, IntoSizedResult, Label, Margin, Modal, Order, RichText, ScrollArea, Sense, SizedAtomKind,
-    Stroke, TextFormat, TextWrapMode, Ui, Vec2, pos2, vec2,
+    Id, IntoSizedResult, Label, Margin, Modal, Order, PopupCloseBehavior, Rect, RichText,
+    ScrollArea, Sense, SizedAtomKind, Stroke, TextFormat, TextWrapMode, Ui, Vec2, pos2, vec2,
 };
 
 use crate::document::Document;
 use crate::editor::reveal_in_preview_label;
+use crate::fonts::SystemFontCatalog;
 use crate::i18n::{I18n, LocalePack, LocaleRegistry};
 use crate::model::{
     AppConfig, CodeLang, CsvDelimiter, DataToolAction, EditAction, EditCapabilities, FileType, FormatAction,
@@ -67,6 +68,7 @@ pub enum ToolbarIcon {
     Validate,
     HeaderRow,
     Delimiter,
+    Font,
     Globe,
     Info,
 }
@@ -96,6 +98,7 @@ pub enum ToolbarItem {
     OutlineToggle,
     ScrollSyncToggle,
     LineNumbersToggle,
+    FontPicker,
     ThemePicker,
     ThemeModeToggle,
     LanguagePicker,
@@ -247,6 +250,7 @@ const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
     },
     ToolbarGroup {
         items: &[
+            ToolbarItem::FontPicker,
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
@@ -304,6 +308,7 @@ const JSON_GROUPS: &[ToolbarGroup] = &[
     },
     ToolbarGroup {
         items: &[
+            ToolbarItem::FontPicker,
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
@@ -361,6 +366,7 @@ const XML_GROUPS: &[ToolbarGroup] = &[
     },
     ToolbarGroup {
         items: &[
+            ToolbarItem::FontPicker,
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
@@ -408,6 +414,7 @@ const CSV_GROUPS: &[ToolbarGroup] = &[
     },
     ToolbarGroup {
         items: &[
+            ToolbarItem::FontPicker,
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
@@ -457,6 +464,7 @@ const MERMAID_GROUPS: &[ToolbarGroup] = &[
     },
     ToolbarGroup {
         items: &[
+            ToolbarItem::FontPicker,
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
@@ -480,6 +488,7 @@ const PLAIN_TEXT_GROUPS: &[ToolbarGroup] = &[
     },
     ToolbarGroup {
         items: &[
+            ToolbarItem::FontPicker,
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
             ToolbarItem::LanguagePicker,
@@ -549,6 +558,10 @@ pub enum ToolbarAction {
     ToggleOutline,
     ToggleScrollSync,
     ToggleLineNumbers,
+    SelectEditorFont(Option<String>),
+    SelectPreviewFont(Option<String>),
+    ResetFonts,
+    RefreshSystemFonts,
     SelectTheme(String),
     ImportTheme,
     ExportTheme,
@@ -606,6 +619,21 @@ pub enum ModalAction {
     Save,
     Discard,
     Cancel,
+}
+
+/// Active target tab inside the toolbar Font Picker dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontPickerTab {
+    #[default]
+    Editor,
+    Preview,
+}
+
+/// Ephemeral UI state for the toolbar Font Picker dropdown.
+#[derive(Debug, Clone, Default)]
+pub struct FontPickerState {
+    pub active_tab: FontPickerTab,
+    pub filter: String,
 }
 
 /// Active tab inside the About modal.
@@ -687,6 +715,9 @@ pub fn render_top_toolbar(
     config: &AppConfig,
     themes: &ThemeRegistry,
     locales: &LocaleRegistry,
+    font_catalog: &SystemFontCatalog,
+    fonts_scanning: bool,
+    font_picker_state: &mut FontPickerState,
     active_palette: &ThemePalette,
     i18n: &I18n,
     is_dirty: bool,
@@ -899,6 +930,18 @@ pub fn render_top_toolbar(
                         {
                             actions.push(ToolbarAction::ToggleLineNumbers);
                         }
+                    }
+                    ToolbarItem::FontPicker => {
+                        render_font_picker(
+                            ui,
+                            config,
+                            font_catalog,
+                            fonts_scanning,
+                            font_picker_state,
+                            active_palette,
+                            i18n,
+                            &mut actions,
+                        );
                     }
                     ToolbarItem::ThemePicker => {
                         render_theme_picker(ui, themes, active_palette, i18n, &mut actions);
@@ -1994,6 +2037,399 @@ fn toggle_chip(
     .on_hover_text(tooltip)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_font_picker(
+    ui: &mut Ui,
+    config: &AppConfig,
+    font_catalog: &SystemFontCatalog,
+    fonts_scanning: bool,
+    picker_state: &mut FontPickerState,
+    active_palette: &ThemePalette,
+    i18n: &I18n,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let icon = icon_atom(
+        ToolbarIcon::Font,
+        15.0,
+        active_palette.ui.text_primary.to_color32(),
+    );
+    let label_text = RichText::new(i18n.t("toolbar.fonts"))
+        .size(12.5)
+        .color(active_palette.ui.text_primary.to_color32());
+    let chevron = icon_atom(
+        ToolbarIcon::ChevronDown,
+        11.0,
+        active_palette.ui.text_muted.to_color32(),
+    );
+    let has_custom = config.editor_font.is_some() || config.preview_font.is_some();
+    let border_color = if has_custom {
+        active_palette.ui.accent.to_color32()
+    } else {
+        active_palette.ui.border.to_color32()
+    };
+    let btn = Button::new((icon, label_text, chevron))
+        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .fill(active_palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, border_color))
+        .corner_radius(CornerRadius::same(6));
+
+    let editor_label = config
+        .editor_font
+        .as_deref()
+        .unwrap_or_else(|| i18n.t("fonts.default_short"));
+    let preview_label = config
+        .preview_font
+        .as_deref()
+        .unwrap_or_else(|| i18n.t("fonts.default_short"));
+    let tooltip = i18n.tf(
+        "toolbar.fonts_tooltip",
+        &[("editor", editor_label), ("preview", preview_label)],
+    );
+
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = vec2(8.0, 0.0);
+    let (resp, _) = MenuButton::from_button(btn)
+        .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside))
+        .ui(ui, |ui| {
+            ui.spacing_mut().button_padding = prev_pad;
+            ui.set_min_width(300.0);
+            ui.set_max_width(320.0);
+
+            // 1. Segmented area switcher: Editor (Monospace) vs Preview
+            let tab_w = ((ui.available_width() - 6.0) * 0.5).max(120.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (tab, title_key, current_name) in [
+                    (
+                        FontPickerTab::Editor,
+                        "fonts.section_editor",
+                        editor_label,
+                    ),
+                    (
+                        FontPickerTab::Preview,
+                        "fonts.section_preview",
+                        preview_label,
+                    ),
+                ] {
+                    let selected = picker_state.active_tab == tab;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, 38.0), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let bg = if selected {
+                            active_palette.ui.selection_bg.to_color32()
+                        } else if resp.hovered() {
+                            active_palette.ui.hover_bg.to_color32()
+                        } else {
+                            active_palette.ui.bg_elevated.to_color32()
+                        };
+                        let stroke_color = if selected {
+                            active_palette.ui.accent.to_color32()
+                        } else {
+                            active_palette.ui.border.to_color32()
+                        };
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(6),
+                            bg,
+                            Stroke::new(1.0, stroke_color),
+                            egui::StrokeKind::Inside,
+                        );
+                        let title_color = if selected {
+                            active_palette.ui.accent.to_color32()
+                        } else {
+                            active_palette.ui.text_primary.to_color32()
+                        };
+                        ui.painter().text(
+                            pos2(rect.left() + 8.0, rect.top() + 12.0),
+                            Align2::LEFT_CENTER,
+                            i18n.t(title_key),
+                            FontId::proportional(12.0),
+                            title_color,
+                        );
+                        let sub_clip = rect.shrink2(vec2(8.0, 2.0));
+                        ui.painter().with_clip_rect(ui.clip_rect().intersect(sub_clip)).text(
+                            pos2(rect.left() + 8.0, rect.bottom() - 10.0),
+                            Align2::LEFT_CENTER,
+                            current_name,
+                            FontId::proportional(10.5),
+                            active_palette.ui.text_muted.to_color32(),
+                        );
+                    }
+                    if resp.clicked() && !selected {
+                        picker_state.active_tab = tab;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 2. Hint + count row
+            let entries = match picker_state.active_tab {
+                FontPickerTab::Editor => font_catalog.editor_fonts(),
+                FontPickerTab::Preview => font_catalog.preview_fonts(),
+            };
+            let hint_key = match picker_state.active_tab {
+                FontPickerTab::Editor => "fonts.editor_hint",
+                FontPickerTab::Preview => "fonts.preview_hint",
+            };
+            let count_str = entries.len().to_string();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n.t(hint_key))
+                        .size(11.0)
+                        .color(active_palette.ui.text_muted.to_color32()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(i18n.tf("fonts.count", &[("count", &count_str)]))
+                            .size(10.5)
+                            .color(active_palette.ui.text_muted.to_color32()),
+                    );
+                });
+            });
+
+            ui.add_space(4.0);
+
+            // 3. Search / filter input
+            ui.horizontal(|ui| {
+                let clear_reserve = if picker_state.filter.is_empty() { 0.0 } else { 28.0 };
+                let input_w = (ui.available_width() - clear_reserve).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut picker_state.filter)
+                        .hint_text(i18n.t("fonts.filter_hint"))
+                        .desired_width(input_w),
+                );
+                if !picker_state.filter.is_empty()
+                    && ui
+                        .add(
+                            Button::new(
+                                RichText::new("×")
+                                    .size(13.0)
+                                    .color(active_palette.ui.text_primary.to_color32()),
+                            )
+                            .min_size(vec2(22.0, 22.0))
+                            .fill(active_palette.ui.bg_elevated.to_color32())
+                            .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
+                            .corner_radius(CornerRadius::same(4)),
+                        )
+                        .clicked()
+                {
+                    picker_state.filter.clear();
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.separator();
+
+            // 4. Scrollable font list
+            let filter_lower = picker_state.filter.trim().to_ascii_lowercase();
+            let active_name: Option<&str> = match picker_state.active_tab {
+                FontPickerTab::Editor => config.editor_font.as_deref(),
+                FontPickerTab::Preview => config.preview_font.as_deref(),
+            };
+            let default_label = match picker_state.active_tab {
+                FontPickerTab::Editor => i18n.t("fonts.default_editor"),
+                FontPickerTab::Preview => i18n.t("fonts.default_preview"),
+            };
+
+            ScrollArea::vertical()
+                .id_salt(("mymd_font_picker_scroll", picker_state.active_tab as u8))
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if fonts_scanning && entries.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(i18n.t("fonts.scanning"))
+                                .size(12.0)
+                                .italics()
+                                .color(active_palette.ui.text_muted.to_color32()),
+                        );
+                        ui.add_space(8.0);
+                        return;
+                    }
+
+                    let mut any_shown = false;
+
+                    let show_default = filter_lower.is_empty()
+                        || default_label.to_ascii_lowercase().contains(&filter_lower)
+                        || "default".contains(&filter_lower);
+                    if show_default {
+                        any_shown = true;
+                        let is_active = active_name.is_none();
+                        if render_font_row(
+                            ui,
+                            default_label,
+                            None,
+                            is_active,
+                            active_palette,
+                            i18n,
+                        ) {
+                            match picker_state.active_tab {
+                                FontPickerTab::Editor => {
+                                    actions.push(ToolbarAction::SelectEditorFont(None));
+                                }
+                                FontPickerTab::Preview => {
+                                    actions.push(ToolbarAction::SelectPreviewFont(None));
+                                }
+                            }
+                        }
+                    }
+
+                    for entry in entries {
+                        if !filter_lower.is_empty()
+                            && !entry.family.to_ascii_lowercase().contains(&filter_lower)
+                        {
+                            continue;
+                        }
+                        any_shown = true;
+                        let is_active = active_name
+                            .is_some_and(|sel| sel.eq_ignore_ascii_case(&entry.family));
+                        let badge = if picker_state.active_tab == FontPickerTab::Preview
+                            && entry.is_monospace
+                        {
+                            Some(i18n.t("fonts.mono_badge"))
+                        } else {
+                            None
+                        };
+                        if render_font_row(
+                            ui,
+                            &entry.family,
+                            badge,
+                            is_active,
+                            active_palette,
+                            i18n,
+                        ) {
+                            match picker_state.active_tab {
+                                FontPickerTab::Editor => {
+                                    actions.push(ToolbarAction::SelectEditorFont(Some(
+                                        entry.family.clone(),
+                                    )));
+                                }
+                                FontPickerTab::Preview => {
+                                    actions.push(ToolbarAction::SelectPreviewFont(Some(
+                                        entry.family.clone(),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+
+                    if !any_shown {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(i18n.t("fonts.no_matches"))
+                                .size(12.0)
+                                .italics()
+                                .color(active_palette.ui.text_muted.to_color32()),
+                        );
+                        ui.add_space(8.0);
+                    }
+                });
+
+            ui.separator();
+
+            // 5. Footer actions: Refresh & Reset
+            ui.horizontal(|ui| {
+                let refresh_btn = Button::new(
+                    RichText::new(i18n.t("fonts.refresh"))
+                        .size(11.5)
+                        .color(active_palette.ui.text_primary.to_color32()),
+                )
+                .fill(active_palette.ui.bg_elevated.to_color32())
+                .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
+                .corner_radius(CornerRadius::same(4));
+                if ui.add_enabled(!fonts_scanning, refresh_btn).clicked() {
+                    actions.push(ToolbarAction::RefreshSystemFonts);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let reset_btn = Button::new(
+                        RichText::new(i18n.t("fonts.reset_defaults"))
+                            .size(11.5)
+                            .color(active_palette.ui.text_primary.to_color32()),
+                    )
+                    .fill(active_palette.ui.bg_elevated.to_color32())
+                    .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
+                    .corner_radius(CornerRadius::same(4));
+                    if ui.add_enabled(has_custom, reset_btn).clicked() {
+                        actions.push(ToolbarAction::ResetFonts);
+                    }
+                });
+            });
+        });
+    resp.on_hover_text(tooltip);
+    ui.spacing_mut().button_padding = prev_pad;
+}
+
+fn render_font_row(
+    ui: &mut Ui,
+    name: &str,
+    badge: Option<&str>,
+    is_active: bool,
+    active_palette: &ThemePalette,
+    i18n: &I18n,
+) -> bool {
+    let desired = vec2(ui.available_width().max(260.0), 26.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let bg = if is_active {
+            active_palette.ui.selection_bg.to_color32()
+        } else if response.hovered() {
+            active_palette.ui.hover_bg.to_color32()
+        } else {
+            Color32::TRANSPARENT
+        };
+
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+        }
+        if is_active {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, active_palette.ui.accent.to_color32()),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let right_reserve = if is_active || badge.is_some() { 58.0 } else { 10.0 };
+        let name_clip = Rect::from_min_max(
+            pos2(rect.left() + 8.0, rect.top()),
+            pos2((rect.right() - right_reserve).max(rect.left() + 40.0), rect.bottom()),
+        );
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(name_clip))
+            .text(
+                pos2(rect.left() + 8.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(12.5),
+                active_palette.ui.text_primary.to_color32(),
+            );
+
+        if is_active {
+            ui.painter().text(
+                pos2(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                i18n.t("fonts.active"),
+                FontId::proportional(11.0),
+                active_palette.ui.accent.to_color32(),
+            );
+        } else if let Some(tag) = badge {
+            ui.painter().text(
+                pos2(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                tag,
+                FontId::proportional(10.5),
+                active_palette.ui.text_muted.to_color32(),
+            );
+        }
+    }
+
+    response.clicked()
+}
+
 fn render_theme_picker(
     ui: &mut Ui,
     themes: &ThemeRegistry,
@@ -2729,6 +3165,20 @@ fn paint_toolbar_icon(
             painter.line_segment([p(0.76, 0.18), p(0.76, 0.82)], stroke);
             painter.circle_filled(p(0.50, 0.46), (s * 0.09).max(1.3), color);
             painter.line_segment([p(0.52, 0.52), p(0.44, 0.68)], thin_stroke);
+        }
+        ToolbarIcon::Font => {
+            // Classic serif 'T' typeface icon: top bar with hanging serifs, stem, and foot serif.
+            painter.line(
+                vec![
+                    p(0.18, 0.34),
+                    p(0.18, 0.18),
+                    p(0.82, 0.18),
+                    p(0.82, 0.34),
+                ],
+                stroke,
+            );
+            painter.line_segment([p(0.50, 0.18), p(0.50, 0.82)], bold_stroke);
+            painter.line_segment([p(0.32, 0.82), p(0.68, 0.82)], stroke);
         }
         ToolbarIcon::Globe => {
             let r = (s * 0.38).max(3.0);
@@ -4171,6 +4621,7 @@ mod tests {
         ToolbarIcon::Validate,
         ToolbarIcon::HeaderRow,
         ToolbarIcon::Delimiter,
+        ToolbarIcon::Font,
         ToolbarIcon::Globe,
         ToolbarIcon::Info,
     ];
@@ -4291,6 +4742,10 @@ mod tests {
             assert!(
                 profile_contains(prof, |item| matches!(item, ToolbarItem::EditMenu)),
                 "EditMenu should be present for {ft:?}"
+            );
+            assert!(
+                profile_contains(prof, |item| matches!(item, ToolbarItem::FontPicker)),
+                "FontPicker should be present for {ft:?}"
             );
             assert!(
                 profile_contains(prof, |item| matches!(item, ToolbarItem::LanguagePicker)),
@@ -4460,6 +4915,8 @@ mod tests {
     fn headless_renders_toolbar_and_status_bar_across_all_file_types() {
         let registry = ThemeRegistry::new_with_builtins();
         let locales = LocaleRegistry::new_with_builtins();
+        let font_catalog = SystemFontCatalog::default();
+        let mut font_picker_state = FontPickerState::default();
         let palette = registry.get("one-dark").clone();
         let config = AppConfig::default();
         let ctx = egui::Context::default();
@@ -4484,6 +4941,9 @@ mod tests {
                         &config,
                         &registry,
                         &locales,
+                        &font_catalog,
+                        false,
+                        &mut font_picker_state,
                         &palette,
                         &i18n,
                         false,

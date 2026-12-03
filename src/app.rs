@@ -14,6 +14,7 @@ use crate::editor::diff::SourceDiffIndex;
 use crate::editor::code_edit::{CodeCommand, IndentStyle, detect_indent};
 use crate::editor::find::FindField;
 use crate::editor::{EditorContextAction, EditorState};
+use crate::fonts::{FontManager, apply_preview_font_to_style};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::model::{
     AppConfig, CodeLang, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
@@ -34,7 +35,7 @@ use crate::shell_integration;
 use crate::structured::StructuredPreviewCache;
 use crate::theme::{self, ThemeRegistry};
 use crate::toolbar::{
-    AboutModalAction, AboutTab, LICENSE_TEXT, ModalAction, PendingAction,
+    AboutModalAction, AboutTab, FontPickerState, LICENSE_TEXT, ModalAction, PendingAction,
     THIRD_PARTY_NOTICES_TEXT, ToastLevel, ToastNotification, ToolbarAction, UpdateToastAction,
     render_about_modal, render_dirty_modal, render_outline_panel, render_status_bar,
     render_toasts, render_top_toolbar, render_update_notes_modal, render_update_toast,
@@ -87,6 +88,9 @@ pub struct MyMdApp {
     themes: ThemeRegistry,
     locales: LocaleRegistry,
     i18n: I18n,
+    fonts: FontManager,
+    fonts_dirty: bool,
+    font_picker_state: FontPickerState,
     doc: Document,
     editor: EditorState,
     preview: PreviewCache,
@@ -186,6 +190,20 @@ impl MyMdApp {
         theme::apply_native_window_theme(cc, &active_palette);
         theme::install_windows_modifier_key_hook(cc);
 
+        let mut fonts = FontManager::new();
+        let initial_fonts = fonts.apply_to_context(&cc.egui_ctx, None, None);
+        fonts.start_scan(cc.egui_ctx.clone());
+
+        let mut editor = EditorState::new();
+        editor.set_font(initial_fonts.editor_family, initial_fonts.generation);
+        let mut preview = PreviewCache::new();
+        preview.set_fonts(
+            initial_fonts.preview_family,
+            initial_fonts.preview_bold_family,
+            initial_fonts.preview_inline_code_scale,
+            initial_fonts.generation,
+        );
+
         let doc = if let Some(path) = initial_file {
             match Document::open(path.clone()) {
                 Ok(opened) => {
@@ -219,9 +237,12 @@ impl MyMdApp {
             themes,
             locales,
             i18n,
+            fonts,
+            fonts_dirty: false,
+            font_picker_state: FontPickerState::default(),
             doc,
-            editor: EditorState::new(),
-            preview: PreviewCache::new(),
+            editor,
+            preview,
             structured_preview: StructuredPreviewCache::new(),
             mermaid_preview: StandaloneMermaidPreview::new(),
             expanded_mermaid: None,
@@ -320,11 +341,46 @@ impl MyMdApp {
         }
     }
 
+    fn sync_fonts(&mut self, ctx: &egui::Context) {
+        if self.fonts.poll_scan()
+            && (self.config.editor_font.is_some() || self.config.preview_font.is_some())
+        {
+            self.fonts_dirty = true;
+        }
+        if self.fonts_dirty {
+            self.fonts_dirty = false;
+            let applied = self.fonts.apply_to_context(
+                ctx,
+                self.config.editor_font.as_deref(),
+                self.config.preview_font.as_deref(),
+            );
+            self.editor
+                .set_font(applied.editor_family, applied.generation);
+            self.preview.set_fonts(
+                applied.preview_family,
+                applied.preview_bold_family,
+                applied.preview_inline_code_scale,
+                applied.generation,
+            );
+            self.structured_preview.invalidate_font_cache();
+            ctx.request_repaint();
+        }
+    }
+
     fn reset_document_view_state(&mut self) {
         let find = self.editor.take_find_for_new_document();
+        let applied = self.fonts.applied().clone();
         self.editor = EditorState::new();
+        self.editor
+            .set_font(applied.editor_family, applied.generation);
         self.editor.restore_find(find);
         self.preview = PreviewCache::new();
+        self.preview.set_fonts(
+            applied.preview_family,
+            applied.preview_bold_family,
+            applied.preview_inline_code_scale,
+            applied.generation,
+        );
         self.structured_preview = StructuredPreviewCache::new();
         self.mermaid_preview.reset();
         self.expanded_mermaid = None;
@@ -1358,6 +1414,47 @@ impl MyMdApp {
                 ToolbarAction::ToggleLineNumbers => {
                     self.config.show_line_numbers = !self.config.show_line_numbers;
                 }
+                ToolbarAction::SelectEditorFont(font) => {
+                    // Enforce strictly equal-width fonts for the edit area.
+                    let validated = font.and_then(|name| {
+                        self.fonts
+                            .catalog()
+                            .find_editor_font(&name)
+                            .map(|entry| entry.family.clone())
+                    });
+                    if self.config.editor_font != validated {
+                        self.config.editor_font = validated;
+                        self.fonts_dirty = true;
+                        self.persist_config_if_changed(true);
+                        ctx.request_repaint();
+                    }
+                }
+                ToolbarAction::SelectPreviewFont(font) => {
+                    let validated = font.and_then(|name| {
+                        self.fonts
+                            .catalog()
+                            .find_preview_font(&name)
+                            .map(|entry| entry.family.clone())
+                    });
+                    if self.config.preview_font != validated {
+                        self.config.preview_font = validated;
+                        self.fonts_dirty = true;
+                        self.persist_config_if_changed(true);
+                        ctx.request_repaint();
+                    }
+                }
+                ToolbarAction::ResetFonts => {
+                    if self.config.editor_font.is_some() || self.config.preview_font.is_some() {
+                        self.config.editor_font = None;
+                        self.config.preview_font = None;
+                        self.fonts_dirty = true;
+                        self.persist_config_if_changed(true);
+                        ctx.request_repaint();
+                    }
+                }
+                ToolbarAction::RefreshSystemFonts => {
+                    self.fonts.start_scan(ctx.clone());
+                }
                 ToolbarAction::SelectTheme(id) => {
                     self.config.theme_id = id;
                     self.sync_theme_visuals(ctx);
@@ -2075,28 +2172,33 @@ impl MyMdApp {
         }
 
         let preview_diff = self.current_preview_diff();
+        let preview_family = self.fonts.applied().preview_family.clone();
         if file_type != FileType::Markdown {
             let structured_actions = if file_type.supports_preview() {
                 let mode = self.active_structured_mode(file_type);
-                Frame::new()
-                    .inner_margin(Margin::symmetric(14, 12))
-                    .show(ui, |ui| {
-                        self.structured_preview.render(
-                            ui,
-                            &self.doc.content,
-                            self.doc.revision,
-                            file_type,
-                            mode,
-                            self.config.view_mode,
-                            self.csv_delimiter,
-                            self.csv_has_header,
-                            preview_diff.as_deref(),
-                            &self.active_palette,
-                            zoom,
-                            &self.i18n,
-                        )
-                    })
-                    .inner
+                ui.scope(|ui| {
+                    apply_preview_font_to_style(ui.style_mut(), &preview_family);
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            self.structured_preview.render(
+                                ui,
+                                &self.doc.content,
+                                self.doc.revision,
+                                file_type,
+                                mode,
+                                self.config.view_mode,
+                                self.csv_delimiter,
+                                self.csv_has_header,
+                                preview_diff.as_deref(),
+                                &self.active_palette,
+                                zoom,
+                                &self.i18n,
+                            )
+                        })
+                        .inner
+                })
+                .inner
             } else {
                 Vec::new()
             };
@@ -2136,6 +2238,7 @@ impl MyMdApp {
         };
 
         let pane_scope = ui.scope(|ui| {
+            apply_preview_font_to_style(ui.style_mut(), &preview_family);
             let scroll_output = scroll_area.show(ui, |ui| {
                 Frame::new()
                     .inner_margin(Margin::symmetric(24, 18))
@@ -2200,6 +2303,7 @@ impl eframe::App for MyMdApp {
             self.editor.clear_undo_history(&ctx);
         }
 
+        self.sync_fonts(&ctx);
         self.sync_preview_selection(&ctx);
         self.sync_theme_visuals(&ctx);
         self.handle_close_guard(&ctx);
@@ -2237,6 +2341,9 @@ impl eframe::App for MyMdApp {
                     &self.config,
                     &self.themes,
                     &self.locales,
+                    self.fonts.catalog(),
+                    self.fonts.is_scanning(),
+                    &mut self.font_picker_state,
                     &self.active_palette,
                     &self.i18n,
                     self.doc.is_dirty(),

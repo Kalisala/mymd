@@ -64,6 +64,8 @@ lines_tooltip = "Afficher/masquer les numéros de ligne"
 switch_to_light = "Passer au thème clair"
 switch_to_dark = "Passer au thème sombre"
 language_tooltip = "Changer la langue de l'interface"
+fonts = "Polices"
+fonts_tooltip = "Polices — Éditeur : {editor} | Aperçu : {preview}"
 
 [file_menu]
 new = "Nouveau"
@@ -181,6 +183,23 @@ light_themes = "Thèmes clairs"
 active = "Actif"
 import_json = "Importer un thème JSON…"
 export_json = "Exporter le thème JSON…"
+
+[fonts]
+section_editor = "Éditeur"
+section_preview = "Aperçu"
+editor_hint = "Polices à chasse fixe uniquement"
+preview_hint = "Toutes les polices système"
+filter_hint = "Filtrer les polices…"
+default_editor = "Par défaut (Hack)"
+default_preview = "Par défaut (Ubuntu Light)"
+default_short = "Par défaut"
+active = "Active"
+mono_badge = "Mono"
+count = "{count} polices"
+scanning = "Analyse des polices système…"
+no_matches = "Aucune police correspondante"
+reset_defaults = "Réinitialiser par défaut"
+refresh = "Actualiser les polices"
 
 [language]
 section_header = "Langues"

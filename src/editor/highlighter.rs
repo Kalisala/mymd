@@ -1,6 +1,6 @@
 use egui::epaint::text::VariationCoords;
 use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
-use egui::{Color32, FontId, Stroke};
+use egui::{Color32, FontFamily, FontId, Stroke};
 
 use crate::model::{CsvDelimiter, FileType, ThemePalette, ZoomState};
 use crate::preview::code_lexer::{CodeState, CodeTokenKind, LangKind, scan_code_line};
@@ -248,7 +248,7 @@ pub struct HighlightStats {
 /// `CsvLineState`, `JsonLineState`, `CodeState`). When text changes, computes the minimal changed line
 /// range via byte prefix/suffix diffing, re-lexes only the affected lines, and propagates
 /// cross-line lexer state forward until convergence.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct IncrementalHighlighter {
     text: String,
     file_type: FileType,
@@ -257,6 +257,7 @@ pub struct IncrementalHighlighter {
     csv_has_header: bool,
     theme_id: String,
     zoom_percent: u32,
+    font_family: FontFamily,
     styles: StyleTable,
     lang_ids: LangStyleIds,
     lines: Vec<CachedLine>,
@@ -265,9 +266,37 @@ pub struct IncrementalHighlighter {
     initialized: bool,
 }
 
+impl Default for IncrementalHighlighter {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            file_type: FileType::default(),
+            csv_delimiter: CsvDelimiter::default(),
+            resolved_csv_delim: b',',
+            csv_has_header: false,
+            theme_id: String::new(),
+            zoom_percent: 0,
+            font_family: FontFamily::Monospace,
+            styles: StyleTable::default(),
+            lang_ids: LangStyleIds::default(),
+            lines: Vec::new(),
+            total_spans: 0,
+            last_stats: HighlightStats::default(),
+            initialized: false,
+        }
+    }
+}
+
 impl IncrementalHighlighter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_font_family(&mut self, font_family: FontFamily) {
+        if self.font_family != font_family {
+            self.font_family = font_family;
+            self.initialized = false;
+        }
     }
 
     pub fn last_stats(&self) -> HighlightStats {
@@ -382,7 +411,13 @@ impl IncrementalHighlighter {
         self.theme_id.push_str(&palette.id);
         self.zoom_percent = zoom.percent();
         self.styles.clear();
-        self.lang_ids = init_lang_styles(&mut self.styles, file_type, palette, zoom);
+        self.lang_ids = init_lang_styles(
+            &mut self.styles,
+            file_type,
+            palette,
+            zoom,
+            &self.font_family,
+        );
         self.initialized = true;
     }
 
@@ -645,11 +680,12 @@ fn init_mermaid_styles(
     table: &mut StyleTable,
     palette: &ThemePalette,
     base_size: f32,
+    font_family: &FontFamily,
     background: Color32,
     expand_bg: f32,
 ) -> MermaidStyleIds {
     let mk = |color: Color32, bold: bool, italics: bool| TextFormat {
-        font_id: FontId::monospace(base_size),
+        font_id: FontId::new(base_size, font_family.clone()),
         color,
         background,
         expand_bg,
@@ -676,35 +712,36 @@ fn init_lang_styles(
     file_type: FileType,
     palette: &ThemePalette,
     zoom: ZoomState,
+    font_family: &FontFamily,
 ) -> LangStyleIds {
     let base_size = base_font_size(zoom);
-    let base_fmt = base_text_format(palette, base_size);
+    let base_fmt = base_text_format(palette, base_size, font_family);
     let base = table.intern(base_fmt);
 
     match file_type {
         FileType::PlainText => LangStyleIds::PlainText { base },
         FileType::Markdown => {
-            let punct = table.intern(punctuation_format(palette, base_size));
+            let punct = table.intern(punctuation_format(palette, base_size, font_family));
             let code_fence = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.code_fence.to_color32(),
                 ..Default::default()
             });
             let code_block = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.inline_code_fg.to_color32(),
                 background: subtle_code_bg(palette),
                 expand_bg: 1.0,
                 ..Default::default()
             });
             let blockquote = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.blockquote.to_color32(),
                 italics: true,
                 ..Default::default()
             });
             let list_marker = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.list_marker.to_color32(),
                 ..Default::default()
             });
@@ -718,13 +755,13 @@ fn init_lang_styles(
             let mut heading_text = [0u16; 4];
             for i in 0..4 {
                 heading_hash[i] = table.intern(TextFormat {
-                    font_id: FontId::monospace(heading_sizes[i]),
+                    font_id: FontId::new(heading_sizes[i], font_family.clone()),
                     color: palette.editor.punctuation.to_color32(),
                     coords: bold_coords(),
                     ..Default::default()
                 });
                 heading_text[i] = table.intern(TextFormat {
-                    font_id: FontId::monospace(heading_sizes[i]),
+                    font_id: FontId::new(heading_sizes[i], font_family.clone()),
                     color: palette.editor.heading.to_color32(),
                     coords: bold_coords(),
                     ..Default::default()
@@ -734,6 +771,7 @@ fn init_lang_styles(
                 table,
                 palette,
                 base_size,
+                font_family,
                 subtle_code_bg(palette),
                 1.0,
             );
@@ -752,7 +790,7 @@ fn init_lang_styles(
         FileType::Code(lang) => {
             let mut mk = |color: Color32, bold: bool, italics: bool| {
                 table.intern(TextFormat {
-                    font_id: FontId::monospace(base_size),
+                    font_id: FontId::new(base_size, font_family.clone()),
                     color,
                     italics,
                     coords: if bold { bold_coords() } else { Default::default() },
@@ -776,46 +814,47 @@ fn init_lang_styles(
             table,
             palette,
             base_size,
+            font_family,
             Color32::TRANSPARENT,
             0.0,
         )),
         FileType::Json => {
-            let punct = table.intern(punctuation_format(palette, base_size));
+            let punct = table.intern(punctuation_format(palette, base_size, font_family));
             let key = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.heading.to_color32(),
                 coords: bold_coords(),
                 ..Default::default()
             });
             let str_val = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.inline_code_fg.to_color32(),
                 ..Default::default()
             });
             let escape = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.code_fence.to_color32(),
                 ..Default::default()
             });
             let num = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.list_marker.to_color32(),
                 ..Default::default()
             });
             let bool_val = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.italic.to_color32(),
                 italics: false,
                 ..Default::default()
             });
             let null_val = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.bold.to_color32(),
                 ..Default::default()
             });
             let danger_color = palette.ui.danger.to_color32();
             let error = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: danger_color,
                 underline: Stroke::new(1.0, danger_color),
                 ..Default::default()
@@ -833,36 +872,36 @@ fn init_lang_styles(
             })
         }
         FileType::Xml => {
-            let punct = table.intern(punctuation_format(palette, base_size));
+            let punct = table.intern(punctuation_format(palette, base_size, font_family));
             let comment = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.blockquote.to_color32(),
                 italics: true,
                 ..Default::default()
             });
             let code_fence = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.code_fence.to_color32(),
                 ..Default::default()
             });
             let pi = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.italic.to_color32(),
                 ..Default::default()
             });
             let tag_name = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.heading.to_color32(),
                 coords: bold_coords(),
                 ..Default::default()
             });
             let attr_name = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.bold.to_color32(),
                 ..Default::default()
             });
             let attr_val = table.intern(TextFormat {
-                font_id: FontId::monospace(base_size),
+                font_id: FontId::new(base_size, font_family.clone()),
                 color: palette.editor.inline_code_fg.to_color32(),
                 ..Default::default()
             });
@@ -878,12 +917,14 @@ fn init_lang_styles(
             })
         }
         FileType::Csv => {
-            let punct = table.intern(punctuation_format(palette, base_size));
+            let punct = table.intern(punctuation_format(palette, base_size, font_family));
             let mut body_cols = [0u16; 6];
             let mut header_cols = [0u16; 6];
             for col in 0..6 {
-                body_cols[col] = table.intern(csv_cell_format(palette, base_size, col, false));
-                header_cols[col] = table.intern(csv_cell_format(palette, base_size, col, true));
+                body_cols[col] =
+                    table.intern(csv_cell_format(palette, base_size, font_family, col, false));
+                header_cols[col] =
+                    table.intern(csv_cell_format(palette, base_size, font_family, col, true));
             }
             LangStyleIds::Csv(CsvStyleIds {
                 base,
@@ -999,17 +1040,17 @@ fn new_layout_job(wrap_width: f32) -> LayoutJob {
     job
 }
 
-fn base_text_format(palette: &ThemePalette, font_size: f32) -> TextFormat {
+fn base_text_format(palette: &ThemePalette, font_size: f32, font_family: &FontFamily) -> TextFormat {
     TextFormat {
-        font_id: FontId::monospace(font_size),
+        font_id: FontId::new(font_size, font_family.clone()),
         color: palette.editor.text.to_color32(),
         ..Default::default()
     }
 }
 
-fn punctuation_format(palette: &ThemePalette, font_size: f32) -> TextFormat {
+fn punctuation_format(palette: &ThemePalette, font_size: f32, font_family: &FontFamily) -> TextFormat {
     TextFormat {
-        font_id: FontId::monospace(font_size),
+        font_id: FontId::new(font_size, font_family.clone()),
         color: palette.editor.punctuation.to_color32(),
         ..Default::default()
     }
@@ -1356,17 +1397,17 @@ fn highlight_inline(
                 if plain_start < pos {
                     emitter.push_id(pos - plain_start, base_fmt_id);
                 }
-                let font_size = emitter.table.get(base_fmt_id).font_id.size;
+                let base_font_id = emitter.table.get(base_fmt_id).font_id.clone();
                 let code_bg = palette.editor.inline_code_bg.to_color32();
                 let code_delim_id = emitter.table.intern(TextFormat {
-                    font_id: FontId::monospace(font_size),
+                    font_id: base_font_id.clone(),
                     color: palette.editor.punctuation.to_color32(),
                     background: code_bg,
                     expand_bg: 1.0,
                     ..Default::default()
                 });
                 let code_fg_id = emitter.table.intern(TextFormat {
-                    font_id: FontId::monospace(font_size),
+                    font_id: base_font_id,
                     color: palette.editor.inline_code_fg.to_color32(),
                     background: code_bg,
                     expand_bg: 1.0,
@@ -2222,11 +2263,12 @@ fn csv_column_color(palette: &ThemePalette, col_idx: usize) -> Color32 {
 fn csv_cell_format(
     palette: &ThemePalette,
     base_size: f32,
+    font_family: &FontFamily,
     col_idx: usize,
     is_header: bool,
 ) -> TextFormat {
     let mut fmt = TextFormat {
-        font_id: FontId::monospace(base_size),
+        font_id: FontId::new(base_size, font_family.clone()),
         color: csv_column_color(palette, col_idx),
         ..Default::default()
     };
@@ -3123,6 +3165,40 @@ Trailing line without newline";
             assert_jobs_equivalent(step, &inc, &full);
             if idx == 2 || idx == 3 {
                 assert_eq!(csv_hl.last_stats().relexed_lines, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_highlighter_propagates_custom_editor_font_family() {
+        let palette = test_helpers::dummy_palette();
+        let zoom = ZoomState::default();
+        let custom_family = crate::fonts::editor_font_family();
+
+        let mut hl = IncrementalHighlighter::new();
+        hl.set_font_family(custom_family.clone());
+
+        for (ft, sample) in [
+            (FileType::Markdown, "# Title\nSome **bold** and `code` text.\n"),
+            (FileType::Json, "{\"key\": 42, \"ok\": true}\n"),
+            (FileType::Code(crate::model::CodeLang::Rust), "fn main() { let x = 1; }\n"),
+            (FileType::PlainText, "plain text line\n"),
+        ] {
+            let job = hl.build_layout_job(
+                sample,
+                ft,
+                CsvDelimiter::Auto,
+                true,
+                800.0,
+                &palette,
+                zoom,
+            );
+            assert!(!job.sections.is_empty(), "expected sections for {ft:?}");
+            for section in &job.sections {
+                assert_eq!(
+                    section.format.font_id.family, custom_family,
+                    "all editor sections for {ft:?} must use the configured editor font family"
+                );
             }
         }
     }

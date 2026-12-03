@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use egui::text::LayoutJob;
-use egui::Button;
+use egui::{Button, FontFamily};
 
 use crate::editor::diff::SourceDiffIndex;
 use crate::i18n::I18n;
@@ -105,11 +105,43 @@ pub struct PreviewCache {
     last_hovered_target: PreviewContextTarget,
     context_target: PreviewContextTarget,
     context_selected_text: Option<String>,
+    preview_font_family: FontFamily,
+    preview_bold_font_family: FontFamily,
+    preview_inline_code_scale: f32,
+    font_generation: u64,
 }
 
 impl PreviewCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            preview_inline_code_scale: crate::fonts::DEFAULT_INLINE_CODE_SCALE,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_fonts(
+        &mut self,
+        regular: FontFamily,
+        bold: FontFamily,
+        inline_code_scale: f32,
+        generation: u64,
+    ) {
+        if self.preview_font_family != regular
+            || self.preview_bold_font_family != bold
+            || (self.preview_inline_code_scale - inline_code_scale).abs() > 1e-4
+            || self.font_generation != generation
+        {
+            self.preview_font_family = regular;
+            self.preview_bold_font_family = bold;
+            self.preview_inline_code_scale = inline_code_scale;
+            self.font_generation = generation;
+            self.layout_key = None;
+            self.table_metrics_key = None;
+            self.block_heights.clear();
+            self.block_y_offsets.clear();
+            self.block_jobs.clear();
+            self.table_base_metrics.clear();
+        }
     }
 
     pub fn ensure_parsed(&mut self, markdown: &str, revision: u64) {
@@ -252,11 +284,20 @@ impl PreviewCache {
         let mut actions = Vec::new();
         let mut hovered_target = PreviewContextTarget::General;
 
+        let inline_code_scale = if self.preview_inline_code_scale > 0.0 {
+            self.preview_inline_code_scale
+        } else {
+            crate::fonts::DEFAULT_INLINE_CODE_SCALE
+        };
+
         let mut ctx = RenderContext {
             base_dir,
             palette,
             i18n,
             zoom,
+            preview_font_family: &self.preview_font_family,
+            preview_bold_font_family: &self.preview_bold_font_family,
+            inline_code_scale,
             syntax: &mut self.syntax,
             mermaid: &mut self.mermaid,
             heading_offsets: &mut self.heading_offsets,

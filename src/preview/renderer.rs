@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use egui::epaint::text::VariationCoords;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Sense, Stroke, Vec2};
 
@@ -263,6 +264,9 @@ pub(crate) struct RenderContext<'a> {
     pub palette: &'a ThemePalette,
     pub i18n: &'a I18n,
     pub zoom: ZoomState,
+    pub preview_font_family: &'a FontFamily,
+    pub preview_bold_font_family: &'a FontFamily,
+    pub inline_code_scale: f32,
     pub syntax: &'a mut SyntaxHighlighter,
     pub mermaid: &'a mut MermaidRenderCache,
     pub heading_offsets: &'a mut HashMap<String, f32>,
@@ -1820,7 +1824,9 @@ fn render_footnote_ref(
     let has_def = def.is_some();
 
     let base_font_size = style.font_size.round().max(8.0);
-    let normal_line_h = ui.fonts_mut(|f| f.row_height(&FontId::proportional(base_font_size)));
+    let normal_line_h = ui.fonts_mut(|f| {
+        f.row_height(&FontId::new(base_font_size, ctx.preview_font_family.clone()))
+    });
     let sup_font_size = (style.font_size * 0.72).round().max(8.0);
 
     let link_color = if has_def {
@@ -1835,7 +1841,7 @@ fn render_footnote_ref(
 
     let display = format!("[{label}]");
     let sup_fmt = TextFormat {
-        font_id: FontId::proportional(sup_font_size),
+        font_id: FontId::new(sup_font_size, ctx.preview_font_family.clone()),
         color: link_color,
         extra_letter_spacing: 0.15,
         ..Default::default()
@@ -2362,13 +2368,38 @@ fn text_format_for_style(
     is_link: bool,
     ctx: &RenderContext<'_>,
 ) -> TextFormat {
-    text_format_for_palette(style, is_link, ctx.palette)
+    text_format_for_fonts(
+        style,
+        is_link,
+        ctx.palette,
+        ctx.preview_font_family,
+        ctx.preview_bold_font_family,
+        ctx.inline_code_scale,
+    )
 }
 
 fn text_format_for_palette(
     style: InlineStyle,
     is_link: bool,
     palette: &ThemePalette,
+) -> TextFormat {
+    text_format_for_fonts(
+        style,
+        is_link,
+        palette,
+        &FontFamily::Proportional,
+        &FontFamily::Proportional,
+        crate::fonts::DEFAULT_INLINE_CODE_SCALE,
+    )
+}
+
+fn text_format_for_fonts(
+    style: InlineStyle,
+    is_link: bool,
+    palette: &ThemePalette,
+    regular_family: &FontFamily,
+    bold_family: &FontFamily,
+    inline_code_scale: f32,
 ) -> TextFormat {
     let mut color = if is_link {
         palette.preview.link.to_color32()
@@ -2385,9 +2416,14 @@ fn text_format_for_palette(
     }
 
     let font_id = if style.code {
-        FontId::new((style.font_size * 0.92).round().max(8.0), FontFamily::Monospace)
+        FontId::new(
+            (style.font_size * inline_code_scale).round().max(8.0),
+            FontFamily::Monospace,
+        )
+    } else if style.bold {
+        FontId::new(style.font_size.round().max(8.0), bold_family.clone())
     } else {
-        FontId::new(style.font_size.round().max(8.0), FontFamily::Proportional)
+        FontId::new(style.font_size.round().max(8.0), regular_family.clone())
     };
 
     let background = if style.code {
@@ -2408,6 +2444,12 @@ fn text_format_for_palette(
         Stroke::NONE
     };
 
+    let coords = if style.bold && !style.code && *bold_family != FontFamily::Proportional {
+        VariationCoords::new([(b"wght", 700.0)])
+    } else {
+        VariationCoords::default()
+    };
+
     TextFormat {
         font_id,
         color,
@@ -2416,6 +2458,7 @@ fn text_format_for_palette(
         underline,
         strikethrough,
         extra_letter_spacing: if style.bold && !style.code { 0.15 } else { 0.0 },
+        coords,
         ..Default::default()
     }
 }
@@ -2942,6 +2985,9 @@ Markdown was created in 2004[^1].
                     palette,
                     i18n: &i18n,
                     zoom: ZoomState::default(),
+                    preview_font_family: &egui::FontFamily::Proportional,
+                    preview_bold_font_family: &egui::FontFamily::Proportional,
+                    inline_code_scale: crate::fonts::DEFAULT_INLINE_CODE_SCALE,
                     syntax: &mut syntax,
                     mermaid: &mut mermaid,
                     heading_offsets: &mut heading_offsets,
@@ -3034,5 +3080,48 @@ Markdown was created in 2004[^1].
             all_actions.is_empty(),
             "clicking undefined footnote should not emit jump action, got: {all_actions:?}"
         );
+    }
+
+    #[test]
+    fn preview_font_families_apply_to_prose_and_bold_while_preserving_monospace_code() {
+        use super::{InlineStyle, text_format_for_fonts};
+        use egui::FontFamily;
+
+        let reg = crate::theme::ThemeRegistry::new_with_builtins();
+        let palette = reg.get("one-dark");
+        let regular = crate::fonts::preview_font_family();
+        let bold = crate::fonts::preview_bold_font_family();
+
+        let base = InlineStyle {
+            font_size: 16.0,
+            color: palette.preview.text.to_color32(),
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            code: false,
+        };
+        let prose_fmt = text_format_for_fonts(base, false, palette, &regular, &bold, 0.72);
+        assert_eq!(prose_fmt.font_id.family, regular);
+
+        let bold_fmt = text_format_for_fonts(
+            InlineStyle { bold: true, ..base },
+            false,
+            palette,
+            &regular,
+            &bold,
+            0.72,
+        );
+        assert_eq!(bold_fmt.font_id.family, bold);
+
+        let code_fmt = text_format_for_fonts(
+            InlineStyle { code: true, ..base },
+            false,
+            palette,
+            &regular,
+            &bold,
+            0.72,
+        );
+        assert_eq!(code_fmt.font_id.family, FontFamily::Monospace);
+        assert_eq!(code_fmt.font_id.size, (16.0f32 * 0.72).round());
     }
 }

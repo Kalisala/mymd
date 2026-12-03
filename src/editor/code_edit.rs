@@ -8,7 +8,7 @@ use egui::{Area, Event, Frame, Id, Key, Margin, Modifiers, Order, RichText, Text
 
 use super::EditorState;
 use super::multi_select::{MultiSelection, SelectionSpan};
-use super::rect_select::resolve_row_spans;
+use super::rect_select::{GridPos, RectSelection, grid_to_char_index, resolve_row_spans};
 use super::undo::{EditKind, TextPatch};
 use crate::i18n::I18n;
 use crate::model::{CodeLang, EditAction, FileType, ThemePalette, byte_to_char, char_to_byte};
@@ -825,9 +825,9 @@ impl EditorState {
 
         let char_span = |text: &str, s: Span| (byte_to_char(text, s.0), byte_to_char(text, s.1));
         let before = char_span(text, spans[primary]);
-        let was_rect = self.rect_selection.take().is_some();
+        let prev_rect = self.rect_selection.take();
         self.rect_drag_active = false;
-        let multi = self.multi_selection.is_some() && !was_rect;
+        let multi = self.multi_selection.is_some() && prev_rect.is_none();
         self.clear_multi_selection();
 
         let patches = apply_edits(text, &plan.edits);
@@ -836,29 +836,113 @@ impl EditorState {
         self.undo_stack
             .push_patches(patches, before, after, EditKind::Discrete, now);
 
+        let preserved_rect = prev_rect.and_then(|rect| {
+            let shifted = match cmd {
+                CodeCommand::Indent => {
+                    let delta = plan.edits.first().map_or(0, |e| e.new.chars().count());
+                    RectSelection::new(
+                        GridPos {
+                            row: rect.anchor.row,
+                            col: rect.anchor.col.saturating_add(delta),
+                        },
+                        GridPos {
+                            row: rect.head.row,
+                            col: rect.head.col.saturating_add(delta),
+                        },
+                    )
+                }
+                CodeCommand::Outdent => {
+                    let delta = plan
+                        .edits
+                        .iter()
+                        .map(|e| e.end.saturating_sub(e.start))
+                        .min()
+                        .unwrap_or(0);
+                    RectSelection::new(
+                        GridPos {
+                            row: rect.anchor.row,
+                            col: rect.anchor.col.saturating_sub(delta),
+                        },
+                        GridPos {
+                            row: rect.head.row,
+                            col: rect.head.col.saturating_sub(delta),
+                        },
+                    )
+                }
+                CodeCommand::MoveUp if rect.anchor.row > 0 && rect.head.row > 0 => {
+                    RectSelection::new(
+                        GridPos {
+                            row: rect.anchor.row - 1,
+                            col: rect.anchor.col,
+                        },
+                        GridPos {
+                            row: rect.head.row - 1,
+                            col: rect.head.col,
+                        },
+                    )
+                }
+                CodeCommand::MoveDown => RectSelection::new(
+                    GridPos {
+                        row: rect.anchor.row + 1,
+                        col: rect.anchor.col,
+                    },
+                    GridPos {
+                        row: rect.head.row + 1,
+                        col: rect.head.col,
+                    },
+                ),
+                CodeCommand::Duplicate => {
+                    let (r0, r1) = rect.row_range();
+                    let row_span = r1 - r0 + 1;
+                    RectSelection::new(
+                        GridPos {
+                            row: rect.anchor.row + row_span,
+                            col: rect.anchor.col,
+                        },
+                        GridPos {
+                            row: rect.head.row + row_span,
+                            col: rect.head.col,
+                        },
+                    )
+                }
+                _ => return None,
+            };
+            shifted.is_meaningful().then_some(shifted)
+        });
+
         let (anchor, head) = after;
         self.cursor_char = head;
         self.selection_range = None;
-        if multi {
-            let selections = plan
-                .spans
-                .iter()
-                .map(|&s| {
-                    let (a, h) = char_span(text, s);
-                    SelectionSpan::new(a, h)
-                })
-                .collect();
-            let max_chars = text.chars().count();
-            let selection = MultiSelection::from_spans(selections, primary, max_chars);
-            if selection.is_multi() {
-                self.multi_selection = Some(selection);
-            }
-        }
-        if self.multi_selection.is_some() {
-            self.pending_cursor = Some((head, head));
+        if let Some(rect) = preserved_rect {
+            let rect_head = grid_to_char_index(text, None, rect.head);
+            self.rect_selection = Some(rect);
+            self.cursor_char = rect_head;
+            self.pending_cursor = Some((rect_head, rect_head));
+            self.caret_blink_time = now;
         } else {
-            self.pending_cursor = Some((anchor, head));
-            self.selection_range = (anchor != head).then(|| (anchor.min(head), anchor.max(head)));
+            if multi {
+                let selections = plan
+                    .spans
+                    .iter()
+                    .map(|&s| {
+                        let (a, h) = char_span(text, s);
+                        SelectionSpan::new(a, h)
+                    })
+                    .collect();
+                let max_chars = text.chars().count();
+                let selection = MultiSelection::from_spans(selections, primary, max_chars);
+                if selection.is_multi() {
+                    self.multi_selection = Some(selection);
+                }
+            }
+            if self.multi_selection.is_some() {
+                self.pending_cursor = Some((head, head));
+                self.caret_blink_time = now;
+            } else {
+                self.pending_cursor = Some((anchor, head));
+                self.selection_range =
+                    (anchor != head).then(|| (anchor.min(head), anchor.max(head)));
+            }
         }
         self.popup_open = false;
         self.code_input.reveal_caret = true;
