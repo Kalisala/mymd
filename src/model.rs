@@ -307,6 +307,14 @@ impl ZoomState {
     }
 }
 
+/// Which view the left sidebar shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SidePanelTab {
+    #[default]
+    Files,
+    Outline,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ViewMode {
     EditorOnly,
@@ -940,6 +948,7 @@ pub struct AppConfig {
     pub view_mode: ViewMode,
     pub scroll_sync: bool,
     pub show_outline: bool,
+    pub side_panel_tab: SidePanelTab,
     pub show_line_numbers: bool,
     pub split_ratio: f32,
     pub recent_files: Vec<PathBuf>,
@@ -962,6 +971,7 @@ impl Default for AppConfig {
             view_mode: ViewMode::Split,
             scroll_sync: true,
             show_outline: false,
+            side_panel_tab: SidePanelTab::Files,
             show_line_numbers: true,
             split_ratio: 0.5,
             recent_files: Vec::new(),

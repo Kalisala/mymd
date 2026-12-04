@@ -283,6 +283,15 @@ impl Document {
         self.content.len() != self.saved_len || self.content_hash != self.saved_hash
     }
 
+    /// The file was removed from disk: keep the text and its file type, drop the path, and mark
+    /// it unsaved so closing asks before the text is lost.
+    pub fn detach_from_disk(&mut self) {
+        let file_type = self.file_type();
+        self.path = None;
+        self.file_type_override = Some(file_type);
+        self.saved_len = usize::MAX;
+    }
+
     pub fn display_title(&self) -> String {
         self.path
             .as_ref()

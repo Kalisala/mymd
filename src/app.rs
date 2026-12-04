@@ -14,11 +14,13 @@ use crate::editor::diff::SourceDiffIndex;
 use crate::editor::code_edit::{CodeCommand, IndentStyle, detect_indent};
 use crate::editor::find::FindField;
 use crate::editor::{EditorContextAction, EditorState};
+use crate::file_tree::{FileTree, FileTreeAction, render_file_tree, render_file_tree_header};
 use crate::fonts::{FontManager, apply_preview_font_to_style};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::model::{
     AppConfig, CodeLang, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
-    FormatAction, PendingUpdateRecord, PreviewAction, StructuredPreviewAction, StructuredViewMode,
+    FormatAction, PendingUpdateRecord, PreviewAction, SidePanelTab, StructuredPreviewAction,
+    StructuredViewMode,
     ThemePalette, ViewMode, ZoomState,
 };
 use crate::preview::mermaid::{
@@ -135,6 +137,7 @@ pub struct MyMdApp {
     pending_clear_undo: bool,
     updater: UpdaterController,
     pending_pdf_export: Option<std::sync::mpsc::Receiver<Result<(String, usize), String>>>,
+    file_tree: FileTree,
 }
 
 impl MyMdApp {
@@ -284,6 +287,7 @@ impl MyMdApp {
             pending_clear_undo: false,
             updater,
             pending_pdf_export: None,
+            file_tree: FileTree::new(),
         }
     }
 
@@ -1275,6 +1279,59 @@ impl MyMdApp {
             }
             UpdateToastAction::Dismiss => {
                 self.updater.dismiss_update_toast();
+            }
+        }
+    }
+
+    fn handle_file_tree_actions(&mut self, ctx: &egui::Context, actions: Vec<FileTreeAction>) {
+        for action in actions {
+            match action {
+                FileTreeAction::Open(path) => self.request_open_file(path),
+                FileTreeAction::Renamed { old, new } => {
+                    let rebase = |p: &Path| crate::file_tree::ops::rebase_path(p, &old, &new);
+                    if let Some(moved) = self.doc.path.as_deref().and_then(rebase) {
+                        let type_before = self.doc.file_type();
+                        self.doc.path = Some(moved);
+                        if self.doc.file_type() != type_before {
+                            // A new extension means a new language or preview; start fresh views.
+                            self.preview = PreviewCache::new();
+                            self.structured_preview = StructuredPreviewCache::new();
+                            self.mermaid_preview.reset();
+                        }
+                    }
+                    for recent in &mut self.config.recent_files {
+                        if let Some(moved) = rebase(recent) {
+                            *recent = moved;
+                        }
+                    }
+                }
+                FileTreeAction::Deleted(path) => {
+                    let was_open = self.doc.path.as_deref().is_some_and(|p| p.starts_with(&path));
+                    if was_open {
+                        self.doc.detach_from_disk();
+                    }
+                    self.config.recent_files.retain(|p| !p.starts_with(&path));
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let key = if was_open {
+                        "file_tree.deleted_open"
+                    } else {
+                        "file_tree.deleted"
+                    };
+                    let msg = self.i18n.tf(key, &[("name", &name)]);
+                    self.push_toast(msg, ToastLevel::Info);
+                }
+                FileTreeAction::CopyPath(path) => {
+                    ctx.copy_text(path.display().to_string());
+                    let msg = self.i18n.t("file_tree.copied_path").to_owned();
+                    self.push_toast(msg, ToastLevel::Info);
+                }
+                FileTreeAction::Toast { message, error } => {
+                    let level = if error { ToastLevel::Error } else { ToastLevel::Info };
+                    self.push_toast(message, level);
+                }
             }
         }
     }
@@ -2391,13 +2448,21 @@ impl eframe::App for MyMdApp {
                 ));
             });
 
-        // 3. Left Collapsible Outline Panel (Markdown only)
-        if file_type.supports_outline() && self.config.show_outline {
+        // 3. Left sidebar: Files and Outline tabs.
+        let files_visible =
+            self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Files;
+        self.file_tree.set_active(&ctx, files_visible);
+        if files_visible {
+            self.file_tree.follow_document(&ctx, self.doc.path.as_deref());
+            self.file_tree.poll(&ctx);
+        }
+        let mut tree_actions = Vec::new();
+        if self.config.show_outline {
             egui::Panel::left("mymd_outline_panel")
                 .resizable(true)
-                .default_size(220.0)
-                .min_size(140.0)
-                .max_size(400.0)
+                .default_size(240.0)
+                .min_size(160.0)
+                .max_size(480.0)
                 .frame(
                     Frame::new()
                         .fill(self.active_palette.ui.bg_panel.to_color32())
@@ -2405,16 +2470,62 @@ impl eframe::App for MyMdApp {
                 )
                 .show_separator_line(true)
                 .show(ui, |ui| {
-                    if let Some(act) = render_outline_panel(
-                        ui,
-                        &self.doc.headings,
-                        &self.active_palette,
-                        &self.i18n,
-                    ) {
-                        toolbar_actions.push(act);
+                    let palette = &self.active_palette;
+                    ui.horizontal(|ui| {
+                        for (tab, key) in [
+                            (SidePanelTab::Files, "file_tree.title"),
+                            (SidePanelTab::Outline, "outline.title"),
+                        ] {
+                            let active = self.config.side_panel_tab == tab;
+                            let color = if active {
+                                palette.ui.text_primary
+                            } else {
+                                palette.ui.text_muted
+                            };
+                            let label = egui::RichText::new(self.i18n.t(key))
+                                .size(11.5)
+                                .strong()
+                                .color(color.to_color32());
+                            if ui.selectable_label(active, label).clicked() {
+                                self.config.side_panel_tab = tab;
+                            }
+                        }
+                        if self.config.side_panel_tab == SidePanelTab::Files {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                render_file_tree_header(ui, &mut self.file_tree, palette, &self.i18n);
+                            });
+                        }
+                    });
+                    ui.separator();
+                    match self.config.side_panel_tab {
+                        SidePanelTab::Files => {
+                            tree_actions =
+                                render_file_tree(ui, &mut self.file_tree, palette, &self.i18n);
+                        }
+                        SidePanelTab::Outline if file_type.supports_outline() => {
+                            if let Some(act) = render_outline_panel(
+                                ui,
+                                &self.doc.headings,
+                                palette,
+                                &self.i18n,
+                            ) {
+                                toolbar_actions.push(act);
+                            }
+                        }
+                        SidePanelTab::Outline => {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(self.i18n.t("outline.unsupported"))
+                                    .italics()
+                                    .size(12.5)
+                                    .color(palette.ui.text_muted.to_color32()),
+                            );
+                        }
                     }
                 });
         }
+        self.handle_file_tree_actions(&ctx, tree_actions);
 
         // Apply toolbar/outline/status actions before rendering central panes.
         self.handle_toolbar_actions(&ctx, toolbar_actions);
