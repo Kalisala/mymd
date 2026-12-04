@@ -21,6 +21,8 @@ pub(super) enum TreeIcon {
     Collapse,
     ChevronRight,
     ChevronDown,
+    Search,
+    Clear,
 }
 
 impl TreeIcon {
@@ -36,6 +38,8 @@ impl TreeIcon {
             Self::Collapse => include_str!("../../assets/icons/tree-collapse.svg"),
             Self::ChevronRight => include_str!("../../assets/icons/tree-chevron-right.svg"),
             Self::ChevronDown => include_str!("../../assets/icons/tree-chevron-down.svg"),
+            Self::Search => include_str!("../../assets/icons/find-search.svg"),
+            Self::Clear => include_str!("../../assets/icons/find-close.svg"),
         }
     }
 }

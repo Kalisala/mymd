@@ -1,17 +1,17 @@
 //! Drawing and interaction for the Files view of the sidebar.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use egui::text::{CCursor, CCursorRange, LayoutJob, TextWrapping};
+use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Align, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Modal, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, Ui, WidgetInfo,
-    accesskit::Role, vec2,
+    Align, Button, Color32, CornerRadius, FontId, Frame, Galley, Id, Key, Margin, Modal, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, accesskit::Role, vec2,
 };
 
 use super::icons::{TreeIcon, icon_button, paint_icon};
 use super::ops;
-use super::{EditKind, FileTree, InlineEdit, Row};
+use super::{EditKind, FileTree, InlineEdit, MAX_FILTER_ROWS, Row};
 use crate::i18n::I18n;
 use crate::model::ThemePalette;
 
@@ -65,7 +65,7 @@ pub fn render_file_tree_header(
     }
 }
 
-/// The path bar and the tree itself.
+/// The path bar, filter bar, and the tree itself.
 pub fn render_file_tree(
     ui: &mut Ui,
     tree: &mut FileTree,
@@ -74,6 +74,8 @@ pub fn render_file_tree(
 ) -> Vec<FileTreeAction> {
     let mut actions = Vec::new();
     path_bar(ui, tree, palette, i18n, &mut actions);
+    ui.add_space(4.0);
+    filter_bar(ui, tree, palette, i18n);
     ui.add_space(4.0);
 
     if let Some(err) = tree.root_error() {
@@ -93,21 +95,79 @@ pub fn render_file_tree(
         create_field(ui, tree, palette, i18n, &mut actions);
     }
 
+    tree.ensure_filter_scan(ui.ctx());
+    if tree.is_filter_scanning() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(i18n.t("file_tree.filter_scanning"))
+                .size(FONT_SIZE)
+                .color(palette.ui.text_muted.to_color32()),
+        );
+        delete_modal(ui.ctx(), tree, palette, i18n, &mut actions);
+        return actions;
+    }
+
     let row_count = tree.rows().len();
-    ui.spacing_mut().item_spacing.y = 0.0;
-    ScrollArea::vertical()
-        .id_salt("mymd_file_tree_scroll")
-        .auto_shrink([false, false])
-        .show_rows(ui, ROW_H, row_count, |ui, range| {
-            let rows: Vec<Row> = tree.rows()[range].to_vec();
-            for row in &rows {
-                tree_row(ui, tree, row, palette, i18n, &mut actions);
-            }
-            // The rest of the area takes clicks for the folder-level context menu.
-            let rest = ui.available_size_before_wrap().max(vec2(0.0, ROW_H * 2.0));
-            let (_, resp) = ui.allocate_exact_size(rest, Sense::click());
-            resp.context_menu(|ui| background_menu(ui, tree, i18n, &mut actions));
-        });
+    if tree.is_filter_truncated() {
+        let cap = MAX_FILTER_ROWS.to_string();
+        ui.label(
+            RichText::new(i18n.tf("file_tree.filter_truncated", &[("count", &cap)]))
+                .size(11.5)
+                .color(palette.ui.text_muted.to_color32()),
+        );
+        ui.add_space(2.0);
+    }
+
+    if row_count == 0 && tree.is_filtered() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(i18n.t("file_tree.no_matches"))
+                .size(FONT_SIZE)
+                .color(palette.ui.text_muted.to_color32()),
+        );
+        let rest = ui.available_size_before_wrap().max(vec2(0.0, ROW_H * 2.0));
+        let (_, resp) = ui.allocate_exact_size(rest, Sense::click());
+        resp.context_menu(|ui| background_menu(ui, tree, i18n, &mut actions));
+    } else {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let viewport_w = ui.available_width();
+        ScrollArea::both()
+            .id_salt("mymd_file_tree_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, ROW_H, row_count, |ui, range| {
+                let rows: Vec<Row> = tree.rows()[range].to_vec();
+                let font = FontId::proportional(FONT_SIZE);
+                let primary = palette.ui.text_primary.to_color32();
+                let accent = palette.ui.accent.to_color32();
+                let mut laid_out: Vec<(Row, Arc<Galley>, Color32)> =
+                    Vec::with_capacity(rows.len());
+                let mut row_w = viewport_w;
+                for row in rows {
+                    let color = if tree.open_doc.as_ref() == Some(&row.path) {
+                        accent
+                    } else {
+                        primary
+                    };
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(row.name.clone(), font.clone(), color);
+                    let needed = 2.0 + row.depth as f32 * INDENT + 34.0 + galley.size().x + 12.0;
+                    if needed > row_w {
+                        row_w = needed;
+                    }
+                    laid_out.push((row, galley, color));
+                }
+                for (row, galley, color) in &laid_out {
+                    tree_row(ui, tree, row, galley, *color, row_w, palette, i18n, &mut actions);
+                }
+                // The rest of the area takes clicks for the folder-level context menu.
+                let rest = ui
+                    .available_size_before_wrap()
+                    .max(vec2(row_w, ROW_H * 2.0));
+                let (_, resp) = ui.allocate_exact_size(rest, Sense::click());
+                resp.context_menu(|ui| background_menu(ui, tree, i18n, &mut actions));
+            });
+    }
 
     delete_modal(ui.ctx(), tree, palette, i18n, &mut actions);
     actions
@@ -194,10 +254,65 @@ fn go_to_path(ctx: &egui::Context, tree: &mut FileTree, actions: &mut Vec<FileTr
     }
 }
 
+fn filter_bar(ui: &mut Ui, tree: &mut FileTree, palette: &ThemePalette, i18n: &I18n) {
+    let id = Id::unique("mymd_file_tree_filter");
+    let has_text = !tree.filter.is_empty();
+    let clear_reserve = if has_text { 26.0 } else { 0.0 };
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+        let icon_color = if tree.is_filtered() {
+            palette.ui.accent.to_color32()
+        } else {
+            palette.ui.text_muted.to_color32()
+        };
+        paint_icon(ui, TreeIcon::Search, icon_rect.center(), 14.0, icon_color);
+
+        let field_width = (ui.available_width() - clear_reserve).max(40.0);
+        let resp = ui
+            .add(
+                TextEdit::singleline(&mut tree.filter)
+                    .id(id)
+                    .hint_text(i18n.t("file_tree.filter_hint"))
+                    .font(FontId::proportional(FONT_SIZE))
+                    .desired_width(field_width),
+            )
+            .on_hover_text(i18n.t("file_tree.filter_tooltip"));
+
+        if resp.changed() {
+            tree.on_filter_changed();
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            if !tree.filter.is_empty() {
+                tree.set_filter(String::new());
+            } else {
+                resp.surrender_focus();
+            }
+        }
+        if has_text
+            && icon_button(
+                ui,
+                TreeIcon::Clear,
+                i18n.t("file_tree.clear_filter"),
+                true,
+                palette,
+            )
+            .clicked()
+        {
+            tree.set_filter(String::new());
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn tree_row(
     ui: &mut Ui,
     tree: &mut FileTree,
     row: &Row,
+    galley: &Arc<Galley>,
+    text_color: Color32,
+    row_w: f32,
     palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<FileTreeAction>,
@@ -206,7 +321,7 @@ fn tree_row(
         tree.edit.as_ref().map(|e| &e.kind),
         Some(EditKind::Rename(p)) if *p == row.path
     );
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, ROW_H), Sense::click());
     let selected = tree.selected.as_ref() == Some(&row.path);
     let is_open = tree.open_doc.as_ref() == Some(&row.path);
     resp.widget_info(|| WidgetInfo::selected(Role::TreeItem, true, selected, &row.name));
@@ -252,19 +367,8 @@ fn tree_row(
         );
         inline_edit_field(&mut field_ui, tree, palette, i18n, actions);
     } else {
-        let color = if is_open {
-            palette.ui.accent.to_color32()
-        } else {
-            palette.ui.text_primary.to_color32()
-        };
-        let mut job = LayoutJob::single_section(
-            row.name.clone(),
-            TextFormat::simple(FontId::proportional(FONT_SIZE), color),
-        );
-        job.wrap = TextWrapping::truncate_at_width((name_rect.width() - 4.0).max(8.0));
-        let galley = ui.painter().layout_job(job);
         let pos = egui::pos2(x, cy - galley.size().y * 0.5);
-        ui.painter().galley(pos, galley, color);
+        ui.painter().galley(pos, Arc::clone(galley), text_color);
     }
 
     if resp.clicked() && !renaming {
@@ -289,6 +393,10 @@ fn row_menu(
     actions: &mut Vec<FileTreeAction>,
 ) {
     tree.selected = Some(row.path.clone());
+    if row.is_dir && ui.button(i18n.t("file_tree.focus_folder")).clicked() {
+        tree.set_root(ui.ctx(), row.path.clone());
+        ui.close();
+    }
     if !row.is_dir && ui.button(i18n.t("file_tree.open")).clicked() {
         actions.push(FileTreeAction::Open(row.path.clone()));
         ui.close();

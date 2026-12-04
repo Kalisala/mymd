@@ -579,6 +579,13 @@ deleted = "«{name}» se movió a la Papelera de reciclaje"
 deleted_open = "«{name}» se movió a la Papelera de reciclaje. Su texto sigue abierto y sin guardar."
 copied_path = "Ruta copiada al portapapeles"
 compare_with_current = "Comparar con el archivo actual"
+focus_folder = "Enfocar carpeta"
+filter_hint = "Filtrar archivos… (*, ?)"
+filter_tooltip = "Filtrar archivos en esta carpeta y subcarpetas (admite comodines * y ?)"
+clear_filter = "Limpiar filtro"
+no_matches = "No hay archivos coincidentes"
+filter_scanning = "Escaneando carpetas…"
+filter_truncated = "Mostrando los primeros {count} resultados — escribe más para filtrar"
 
 [compare]
 saved_badge = "Guardado"

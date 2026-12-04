@@ -579,6 +579,13 @@ deleted = "« {name} » a été déplacé vers la Corbeille"
 deleted_open = "« {name} » a été déplacé vers la Corbeille. Son texte reste ouvert, non enregistré."
 copied_path = "Chemin copié dans le presse-papiers"
 compare_with_current = "Comparer avec le fichier actuel"
+focus_folder = "Focaliser le dossier"
+filter_hint = "Filtrer les fichiers… (*, ?)"
+filter_tooltip = "Filtrer les fichiers dans ce dossier et ses sous-dossiers (* et ? pris en charge)"
+clear_filter = "Effacer le filtre"
+no_matches = "Aucun fichier correspondant"
+filter_scanning = "Analyse des dossiers…"
+filter_truncated = "Affichage des {count} premiers résultats — affinez la saisie"
 
 [compare]
 saved_badge = "Enregistré"

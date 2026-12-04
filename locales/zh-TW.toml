@@ -579,6 +579,13 @@ deleted = "已將「{name}」移至資源回收筒"
 deleted_open = "已將「{name}」移至資源回收筒。其內容仍開啟中，尚未儲存。"
 copied_path = "已將路徑複製到剪貼簿"
 compare_with_current = "與目前檔案比對"
+focus_folder = "聚焦此資料夾"
+filter_hint = "篩選檔案… (*, ?)"
+filter_tooltip = "篩選目前資料夾與子資料夾中的檔案（支援 * 與 ? 萬用字元）"
+clear_filter = "清除篩選"
+no_matches = "找不到符合的檔案"
+filter_scanning = "正在掃描資料夾…"
+filter_truncated = "僅顯示前 {count} 筆結果 — 請繼續輸入以縮小範圍"
 
 [compare]
 saved_badge = "已儲存"

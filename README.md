@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.7.10-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.7.11-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
@@ -24,7 +24,7 @@
 - **Footnotes**: Clickable superscript footnote references with rich hover tooltip previews, jump-to-definition, and jump-back navigation.
 - **Pure-Rust LaTeX Math**: Inline (`$...$`) and display (`$$...$$`) math rendering without external runtimes or WebViews.
 - **Pure-Rust Export to PDF**: Direct PDF generation with vector text, repeating multi-page table headers, math, footnotes, and composited Mermaid diagrams and images.
-- **File Tree Sidebar with Live Watching**: A **Files** / **Outline** sidebar whose tree starts at the open file's folder, with a path bar to jump to any folder. A native `ReadDirectoryChangesW` watcher (idle at zero CPU, debounced, paused while the tree is hidden) keeps it current. New file / folder, inline rename, delete to Recycle Bin, Reveal in Explorer, and Copy Path; renames and deletes keep the open document and recent files in sync.
+- **File Tree Sidebar with Live Watching**: A **Files** / **Outline** sidebar whose tree starts at the open file's folder, with a path bar to jump to any folder, right-click **Focus Folder** to navigate down into subfolders, horizontal scrolling, and an async recursive wildcard filter (`*` and `?`) scoped to the focused folder with relative-path grouping. A native `ReadDirectoryChangesW` watcher (idle at zero CPU, debounced, paused while the tree is hidden) keeps it current. New file / folder, inline rename, delete to Recycle Bin, Reveal in Explorer, and Copy Path; renames and deletes keep the open document and recent files in sync.
 - **Bidirectional Navigation**: Right-click to **Reveal in Preview** / **Reveal in Source** with animated target highlighting.
 
 ### Power-User Code & Text Editing

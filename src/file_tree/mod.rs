@@ -14,8 +14,70 @@ pub use view::{FileTreeAction, render_file_tree, render_file_tree_header};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use watcher::{DirWatcher, Poll};
+
+const MAX_FILTER_DIRS: usize = 8_000;
+const MAX_FILTER_DEPTH: usize = 32;
+pub(crate) const MAX_FILTER_ROWS: usize = 2_000;
+
+struct IndexedFile {
+    name: String,
+    name_lower: String,
+    path: PathBuf,
+}
+
+struct IndexedDir {
+    /// Empty for `root`, otherwise `"sub/dir"` relative to `root`.
+    rel_name: String,
+    dir_name_lower: String,
+    path: PathBuf,
+    files: Vec<IndexedFile>,
+}
+
+struct FilterIndex {
+    dirs: Vec<IndexedDir>,
+    dir_positions: HashMap<PathBuf, usize>,
+}
+
+struct FilterScan {
+    cancel: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<FilterIndex>>>,
+}
+
+impl FilterScan {
+    fn start(root: PathBuf, ctx: egui::Context) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let c = Arc::clone(&cancel);
+        let r = Arc::clone(&result);
+        std::thread::Builder::new()
+            .name("mymd-file-filter-scan".into())
+            .spawn(move || {
+                let index = build_filter_index(&root, &c);
+                if !c.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = r.lock() {
+                        *guard = Some(index);
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .ok();
+        Self { cancel, result }
+    }
+
+    fn take_ready(&self) -> Option<FilterIndex> {
+        self.result.lock().ok()?.take()
+    }
+}
+
+impl Drop for FilterScan {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -62,6 +124,17 @@ pub struct FileTree {
     pub(crate) selected: Option<PathBuf>,
     pub(crate) path_input: String,
     pub(crate) path_input_error: bool,
+    pub(crate) filter: String,
+    /// Pre-indexed flat folder/file list under `root` built in the background while filtering.
+    filter_index: Option<FilterIndex>,
+    /// In-flight background scan for `filter_index`.
+    filter_scan: Option<FilterScan>,
+    /// True when `filter_index` should be silently refreshed in the background.
+    filter_index_stale: bool,
+    /// True when the filtered result list was capped at [`MAX_FILTER_ROWS`].
+    filter_truncated: bool,
+    /// Folder groups explicitly collapsed by the user while a filter is active.
+    filter_collapsed: HashSet<PathBuf>,
     pub(crate) edit: Option<InlineEdit>,
     pub(crate) confirm_delete: Option<PathBuf>,
     /// The open document's path; the tree highlights it.
@@ -89,6 +162,68 @@ impl FileTree {
         self.expanded.contains(dir)
     }
 
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        !self.filter.trim().is_empty()
+    }
+
+    /// True only during the initial background scan before any filter index exists.
+    pub fn is_filter_scanning(&self) -> bool {
+        self.filter_scan.is_some() && self.filter_index.is_none()
+    }
+
+    pub fn is_filter_truncated(&self) -> bool {
+        self.filter_truncated
+    }
+
+    pub fn set_filter(&mut self, query: impl Into<String>) {
+        self.filter = query.into();
+        self.on_filter_changed();
+    }
+
+    pub(crate) fn on_filter_changed(&mut self) {
+        if self.filter.trim().is_empty() {
+            self.filter_index = None;
+            self.filter_scan = None;
+            self.filter_index_stale = false;
+            self.filter_truncated = false;
+        }
+        self.filter_collapsed.clear();
+        self.rows_dirty = true;
+    }
+
+    /// Start a background recursive scan of `root` if filtering is active and the index is missing
+    /// or marked stale.
+    pub(crate) fn ensure_filter_scan(&mut self, ctx: &egui::Context) {
+        if !self.is_filtered() || self.filter_scan.is_some() {
+            return;
+        }
+        if self.filter_index.is_some() && !self.filter_index_stale {
+            return;
+        }
+        if let Some(root) = self.root.clone() {
+            self.filter_index_stale = false;
+            self.filter_scan = Some(FilterScan::start(root, ctx.clone()));
+        }
+    }
+
+    fn poll_filter_scan(&mut self) {
+        if let Some(index) = self.filter_scan.as_ref().and_then(FilterScan::take_ready) {
+            self.filter_index = Some(index);
+            self.filter_scan = None;
+            self.rows_dirty = true;
+        }
+    }
+
+    fn invalidate_filter_index(&mut self) {
+        self.filter_index = None;
+        self.filter_scan = None;
+        self.filter_index_stale = false;
+    }
+
     /// Show `dir` at the top of the tree. Returns false if it is not a folder.
     pub fn set_root(&mut self, ctx: &egui::Context, dir: PathBuf) -> bool {
         let dir = std::path::absolute(&dir).unwrap_or(dir);
@@ -97,6 +232,8 @@ impl FileTree {
         }
         self.watcher = None;
         self.listings.clear();
+        self.invalidate_filter_index();
+        self.filter_collapsed.clear();
         self.expanded.clear();
         self.path_input = dir.display().to_string();
         self.path_input_error = false;
@@ -173,6 +310,7 @@ impl FileTree {
             self.start_watching(ctx);
         } else {
             self.watcher = None;
+            self.invalidate_filter_index();
         }
     }
 
@@ -189,6 +327,7 @@ impl FileTree {
         if !self.active {
             return;
         }
+        self.poll_filter_scan();
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let regained_focus = focused && !self.was_focused;
         self.was_focused = focused;
@@ -212,6 +351,13 @@ impl FileTree {
     }
 
     pub fn toggle_expanded(&mut self, dir: &Path) {
+        if self.is_filtered() {
+            if !self.filter_collapsed.remove(dir) {
+                self.filter_collapsed.insert(dir.to_path_buf());
+            }
+            self.rows_dirty = true;
+            return;
+        }
         if !self.expanded.remove(dir) {
             self.load(dir);
             self.expanded.insert(dir.to_path_buf());
@@ -227,12 +373,26 @@ impl FileTree {
 
     /// Collapse everything below the root.
     pub fn collapse_all(&mut self) {
+        if self.is_filtered() {
+            let dirs: Vec<PathBuf> = self
+                .rows
+                .iter()
+                .filter(|r| r.is_dir && r.expanded)
+                .map(|r| r.path.clone())
+                .collect();
+            self.filter_collapsed.extend(dirs);
+            self.rows_dirty = true;
+            return;
+        }
         self.expanded.retain(|p| Some(p) == self.root.as_ref());
         self.listings.retain(|p, _| Some(p) == self.root.as_ref());
         self.rows_dirty = true;
     }
 
     pub fn refresh_all(&mut self) {
+        if self.filter_index.is_some() {
+            self.filter_index_stale = true;
+        }
         let dirs: Vec<PathBuf> = self.listings.keys().cloned().collect();
         self.refresh_dirs(dirs);
         if let Some(root) = self.root.clone()
@@ -245,10 +405,18 @@ impl FileTree {
     /// Re-list the given folders if they are currently listed, and forget any folder that
     /// disappeared along with everything below it.
     pub fn refresh_dirs(&mut self, dirs: impl IntoIterator<Item = PathBuf>) {
+        let mut any_changed = false;
         for dir in dirs {
+            if let Some(index) = self.filter_index.as_mut()
+                && let Some(&pos) = index.dir_positions.get(&dir)
+            {
+                index.dirs[pos].files = list_indexed_files(&dir);
+                any_changed = true;
+            }
             if !self.listings.contains_key(&dir) {
                 continue;
             }
+            any_changed = true;
             let before: Vec<PathBuf> = self.listings[&dir]
                 .iter()
                 .filter(|e| e.is_dir)
@@ -265,7 +433,9 @@ impl FileTree {
                 self.forget_subtree(&g);
             }
         }
-        self.rows_dirty = true;
+        if any_changed {
+            self.rows_dirty = true;
+        }
     }
 
     fn forget_subtree(&mut self, dir: &Path) {
@@ -295,14 +465,95 @@ impl FileTree {
 
     /// The visible rows, rebuilt only after something changed.
     pub fn rows(&mut self) -> &[Row] {
+        self.poll_filter_scan();
         if self.rows_dirty {
             self.rows_dirty = false;
-            self.rows.clear();
+            self.filter_truncated = false;
             if let Some(root) = self.root.clone() {
-                self.push_rows(&root, 0);
+                if let Some(compiled) = CompiledFilter::new(&self.filter) {
+                    if self.filter_index.is_none() {
+                        if self.filter_scan.is_some() {
+                            // Keep existing rows until the background scan completes.
+                            return &self.rows;
+                        }
+                        // Fallback for callers (such as tests) that query `rows()` directly
+                        // without starting an async scan via `ensure_filter_scan`.
+                        let never = AtomicBool::new(false);
+                        self.filter_index = Some(build_filter_index(&root, &never));
+                    }
+                    self.rows.clear();
+                    self.push_filtered_groups(&compiled);
+                } else {
+                    self.rows.clear();
+                    self.push_rows(&root, 0);
+                }
+            } else {
+                self.rows.clear();
             }
         }
         &self.rows
+    }
+
+    /// Populate `self.rows` from the pre-indexed flat directory list, grouping matches by
+    /// relative folder path (max depth 1) and capping at [`MAX_FILTER_ROWS`].
+    fn push_filtered_groups(&mut self, filter: &CompiledFilter) {
+        let Some(index) = self.filter_index.as_ref() else {
+            return;
+        };
+        for dir in &index.dirs {
+            if self.rows.len() >= MAX_FILTER_ROWS {
+                self.filter_truncated = true;
+                return;
+            }
+            if dir.rel_name.is_empty() {
+                for f in &dir.files {
+                    if filter.matches_lower(&f.name_lower) {
+                        if self.rows.len() >= MAX_FILTER_ROWS {
+                            self.filter_truncated = true;
+                            return;
+                        }
+                        self.rows.push(Row {
+                            depth: 0,
+                            name: f.name.clone(),
+                            path: f.path.clone(),
+                            is_dir: false,
+                            expanded: false,
+                        });
+                    }
+                }
+            } else {
+                let first_match = dir.files.iter().position(|f| filter.matches_lower(&f.name_lower));
+                let has_children = first_match.is_some();
+                let folder_matches = filter.matches_lower(&dir.dir_name_lower);
+                if has_children || folder_matches {
+                    let expanded = has_children && !self.filter_collapsed.contains(&dir.path);
+                    self.rows.push(Row {
+                        depth: 0,
+                        name: dir.rel_name.clone(),
+                        path: dir.path.clone(),
+                        is_dir: true,
+                        expanded,
+                    });
+                    if expanded && let Some(start) = first_match {
+                        for f in &dir.files[start..] {
+                            if filter.matches_lower(&f.name_lower) {
+                                if self.rows.len() >= MAX_FILTER_ROWS {
+                                    self.filter_truncated = true;
+                                    return;
+                                }
+                                self.rows.push(Row {
+                                    depth: 1,
+                                    name: f.name.clone(),
+                                    path: f.path.clone(),
+                                    is_dir: false,
+                                    expanded: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn push_rows(&mut self, dir: &Path, depth: usize) {
@@ -348,6 +599,9 @@ impl FileTree {
             .cloned()
             .collect();
         self.refresh_dirs(moved);
+        if self.filter_index.is_some() {
+            self.filter_index_stale = true;
+        }
     }
 
     /// Re-list the folder that held `path` after it was created or removed.
@@ -439,6 +693,184 @@ fn is_hidden(item: &std::fs::DirEntry) -> bool {
 #[cfg(not(windows))]
 fn is_hidden(item: &std::fs::DirEntry) -> bool {
     item.file_name().to_string_lossy().starts_with('.')
+}
+
+/// Pre-compiled filter pattern so matching tens of thousands of entries allocates nothing.
+enum CompiledFilter {
+    Substring(String),
+    WildcardAscii(Vec<u8>),
+    WildcardUnicode(Vec<char>),
+}
+
+impl CompiledFilter {
+    fn new(pattern: &str) -> Option<Self> {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return None;
+        }
+        let pat_lower = pattern.to_lowercase();
+        if pat_lower.contains('*') || pat_lower.contains('?') {
+            if pat_lower.is_ascii() {
+                Some(Self::WildcardAscii(pat_lower.into_bytes()))
+            } else {
+                Some(Self::WildcardUnicode(pat_lower.chars().collect()))
+            }
+        } else {
+            Some(Self::Substring(pat_lower))
+        }
+    }
+
+    fn matches_lower(&self, name_lower: &str) -> bool {
+        match self {
+            Self::Substring(needle) => name_lower.contains(needle.as_str()),
+            Self::WildcardAscii(pat) => {
+                if name_lower.is_ascii() {
+                    wildcard_match(pat, name_lower.as_bytes(), b'*', b'?')
+                } else {
+                    let p: Vec<char> = pat.iter().map(|&b| b as char).collect();
+                    let t: Vec<char> = name_lower.chars().collect();
+                    wildcard_match(&p, &t, '*', '?')
+                }
+            }
+            Self::WildcardUnicode(pat) => {
+                let t: Vec<char> = name_lower.chars().collect();
+                wildcard_match(pat, &t, '*', '?')
+            }
+        }
+    }
+}
+
+/// Match a file or folder `name` against `pattern` case-insensitively.
+///
+/// When `pattern` contains wildcard symbols (`*` for zero or more characters, `?` for any single
+/// character), it matches the whole name. Otherwise it performs a case-insensitive substring match.
+pub fn matches_filter(name: &str, pattern: &str) -> bool {
+    let Some(compiled) = CompiledFilter::new(pattern) else {
+        return true;
+    };
+    compiled.matches_lower(&name.to_lowercase())
+}
+
+fn wildcard_match<T: PartialEq + Copy>(pattern: &[T], text: &[T], star: T, qmark: T) -> bool {
+    let (mut pi, mut ti) = (0, 0);
+    let mut star_pi = None;
+    let mut star_ti = 0;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == qmark || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == star {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == star {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+/// Recursively scan `root` into a flat, pre-sorted, pre-lowercased index for instant filtering.
+fn build_filter_index(root: &Path, cancel: &AtomicBool) -> FilterIndex {
+    let mut dirs = Vec::new();
+    let mut dir_positions = HashMap::new();
+    let mut stack: Vec<(PathBuf, String, String, usize)> =
+        vec![(root.to_path_buf(), String::new(), String::new(), 0)];
+
+    while let Some((dir, rel_name, dir_name_lower, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) || dirs.len() >= MAX_FILTER_DIRS {
+            break;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut subdirs: Vec<(String, String, PathBuf, bool)> = Vec::new();
+        for item in read_dir {
+            let Ok(item) = item else { continue };
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name == ".git" || is_hidden(&item) {
+                continue;
+            }
+            let Ok(ft) = item.file_type() else { continue };
+            let is_symlink = ft.is_symlink();
+            let path = item.path();
+            let is_dir = ft.is_dir() || (is_symlink && path.is_dir());
+            let name_lower = name.to_lowercase();
+            if is_dir {
+                subdirs.push((name, name_lower, path, is_symlink));
+            } else {
+                files.push(IndexedFile {
+                    name,
+                    name_lower,
+                    path,
+                });
+            }
+        }
+        files.sort_by(|a, b| a.name_lower.cmp(&b.name_lower).then_with(|| a.name.cmp(&b.name)));
+        subdirs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        if depth < MAX_FILTER_DEPTH {
+            for (name, name_lower, path, is_symlink) in subdirs.into_iter().rev() {
+                if !is_symlink {
+                    let child_rel = if rel_name.is_empty() {
+                        name
+                    } else {
+                        format!("{rel_name}/{name}")
+                    };
+                    stack.push((path, child_rel, name_lower, depth + 1));
+                }
+            }
+        }
+
+        let pos = dirs.len();
+        dir_positions.insert(dir.clone(), pos);
+        dirs.push(IndexedDir {
+            rel_name,
+            dir_name_lower,
+            path: dir,
+            files,
+        });
+    }
+
+    FilterIndex {
+        dirs,
+        dir_positions,
+    }
+}
+
+fn list_indexed_files(dir: &Path) -> Vec<IndexedFile> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for item in read_dir {
+        let Ok(item) = item else { continue };
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name == ".git" || is_hidden(&item) {
+            continue;
+        }
+        let Ok(ft) = item.file_type() else { continue };
+        let path = item.path();
+        let is_dir = ft.is_dir() || (ft.is_symlink() && path.is_dir());
+        if !is_dir {
+            let name_lower = name.to_lowercase();
+            files.push(IndexedFile {
+                name,
+                name_lower,
+                path,
+            });
+        }
+    }
+    files.sort_by(|a, b| a.name_lower.cmp(&b.name_lower).then_with(|| a.name.cmp(&b.name)));
+    files
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -563,5 +995,60 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
             tree.poll(&ctx);
         }
+    }
+
+    #[test]
+    fn matches_filter_handles_substring_and_wildcards() {
+        assert!(matches_filter("README.md", ""));
+        assert!(matches_filter("README.md", "   "));
+        // Substring (case-insensitive) when no wildcards are used.
+        assert!(matches_filter("README.md", "read"));
+        assert!(matches_filter("README.md", ".MD"));
+        assert!(!matches_filter("README.md", "notes"));
+        // `*` wildcard.
+        assert!(matches_filter("guide.md", "*.md"));
+        assert!(!matches_filter("guide.md.bak", "*.md"));
+        assert!(matches_filter("guide.md", "g*d*"));
+        assert!(matches_filter("A.md", "*"));
+        // `?` wildcard.
+        assert!(matches_filter("a.md", "?.md"));
+        assert!(!matches_filter("ab.md", "?.md"));
+        assert!(matches_filter("ab.md", "??.md"));
+        assert!(matches_filter("guide.md", "g?ide.*"));
+        assert!(!matches_filter("gide.md", "g?ide.*"));
+    }
+
+    #[test]
+    fn filter_recurses_within_focused_folder_only() {
+        let dir = sample();
+        fs::write(dir.path().join("docs/notes.txt"), "").unwrap();
+        fs::create_dir(dir.path().join("empty_dir")).unwrap();
+        let ctx = egui::Context::default();
+        let mut tree = FileTree::new();
+        tree.set_root(&ctx, dir.path().to_path_buf());
+
+        // `docs` has no direct match for `?.md`, so only `docs/deep` is shown as a depth-0
+        // relative-path group header with `x.md` at depth 1 (max 1 indent level).
+        tree.set_filter("?.md");
+        assert_eq!(names(&mut tree), ["A.md", "b.md", "docs/deep", "  x.md"]);
+
+        // Clicking a filtered group header collapses and re-expands its matches.
+        let deep = dir.path().join("docs/deep");
+        tree.toggle_expanded(&deep);
+        assert_eq!(names(&mut tree), ["A.md", "b.md", "docs/deep"]);
+        tree.toggle_expanded(&deep);
+        assert_eq!(names(&mut tree), ["A.md", "b.md", "docs/deep", "  x.md"]);
+
+        // Focusing down into `docs` scopes the filter to `docs` only (excludes root A.md, b.md).
+        assert!(tree.set_root(&ctx, dir.path().join("docs")));
+        assert_eq!(names(&mut tree), ["deep", "  x.md"]);
+
+        // Wildcard matching a txt file in the focused folder.
+        tree.set_filter("*.txt");
+        assert_eq!(names(&mut tree), ["notes.txt"]);
+
+        // Clearing the filter restores the normal unexpanded view of the focused folder.
+        tree.set_filter("");
+        assert_eq!(names(&mut tree), ["deep", "guide.md", "notes.txt"]);
     }
 }

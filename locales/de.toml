@@ -579,6 +579,13 @@ deleted = "„{name}“ wurde in den Papierkorb verschoben"
 deleted_open = "„{name}“ wurde in den Papierkorb verschoben. Der Text bleibt geöffnet und ist nicht gespeichert."
 copied_path = "Pfad in die Zwischenablage kopiert"
 compare_with_current = "Mit aktueller Datei vergleichen"
+focus_folder = "Ordner fokussieren"
+filter_hint = "Dateien filtern… (*, ?)"
+filter_tooltip = "Dateien in diesem Ordner und Unterordnern filtern (* und ? als Platzhalter)"
+clear_filter = "Filter löschen"
+no_matches = "Keine passenden Dateien"
+filter_scanning = "Ordner werden durchsucht…"
+filter_truncated = "Erste {count} Treffer — weiter tippen zum Eingrenzen"
 
 [compare]
 saved_badge = "Gespeichert"
