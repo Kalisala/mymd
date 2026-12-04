@@ -1,4 +1,5 @@
 pub mod app;
+pub mod compare;
 pub mod config;
 pub mod dnd;
 pub mod document;

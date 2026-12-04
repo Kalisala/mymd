@@ -578,14 +578,14 @@ fn hash_line(line: &str) -> u64 {
     hasher.finish()
 }
 
-fn split_logical_lines(text: &str) -> Vec<&str> {
+pub(crate) fn split_logical_lines(text: &str) -> Vec<&str> {
     text.split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiffOp {
+pub(crate) enum DiffOp {
     Equal,
     Delete,
     Insert,
@@ -733,13 +733,21 @@ pub fn compute_line_diff(baseline: &str, current: &str) -> LineDiffMap {
 }
 
 fn myers_diff_ops(a: &[&str], b: &[&str]) -> Option<Vec<DiffOp>> {
+    myers_diff_ops_with_limit(a, b, MAX_MYERS_D)
+}
+
+pub(crate) fn myers_diff_ops_with_limit(
+    a: &[&str],
+    b: &[&str],
+    max_edit_distance: usize,
+) -> Option<Vec<DiffOp>> {
     let n = a.len();
     let m = b.len();
     if n >= i32::MAX as usize || m >= i32::MAX as usize {
         return None;
     }
 
-    let max_d = (n + m).min(MAX_MYERS_D);
+    let max_d = (n + m).min(max_edit_distance);
     let offset = max_d as isize;
     let a_hashes: Vec<u64> = a.iter().map(|s| hash_line(s)).collect();
     let b_hashes: Vec<u64> = b.iter().map(|s| hash_line(s)).collect();

@@ -24,6 +24,7 @@ const FONT_SIZE: f32 = 12.5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileTreeAction {
     Open(PathBuf),
+    CompareWithCurrent(PathBuf),
     /// A file or folder was renamed; the open document may live at or below `old`.
     Renamed { old: PathBuf, new: PathBuf },
     /// A file or folder went to the Recycle Bin; the open document may have been inside it.
@@ -290,6 +291,10 @@ fn row_menu(
     tree.selected = Some(row.path.clone());
     if !row.is_dir && ui.button(i18n.t("file_tree.open")).clicked() {
         actions.push(FileTreeAction::Open(row.path.clone()));
+        ui.close();
+    }
+    if !row.is_dir && ui.button(i18n.t("file_tree.compare_with_current")).clicked() {
+        actions.push(FileTreeAction::CompareWithCurrent(row.path.clone()));
         ui.close();
     }
     if ui.button(i18n.t("file_tree.reveal")).clicked() {

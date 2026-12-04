@@ -7,6 +7,7 @@ use egui::{
     ScrollArea, Sense, Stroke, UiBuilder, pos2, vec2,
 };
 
+use crate::compare::{CompareAction, CompareSession, render_compare_view};
 use crate::config;
 use crate::dnd;
 use crate::document::Document;
@@ -138,6 +139,8 @@ pub struct MyMdApp {
     updater: UpdaterController,
     pending_pdf_export: Option<std::sync::mpsc::Receiver<Result<(String, usize), String>>>,
     file_tree: FileTree,
+    compare: Option<CompareSession>,
+    pending_compare_clipboard: bool,
 }
 
 impl MyMdApp {
@@ -288,6 +291,8 @@ impl MyMdApp {
             updater,
             pending_pdf_export: None,
             file_tree: FileTree::new(),
+            compare: None,
+            pending_compare_clipboard: false,
         }
     }
 
@@ -1302,6 +1307,7 @@ impl MyMdApp {
         for action in actions {
             match action {
                 FileTreeAction::Open(path) => self.request_open_file(path),
+                FileTreeAction::CompareWithCurrent(path) => self.start_compare_with_file(path),
                 FileTreeAction::Renamed { old, new } => {
                     let rebase = |p: &Path| crate::file_tree::ops::rebase_path(p, &old, &new);
                     if let Some(moved) = self.doc.path.as_deref().and_then(rebase) {
@@ -1465,6 +1471,9 @@ impl MyMdApp {
                 }
                 ToolbarAction::ExportMermaidSvg => self.export_current_mermaid_svg(),
                 ToolbarAction::ExportPdf => self.export_preview_pdf_dialog(ctx),
+                ToolbarAction::CompareWithFile => self.open_compare_file_dialog(),
+                ToolbarAction::CompareWithSaved => self.start_compare_with_saved(),
+                ToolbarAction::CompareWithClipboard => self.request_compare_with_clipboard(ctx),
                 ToolbarAction::SetStructuredViewMode(mode) => {
                     self.set_active_structured_mode(self.doc.file_type(), mode);
                 }
@@ -1476,6 +1485,7 @@ impl MyMdApp {
                 }
                 ToolbarAction::SetViewMode(mode) => {
                     self.config.view_mode = mode;
+                    self.compare = None;
                 }
                 ToolbarAction::ToggleOutline => {
                     self.config.show_outline = !self.config.show_outline;
@@ -1571,6 +1581,128 @@ impl MyMdApp {
                 ToolbarAction::ZoomIn => self.config.zoom.zoom_in(),
                 ToolbarAction::ZoomOut => self.config.zoom.zoom_out(),
                 ToolbarAction::ZoomReset => self.config.zoom.reset(),
+            }
+        }
+    }
+
+    fn open_compare_file_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.doc.path.as_deref().and_then(Path::parent) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.start_compare_with_file(path);
+        }
+    }
+
+    fn start_compare_with_file(&mut self, path: PathBuf) {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let normalized = raw.strip_prefix('\u{feff}').unwrap_or(&raw).replace("\r\n", "\n");
+                if let Some(session) = self.compare.as_mut() {
+                    session.set_file(path, normalized);
+                } else {
+                    self.compare = Some(CompareSession::with_file(path, normalized));
+                }
+            }
+            Err(err) => {
+                let path_s = path.display().to_string();
+                let err_s = err.to_string();
+                let msg = self.i18n.tf(
+                    "toast.compare_open_failed",
+                    &[("path", &path_s), ("error", &err_s)],
+                );
+                self.push_toast(msg, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn start_compare_with_saved(&mut self) {
+        self.compare = Some(CompareSession::with_saved_baseline());
+    }
+
+    fn request_compare_with_clipboard(&mut self, ctx: &egui::Context) {
+        self.pending_compare_clipboard = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+
+    fn poll_pending_compare_clipboard(&mut self, ctx: &egui::Context) {
+        if !self.pending_compare_clipboard {
+            return;
+        }
+        let mut pasted: Option<String> = None;
+        ctx.input_mut(|i| {
+            let mut idx = 0;
+            while idx < i.events.len() {
+                if let Event::Paste(text) = &i.events[idx] {
+                    pasted = Some(text.clone());
+                    i.events.remove(idx);
+                    break;
+                }
+                idx += 1;
+            }
+        });
+        if let Some(raw) = pasted {
+            self.pending_compare_clipboard = false;
+            let normalized = raw.replace("\r\n", "\n");
+            self.compare = Some(CompareSession::with_clipboard(normalized));
+        }
+    }
+
+    fn handle_compare_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.compare.as_mut() else {
+            return;
+        };
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.compare = None;
+            return;
+        }
+        if ctx.input_mut(|i| {
+            i.consume_key(Modifiers::SHIFT, Key::F7)
+                || i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F5)
+        }) {
+            session.prev_hunk();
+        } else if ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::F7) || i.consume_key(Modifiers::ALT, Key::F5)
+        }) {
+            session.next_hunk();
+        }
+    }
+
+    fn handle_compare_actions(&mut self, ctx: &egui::Context, actions: Vec<CompareAction>) {
+        for action in actions {
+            match action {
+                CompareAction::Close => {
+                    self.compare = None;
+                }
+                CompareAction::PickFile => {
+                    self.open_compare_file_dialog();
+                }
+                CompareAction::CompareWithSaved => {
+                    self.start_compare_with_saved();
+                }
+                CompareAction::CompareWithClipboard => {
+                    self.request_compare_with_clipboard(ctx);
+                }
+                CompareAction::ApplyHunkToCurrent { new_content } => {
+                    if new_content != self.doc.content {
+                        let old = self.doc.content.clone();
+                        self.doc.set_content(new_content);
+                        self.editor
+                            .record_external_diff(ctx, &old, &self.doc.content);
+                        self.push_toast(
+                            self.i18n.t("toast.compare_hunk_applied").to_owned(),
+                            ToastLevel::Success,
+                        );
+                    }
+                }
+                CompareAction::CopyPatch(patch) => {
+                    ctx.copy_text(patch);
+                    self.push_toast(
+                        self.i18n.t("toast.compare_patch_copied").to_owned(),
+                        ToastLevel::Success,
+                    );
+                }
             }
         }
     }
@@ -2380,6 +2512,8 @@ impl eframe::App for MyMdApp {
         self.sync_preview_selection(&ctx);
         self.sync_theme_visuals(&ctx);
         self.handle_close_guard(&ctx);
+        self.poll_pending_compare_clipboard(&ctx);
+        self.handle_compare_shortcuts(&ctx);
         self.handle_global_shortcuts(&ctx);
 
         // Non-blocking auto-updater: deferred startup check, timer expiry, and instant try_recv poll.
@@ -2558,6 +2692,7 @@ impl eframe::App for MyMdApp {
         let mut preview_actions = Vec::new();
         let mut structured_actions = Vec::new();
         let mut mermaid_actions = Vec::new();
+        let mut compare_actions = Vec::new();
 
         // 4. Central Content Area
         self.editor
@@ -2571,7 +2706,20 @@ impl eframe::App for MyMdApp {
                 self.active_palette.ui.bg_app.to_color32(),
             );
 
-            match effective_view_mode {
+            if let Some(session) = self.compare.as_mut() {
+                let editor_font_family = self.editor.active_font_family();
+                compare_actions = render_compare_view(
+                    ui,
+                    session,
+                    &self.doc,
+                    &self.active_palette,
+                    self.config.zoom,
+                    self.config.show_line_numbers,
+                    &editor_font_family,
+                    &self.i18n,
+                );
+            } else {
+                match effective_view_mode {
                 ViewMode::EditorOnly => {
                     let base_dir = self.doc.path.as_deref().and_then(Path::parent);
                     let ed_out = self.editor.show_for_file_type(
@@ -2778,9 +2926,11 @@ impl eframe::App for MyMdApp {
                     self.last_editor_scroll_y = ed_out.scroll_offset_y;
                     self.last_preview_scroll_y = preview_y;
                 }
+                }
             }
         });
 
+        self.handle_compare_actions(&ctx, compare_actions);
         self.handle_editor_context_actions(&ctx, editor_context_actions);
         self.handle_preview_actions(&ctx, preview_actions);
         self.handle_structured_preview_actions(&ctx, structured_actions);

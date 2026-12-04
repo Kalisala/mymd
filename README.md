@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.7.9-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.7.10-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
@@ -36,6 +36,7 @@
 - **Bracket Matching & Block Guides**: Matching-pair outlines, unmatched brackets in the danger color, and a block guide line plus gutter bar for the block around the caret (wrap-aware). Python and YAML use indentation blocks. `Ctrl+Shift+\` jumps to the matching bracket; `Ctrl+Shift+M` selects outward from bracket contents to whole pairs (and indentation blocks). Brackets in strings and comments are ignored.
 - **Find & Replace**: Incremental search (`Ctrl+F` / `Ctrl+H`) with case-sensitive, whole-word, replace, replace-all (single atomic undo), and high-contrast hit rows.
 - **Visual Line Diff & Atomic Undo**: Live gutter & background diff indicators against the last-saved baseline, diff-based memory-efficient undo/redo, and crash-safe saving that preserves UTF-8 BOM and `CRLF`/`LF` line endings.
+- **File & Text Compare**: Side-by-Side and Unified diff views comparing the active document against another file, its saved version, or the clipboard (also reachable from the File Tree context menu), with intraline word highlighting, `Changes Only` context folding, `Ignore Whitespace`, overview minimap, hunk navigation (`F7` / `Shift+F7`), per-hunk Apply to Current (atomic undo), and unified `.patch` copy.
 - **IntelliSense & Drag-and-Drop**: Trigger completions with `Ctrl+Space` or `/`, `[`, `#`, `:`, `` ``` `` (headings, relative file paths, emojis, code languages, Markdown snippets). Drop `.md`/text files to open them or drop images (`.png`, `.jpg`, `.svg`, `.webp`) to insert relative Markdown image links.
 
 ### Pure-Rust Mermaid Diagrams
@@ -73,6 +74,8 @@
 | | `Ctrl+G` | Go to Line (`line` or `line:col`) |
 | | `Ctrl+Shift+R` | Reveal cursor in Preview / Tree / Diagram / Table |
 | | `Ctrl+Shift+F` | Pretty-Print JSON / XML |
+| **Compare** | `F7` / `Shift+F7` | Next / Previous change (`Alt+F5` / `Alt+Shift+F5` also supported) |
+| | `Esc` | Close Compare view |
 | **Multi-Cursor & Box** | `Alt + Drag` (downward) | Create synchronized vertical multi-cursors |
 | | `Alt + Drag` (area) / `Alt+Shift+Arrows` | Rectangular (column/box) selection |
 | | `Ctrl + Click` / `Ctrl + Drag` | Add/toggle caret or disjoint selection |
@@ -143,6 +146,7 @@ mymd/
 │   ├── i18n.rs           # Localization loader & formatter
 │   ├── theme.rs          # Built-in/custom palettes & Windows DWM titlebar sync
 │   ├── toolbar.rs        # Top toolbar, menus, font/theme pickers, status bar
+│   ├── compare/          # Side-by-side & unified diff engine, intraline spans, virtualized view
 │   ├── file_tree/        # Sidebar file tree, native folder watcher & file operations
 │   ├── editor/           # Highlighter, multi-cursor, rect select, code edit, find, diff, undo
 │   ├── intellisense/     # Completion engine (paths, headings, emojis, snippets)

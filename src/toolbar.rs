@@ -540,6 +540,9 @@ pub enum ToolbarAction {
     Save,
     SaveAs,
     ExportPdf,
+    CompareWithFile,
+    CompareWithSaved,
+    CompareWithClipboard,
     RegisterFileAssociations,
     UnregisterFileAssociations,
     Edit(EditAction),
@@ -1105,6 +1108,25 @@ fn render_file_menu(
             actions.push(ToolbarAction::ExportPdf);
             ui.close();
         }
+
+        ui.menu_button(i18n.t("file_menu.compare"), |ui| {
+            ui.set_min_width(220.0);
+            if ui.button(i18n.t("file_menu.compare_with_file")).clicked() {
+                actions.push(ToolbarAction::CompareWithFile);
+                ui.close();
+            }
+            if ui.button(i18n.t("file_menu.compare_with_saved")).clicked() {
+                actions.push(ToolbarAction::CompareWithSaved);
+                ui.close();
+            }
+            if ui
+                .button(i18n.t("file_menu.compare_with_clipboard"))
+                .clicked()
+            {
+                actions.push(ToolbarAction::CompareWithClipboard);
+                ui.close();
+            }
+        });
 
         ui.separator();
 
