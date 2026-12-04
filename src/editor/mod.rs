@@ -1,3 +1,4 @@
+pub mod brackets;
 pub mod code_edit;
 pub mod diff;
 pub mod find;
@@ -212,6 +213,7 @@ pub struct EditorState {
     scroll_popup_to_selected: bool,
     cached_layout_job: Option<CachedEditorLayoutJob>,
     highlighter: highlighter::IncrementalHighlighter,
+    bracket_cache: brackets::BracketPaintCache,
     diff_baseline: String,
     diff_baseline_gen: Option<u64>,
     cached_line_diff: Option<CachedLineDiff>,
@@ -223,11 +225,16 @@ pub struct EditorState {
     code_input: code_edit::CodeInputState,
     custom_font_family: Option<FontFamily>,
     font_generation: u64,
+    /// Typing an opening bracket or quote also inserts its partner.
+    pub auto_close: bool,
 }
 
 impl EditorState {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            auto_close: true,
+            ..Self::default()
+        }
     }
 
     pub fn editor_id() -> egui::Id {
@@ -758,7 +765,26 @@ impl EditorState {
         // Apply pending editor focus before keyboard handlers (handle_code_keys / 2a / 2c / 2f)
         // so a focus-regain frame never skips rect/multi handlers and lets TextEdit mutate only
         // the single primary cursor.
-        if self.pending_focus && !self.find.open && !self.is_goto_line_open() {
+        // A menu item or toolbar button that asked for focus was clicked this frame, outside the
+        // editor; egui drops focus on such a click, so apply the request on the next frame.
+        let defer_focus = self.pending_focus && {
+            let (clicked, pos) = ui.input(|i| {
+                (
+                    i.pointer.any_pressed() || i.pointer.any_released(),
+                    i.pointer.interact_pos(),
+                )
+            });
+            clicked
+                && pos.is_none_or(|pos| {
+                    let on_editor = self.last_editor_rect.is_some_and(|r| r.contains(pos));
+                    // A menu drawn over the editor is a different layer.
+                    !on_editor || ui.ctx().layer_id_at(pos) != Some(ui.layer_id())
+                })
+        };
+        if defer_focus {
+            ui.ctx().request_repaint();
+        }
+        if self.pending_focus && !defer_focus && !self.find.open && !self.is_goto_line_open() {
             self.pending_focus = false;
             ui.memory_mut(|mem| {
                 if !mem.has_focus(editor_id) {
@@ -1932,7 +1958,7 @@ impl EditorState {
                 .set_char_range(Some(CCursorRange::two(start_c, end_c)));
             te_state.store(ui.ctx(), editor_id);
         }
-        if self.pending_focus
+        if (self.pending_focus && !defer_focus)
             || self.context_menu_open
             || self.rect_drag_active
             || rect_drag_just_ended
@@ -2038,6 +2064,7 @@ impl EditorState {
         let before_edit_cursor = self.current_cursor_pair(text);
         let cached_job_slot = &mut self.cached_layout_job;
         let incremental_highlighter = &mut self.highlighter;
+        let bracket_cache_slot = &mut self.bracket_cache;
         let diff_baseline = &self.diff_baseline;
         let diff_baseline_gen = self.diff_baseline_gen;
         let cached_line_diff_slot = &mut self.cached_line_diff;
@@ -2069,6 +2096,7 @@ impl EditorState {
             let mut te_output_opt = None;
             let mut gutter_x_range: Option<(f32, f32)> = None;
             let diff_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
+            let bracket_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
             let rect_sel_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
             let multi_sel_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
 
@@ -2298,6 +2326,18 @@ impl EditorState {
                 );
             }
 
+            // Bracket pair and block around a plain (single) caret.
+            let plain_caret = te_output
+                .cursor_range
+                .filter(|_| rect_selection_snapshot.is_none() && multi_selection_snapshot.is_none())
+                .map(|r| r.primary.index.0);
+            let bracket_geometry = bracket_cache_slot
+                .update(&te_output.galley, text, plain_caret, incremental_highlighter)
+                .cloned();
+            if let Some(geometry) = &bracket_geometry {
+                brackets::paint_behind_text(ui, bracket_bg_shape_idx, &te_output, geometry, palette);
+            }
+
             let active_caret_stroke = ui.visuals().text_cursor.stroke;
             let editor_has_focus = ui.memory(|m| m.has_focus(editor_id));
             if let Some(rect_sel) = rect_selection_snapshot {
@@ -2373,6 +2413,9 @@ impl EditorState {
 
             if let Some(line_diff) = line_diff_ref {
                 paint_diff_foreground_markers(ui, &te_output, gutter_x_range, line_diff, palette);
+            }
+            if let Some(geometry) = &bracket_geometry {
+                brackets::paint_gutter_bar(ui, &te_output, gutter_x_range, geometry, palette);
             }
 
             te_output
@@ -2496,6 +2539,7 @@ impl EditorState {
         let has_sel = self.has_selection();
         let has_text = !text.is_empty();
         let structured_mode = self.active_structured_mode;
+        let auto_close = self.auto_close;
         te_output.response.context_menu(|ui| {
             render_editor_context_menu(
                 ui,
@@ -2505,6 +2549,7 @@ impl EditorState {
                 can_redo,
                 has_sel,
                 has_text,
+                auto_close,
                 i18n,
                 &mut context_actions,
             );
@@ -3024,6 +3069,7 @@ fn render_editor_context_menu(
     can_redo: bool,
     has_sel: bool,
     has_text: bool,
+    auto_close: bool,
     i18n: &I18n,
     actions: &mut Vec<EditorContextAction>,
 ) {
@@ -3102,7 +3148,7 @@ fn render_editor_context_menu(
         }
     }
 
-    if let Some(act) = code_edit::render_line_menu(ui, file_type, i18n) {
+    if let Some(act) = code_edit::render_line_menu(ui, file_type, auto_close, i18n) {
         actions.push(EditorContextAction::Edit(act));
     }
 
@@ -4615,6 +4661,95 @@ mod tests {
         assert_eq!(text, "Hi ok");
         assert!(ed.redo(&ctx, &mut text));
         assert_eq!(text, "Hi ok!");
+    }
+
+    #[test]
+    fn go_to_bracket_moves_caret_between_ends_after_a_frame() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = "def f():
+    for i in range(3):
+        pass
+".to_owned();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    &mut text,
+                    FileType::Code(crate::model::CodeLang::Python),
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let open = text.find("(3)").unwrap();
+        ed.cursor_char = open;
+        ed.go_to_bracket(&ctx, &text);
+        assert_eq!(ed.cursor_char, open + 3);
+        ed.go_to_bracket(&ctx, &text);
+        assert_eq!(ed.cursor_char, open);
+    }
+
+    #[test]
+    fn select_to_bracket_from_menu_selects_after_a_frame() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = "def f():
+    for i in range(3):
+        pass
+".to_owned();
+        let open = text.find("(3)").unwrap();
+        ed.pending_cursor = Some((open + 1, open + 1));
+        let mut frame = |ed: &mut EditorState, text: &mut String| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ed.show_for_file_type(
+                        ui,
+                        text,
+                        FileType::Code(crate::model::CodeLang::Python),
+                        CsvDelimiter::Auto,
+                        true,
+                        None,
+                        &[],
+                        &palette,
+                        ZoomState::default(),
+                        true,
+                        &i18n,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        };
+        frame(&mut ed, &mut text);
+        frame(&mut ed, &mut text);
+        ed.select_to_bracket(&ctx, &text);
+        frame(&mut ed, &mut text);
+        frame(&mut ed, &mut text);
+        let r = egui::TextEdit::load_state(&ctx, EditorState::editor_id())
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        assert_eq!((r.secondary.index.0, r.primary.index.0), (open + 1, open + 2));
     }
 
     #[test]

@@ -154,6 +154,15 @@ pub fn supports_comments(file_type: FileType) -> bool {
     comment_syntax(file_type, "").is_some()
 }
 
+/// File types with bracket matching: JSON and code other than HTML.
+pub fn supports_brackets(file_type: FileType) -> bool {
+    match file_type {
+        FileType::Json => true,
+        FileType::Code(lang) => lang != crate::model::CodeLang::Html,
+        _ => false,
+    }
+}
+
 /// Byte length of a line comment marker at the start of `body`, if it is one we toggle.
 fn comment_marker_len(body: &str, token: &str) -> Option<usize> {
     let head = body.get(..token.len())?;
@@ -658,6 +667,171 @@ fn plan_close_bracket(text: &str, caret: usize, close: char, file_type: FileType
     })
 }
 
+// -- Auto-close ---------------------------------------------------------------
+
+/// Characters after the caret that still let an opening bracket or quote insert its partner.
+const AUTO_CLOSE_BEFORE: &str = ")]};,:";
+
+/// The partner auto-close inserts for `open` in this file type, if any.
+fn auto_pair(open: char, file_type: FileType) -> Option<char> {
+    if !supports_brackets(file_type) {
+        return None;
+    }
+    let code = |pred: fn(CodeLang) -> bool| matches!(file_type, FileType::Code(l) if pred(l));
+    match open {
+        '(' | '[' | '{' => closer_of(open),
+        '"' => Some('"'),
+        // Rust uses `'` for lifetimes far more often than for char literals.
+        '\'' => code(|l| l != CodeLang::Rust).then_some('\''),
+        '`' => code(|l| {
+            matches!(
+                l,
+                CodeLang::JavaScript
+                    | CodeLang::TypeScript
+                    | CodeLang::Go
+                    | CodeLang::Shell
+                    | CodeLang::Sql
+            )
+        })
+        .then_some('`'),
+        _ => None,
+    }
+}
+
+/// Whether `pos` sits inside a string quoted with `q`, judged from the unescaped quotes before it
+/// on its line.
+fn inside_quote(text: &str, pos: usize, q: char) -> bool {
+    let (mut inside, mut escaped) = (false, false);
+    for c in text[line_start(text, pos)..pos].chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == q {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+enum PairAction {
+    /// Put the pair around the selection.
+    Wrap,
+    /// Insert both and leave the caret between them.
+    Insert,
+    /// The closing quote is already there: step over it.
+    Over,
+}
+
+/// Typing an opening bracket or quote: insert its partner too, or wrap the selection. Returns
+/// `None` (plain typing) unless every caret qualifies.
+fn plan_open_pair(text: &str, spans: &[Span], open: char, file_type: FileType) -> Option<Plan> {
+    let close = auto_pair(open, file_type)?;
+    let quote = open == close;
+    let mut actions = Vec::with_capacity(spans.len());
+    for &(a, h) in spans {
+        let (s, e) = (a.min(h), a.max(h));
+        let next = text[e..].chars().next();
+        let prev = text[..s].chars().next_back();
+        let action = if s != e {
+            PairAction::Wrap
+        } else if quote && inside_quote(text, s, open) {
+            // Closing a string: step over a quote that is already there, else type it plainly.
+            if next == Some(close) {
+                PairAction::Over
+            } else {
+                return None;
+            }
+        } else if quote
+            && (prev == Some(open)
+                || (open == '\'' && prev.is_some_and(|c| c.is_alphanumeric() || c == '_')))
+        {
+            // `don't`, or a third quote of a `"""` string.
+            return None;
+        } else if next.is_none_or(|c| c.is_whitespace() || AUTO_CLOSE_BEFORE.contains(c)) {
+            PairAction::Insert
+        } else {
+            return None;
+        };
+        actions.push(action);
+    }
+    let mut edits = Vec::new();
+    let mut out = Vec::with_capacity(spans.len());
+    let mut delta = 0isize;
+    let shift = |p: usize, d: isize| (p as isize + d) as usize;
+    let (ol, cl) = (open.len_utf8() as isize, close.len_utf8() as isize);
+    for (&(a, h), action) in spans.iter().zip(actions) {
+        let (s, e) = (a.min(h), a.max(h));
+        match action {
+            PairAction::Wrap => {
+                edits.push(Edit::insert(s, open));
+                edits.push(Edit::insert(e, close));
+                out.push((shift(a, delta + ol), shift(h, delta + ol)));
+                delta += ol + cl;
+            }
+            PairAction::Insert => {
+                edits.push(Edit::insert(s, format!("{open}{close}")));
+                let p = shift(s, delta + ol);
+                out.push((p, p));
+                delta += ol + cl;
+            }
+            PairAction::Over => {
+                let p = shift(s, delta + cl);
+                out.push((p, p));
+            }
+        }
+    }
+    Some(Plan { edits, spans: out })
+}
+
+/// Typing a closing bracket right before the same bracket steps over it, as long as the line
+/// does not lack a closer (then the typed one is needed).
+fn plan_type_over(text: &str, spans: &[Span], close: char) -> Option<Plan> {
+    let open = match close {
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(spans.len());
+    for &(a, h) in spans {
+        if a != h || !text[h..].starts_with(close) {
+            return None;
+        }
+        let line = &text[line_start(text, h)..line_end(text, h)];
+        if line.matches(close).count() < line.matches(open).count() {
+            return None;
+        }
+        out.push((h + 1, h + 1));
+    }
+    Some(Plan {
+        edits: Vec::new(),
+        spans: out,
+    })
+}
+
+/// Backspace between an empty pair such as `(|)` deletes both halves.
+fn plan_delete_pair(text: &str, spans: &[Span], file_type: FileType) -> Option<Plan> {
+    let mut edits = Vec::with_capacity(spans.len());
+    let mut out = Vec::with_capacity(spans.len());
+    let mut removed = 0;
+    for &(a, h) in spans {
+        let prev = text[..h].chars().next_back();
+        let next = text[h..].chars().next();
+        let (Some(p), Some(n)) = (prev, next) else {
+            return None;
+        };
+        if a != h || auto_pair(p, file_type) != Some(n) {
+            return None;
+        }
+        let (s, e) = (h - p.len_utf8(), h + n.len_utf8());
+        edits.push(Edit::replace(s, e, ""));
+        out.push((s - removed, s - removed));
+        removed += e - s;
+    }
+    Some(Plan { edits, spans: out })
+}
+
 /// Apply sorted `edits` to `text` and return patches in application order.
 fn apply_edits(text: &mut String, edits: &[Edit]) -> Vec<TextPatch> {
     let (Some(first), Some(last)) = (edits.first(), edits.last()) else {
@@ -701,9 +875,23 @@ pub enum CodeCommand {
     Duplicate,
     Newline,
     CloseBracket(char),
+    /// An opening bracket or quote was typed (auto-close).
+    OpenPair(char),
+    /// Backspace, which deletes an empty auto-closed pair as a whole.
+    DeletePair,
+    GoToBracket,
+    SelectToBracket,
 }
 
 impl CodeCommand {
+    /// Commands that stand in for a typed key: when they do nothing, the key is typed as usual.
+    fn is_typing(self) -> bool {
+        matches!(
+            self,
+            Self::CloseBracket(_) | Self::OpenPair(_) | Self::DeletePair
+        )
+    }
+
     /// Command bound to a key press in the focused editor.
     fn from_event(event: &Event) -> Option<Self> {
         if let Event::Text(t) = event {
@@ -711,6 +899,7 @@ impl CodeCommand {
                 "}" => Some(Self::CloseBracket('}')),
                 "]" => Some(Self::CloseBracket(']')),
                 ")" => Some(Self::CloseBracket(')')),
+                "(" | "[" | "{" | "\"" | "'" | "`" => t.chars().next().map(Self::OpenPair),
                 _ => None,
             };
         }
@@ -730,6 +919,10 @@ impl CodeCommand {
             (Key::Enter, false, _, false) => Some(Self::Newline),
             (Key::Slash, true, _, false) => Some(Self::ToggleComment),
             (Key::D, true, true, false) => Some(Self::Duplicate),
+            // Ctrl+Shift+\ arrives as `\` or, with Shift applied, `|`.
+            (Key::Backslash | Key::Pipe, true, true, false) => Some(Self::GoToBracket),
+            (Key::M, true, true, false) => Some(Self::SelectToBracket),
+            (Key::Backspace, false, false, false) => Some(Self::DeletePair),
             (Key::ArrowUp, false, false, true) => Some(Self::MoveUp),
             (Key::ArrowDown, false, false, true) => Some(Self::MoveDown),
             _ => None,
@@ -801,6 +994,29 @@ impl EditorState {
         file_type: FileType,
         cmd: CodeCommand,
     ) -> bool {
+        self.apply_code_command(ctx, text, file_type, cmd) == Some(true)
+    }
+
+    /// Run a command. `None` when it did not apply; otherwise whether `text` changed (stepping
+    /// over a closing bracket only moves the caret).
+    fn apply_code_command(
+        &mut self,
+        ctx: &egui::Context,
+        text: &mut String,
+        file_type: FileType,
+        cmd: CodeCommand,
+    ) -> Option<bool> {
+        match cmd {
+            CodeCommand::GoToBracket => {
+                self.go_to_bracket(ctx, text);
+                return Some(false);
+            }
+            CodeCommand::SelectToBracket => {
+                self.select_to_bracket(ctx, text);
+                return Some(false);
+            }
+            _ => {}
+        }
         let (spans, primary) = self.live_spans(ctx, text);
         let style = detect_indent(text, file_type);
         // Tabs are data in CSV / TSV, so indentation must not touch them.
@@ -817,11 +1033,34 @@ impl EditorState {
             CodeCommand::MoveDown => plan_move(text, &spans, true),
             CodeCommand::Duplicate => plan_duplicate(text, &spans),
             CodeCommand::Newline => Some(plan_newline(text, &spans, file_type, style)),
-            CodeCommand::CloseBracket(c) => plan_close_bracket(text, spans[0].1, c, file_type),
+            CodeCommand::CloseBracket(c) => {
+                let over = if self.auto_close {
+                    plan_type_over(text, &spans, c)
+                } else {
+                    None
+                };
+                over.or_else(|| {
+                    let single_caret = spans.len() == 1 && spans[0].0 == spans[0].1;
+                    if single_caret && self.multi_selection.is_none() {
+                        plan_close_bracket(text, spans[0].1, c, file_type)
+                    } else {
+                        None
+                    }
+                })
+            }
+            CodeCommand::OpenPair(c) if self.auto_close => {
+                plan_open_pair(text, &spans, c, file_type)
+            }
+            CodeCommand::DeletePair if self.auto_close => {
+                plan_delete_pair(text, &spans, file_type)
+            }
+            CodeCommand::OpenPair(_)
+            | CodeCommand::DeletePair
+            | CodeCommand::GoToBracket
+            | CodeCommand::SelectToBracket => None,
         };
-        let Some(plan) = plan else {
-            return false;
-        };
+        let plan = plan?;
+        let changed = !plan.edits.is_empty();
 
         let char_span = |text: &str, s: Span| (byte_to_char(text, s.0), byte_to_char(text, s.1));
         let before = char_span(text, spans[primary]);
@@ -946,12 +1185,12 @@ impl EditorState {
         }
         self.popup_open = false;
         self.code_input.reveal_caret = true;
-        if cmd != CodeCommand::Newline {
+        if cmd != CodeCommand::Newline && !cmd.is_typing() {
             // Not typing: do not let the length change trigger completions.
             self.last_text_len = text.len();
         }
         ctx.request_repaint();
-        true
+        Some(changed)
     }
 
     /// Run code commands from this frame's key presses, before `TextEdit` sees them.
@@ -994,7 +1233,9 @@ impl EditorState {
                 continue;
             };
             if typed_first {
-                if matches!(cmd, CodeCommand::CloseBracket(_)) {
+                // Text typed earlier this frame has not reached `text` yet, so a typing command
+                // would act on stale text: type the key plainly instead.
+                if cmd.is_typing() {
                     kept.push(event);
                 } else {
                     defer = true;
@@ -1002,11 +1243,13 @@ impl EditorState {
                 }
                 continue;
             }
-            let ran = self.run_code_command(ctx, text, file_type, cmd);
-            changed |= ran;
-            if !ran && matches!(cmd, CodeCommand::CloseBracket(_)) {
-                typed_first = true;
-                kept.push(event);
+            match self.apply_code_command(ctx, text, file_type, cmd) {
+                Some(c) => changed |= c,
+                None if cmd.is_typing() => {
+                    typed_first = true;
+                    kept.push(event);
+                }
+                None => {}
             }
         }
         ctx.input_mut(|i| i.events = kept);
@@ -1021,13 +1264,62 @@ impl EditorState {
             // Typing into a column selection is handled by the column editor.
             CodeCommand::Indent => self.rect_selection.is_none_or(|r| !r.is_zero_width()),
             CodeCommand::Newline => self.rect_selection.is_none(),
-            CodeCommand::CloseBracket(_) => {
-                self.rect_selection.is_none()
-                    && self.multi_selection.is_none()
-                    && self.selection_range.is_none()
+            // Typing into a column selection is handled by the column editor; the plans decide
+            // the rest (a selection or several carets fall back to plain typing as needed).
+            CodeCommand::CloseBracket(_) => self.rect_selection.is_none(),
+            CodeCommand::OpenPair(_) | CodeCommand::DeletePair => {
+                self.auto_close && self.rect_selection.is_none()
             }
             _ => true,
         }
+    }
+
+    // -- Go to Bracket ------------------------------------------------------
+
+    /// Move the caret to the matching bracket (or, from inside a pair, to its closing bracket).
+    pub fn go_to_bracket(&mut self, ctx: &egui::Context, text: &str) {
+        let caret = crate::model::char_to_byte(text, self.cursor_char);
+        let Some(target) = self.highlighter.bracket_jump_target(text, caret) else {
+            return;
+        };
+        let c = crate::model::byte_to_char(text, target);
+        self.cursor_char = c;
+        self.selection_range = None;
+        self.rect_selection = None;
+        self.clear_multi_selection();
+        self.pending_cursor = Some((c, c));
+        self.pending_focus = true;
+        self.popup_open = false;
+        self.code_input.reveal_caret = true;
+        ctx.request_repaint();
+    }
+
+    /// Select the contents of the pair around the selection; repeat to take in the brackets and
+    /// then the next pair out. Indentation languages also step through indentation blocks.
+    pub fn select_to_bracket(&mut self, ctx: &egui::Context, text: &str) {
+        let (spans, primary) = self.live_spans(ctx, text);
+        let Some(&(a, h)) = spans.get(primary) else {
+            return;
+        };
+        let Some((s, e)) = self
+            .highlighter
+            .bracket_select_target(text, a.min(h), a.max(h))
+        else {
+            return;
+        };
+        let (s, e) = (
+            crate::model::byte_to_char(text, s),
+            crate::model::byte_to_char(text, e),
+        );
+        self.cursor_char = e;
+        self.selection_range = (s != e).then_some((s, e));
+        self.rect_selection = None;
+        self.clear_multi_selection();
+        self.pending_cursor = Some((s, e));
+        self.pending_focus = true;
+        self.popup_open = false;
+        self.code_input.reveal_caret = true;
+        ctx.request_repaint();
     }
 
     // -- Go to Line ---------------------------------------------------------
@@ -1140,7 +1432,12 @@ fn line_col_to_byte(text: &str, line: usize, col: usize) -> usize {
 }
 
 /// "Lines" submenu and Go to Line, shared by the Edit and context menus.
-pub fn render_line_menu(ui: &mut egui::Ui, file_type: FileType, i18n: &I18n) -> Option<EditAction> {
+pub fn render_line_menu(
+    ui: &mut egui::Ui,
+    file_type: FileType,
+    auto_close: bool,
+    i18n: &I18n,
+) -> Option<EditAction> {
     let mut chosen = None;
     ui.menu_button(i18n.t("edit_menu.lines"), |ui| {
         ui.set_min_width(215.0);
@@ -1192,6 +1489,32 @@ pub fn render_line_menu(ui: &mut egui::Ui, file_type: FileType, i18n: &I18n) -> 
     let goto = egui::Button::new(i18n.t("edit_menu.go_to_line")).shortcut_text("Ctrl+G");
     if ui.add(goto).clicked() {
         chosen = Some(EditAction::GoToLine);
+        ui.close();
+    }
+    let bracket =
+        egui::Button::new(i18n.t("edit_menu.go_to_bracket")).shortcut_text("Ctrl+Shift+\\");
+    if ui
+        .add_enabled(supports_brackets(file_type), bracket)
+        .clicked()
+    {
+        chosen = Some(EditAction::GoToBracket);
+        ui.close();
+    }
+    let select =
+        egui::Button::new(i18n.t("edit_menu.select_to_bracket")).shortcut_text("Ctrl+Shift+M");
+    if ui
+        .add_enabled(supports_brackets(file_type), select)
+        .clicked()
+    {
+        chosen = Some(EditAction::SelectToBracket);
+        ui.close();
+    }
+    let mut on = auto_close;
+    if ui
+        .checkbox(&mut on, i18n.t("edit_menu.auto_close_brackets"))
+        .clicked()
+    {
+        chosen = Some(EditAction::ToggleAutoClose);
         ui.close();
     }
     chosen
@@ -1455,6 +1778,81 @@ mod tests {
             h.frame(vec![Event::Text(close.into())]);
             h.frame(vec![]);
             assert_eq!(h.marked(), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn auto_close_pairs_brackets_and_quotes() {
+        const MD: FileType = FileType::Markdown;
+        for (ft, before, typed, after) in [
+            (RUST, "f|", "(", "f(|)"),
+            (RUST, "f| }", "[", "f[|] }"),
+            (RUST, "|x", "(", "(|x"),
+            (RUST, "f(|)", ")", "f()|"),
+            (RUST, "f(g(|)", ")", "f(g()|)"),
+            (RUST, "let s = |;", "\"", "let s = \"|\";"),
+            (RUST, "let s = \"ab|\";", "\"", "let s = \"ab\"|;"),
+            (RUST, "x: &|", "'", "x: &'|"),
+            (PY, "don|", "'", "don'|"),
+            (PY, "x = |", "'", "x = '|'"),
+            (PY, "x = \"\"|", "\"", "x = \"\"\"|"),
+            (PY, "^abc^", "\"", "\"^abc^\""),
+            (PY, "f^abc^", "(", "f(^abc^)"),
+            (MD, "a|", "(", "a(|"),
+        ] {
+            let mut h = Harness::new(before, ft);
+            h.frame(vec![Event::Text(typed.into())]);
+            h.frame(vec![]);
+            assert_eq!(h.marked(), after, "{before:?} + {typed:?}");
+        }
+    }
+
+    #[test]
+    fn auto_close_can_be_turned_off() {
+        let mut h = Harness::new("f|", RUST);
+        h.ed.auto_close = false;
+        h.frame(vec![Event::Text("(".into())]);
+        h.frame(vec![]);
+        assert_eq!(h.marked(), "f(|");
+        h.frame(vec![Event::Text(")".into())]);
+        h.frame(vec![]);
+        assert_eq!(h.marked(), "f()|");
+    }
+
+    #[test]
+    fn backspace_deletes_an_empty_pair() {
+        for (before, after) in [("f(|)", "f|"), ("s = \"|\"", "s = |"), ("f(|x)", "f|x)")] {
+            let mut h = Harness::new(before, RUST);
+            h.press(Key::Backspace, Modifiers::NONE);
+            assert_eq!(h.marked(), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn typing_a_pair_undoes_in_one_step() {
+        let mut h = Harness::new("f|", RUST);
+        h.frame(vec![Event::Text("(".into())]);
+        h.frame(vec![]);
+        assert_eq!(h.text, "f()");
+        h.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(h.text, "f");
+    }
+
+    #[test]
+    fn select_to_bracket_expands_outward() {
+        let shift_ctrl = Modifiers::COMMAND | Modifiers::SHIFT;
+        let mut h = Harness::new("g{ f(a, b|c) }", RUST);
+        for expected in ["g{ f(^a, bc^) }", "g{ f^(a, bc)^ }", "g{^ f(a, bc) ^}", "g^{ f(a, bc) }^"] {
+            h.press(Key::M, shift_ctrl);
+            assert_eq!(h.marked(), expected);
+        }
+        let mut h = Harness::new("def f():\n    a = 1\n    b|\nx", PY);
+        for expected in [
+            "def f():\n    ^a = 1\n    b^\nx",
+            "^def f():\n    a = 1\n    b^\nx",
+        ] {
+            h.press(Key::M, shift_ctrl);
+            assert_eq!(h.marked(), expected);
         }
     }
 

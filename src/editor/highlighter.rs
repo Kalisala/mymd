@@ -3,6 +3,7 @@ use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
 use egui::{Color32, FontFamily, FontId, Stroke};
 
 use crate::model::{CsvDelimiter, FileType, ThemePalette, ZoomState};
+use crate::editor::brackets::{BracketHighlight, BracketLines, LineBracket, is_bracket};
 use crate::preview::code_lexer::{CodeState, CodeTokenKind, LangKind, scan_code_line};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,8 @@ struct CachedLine {
     depends_on_next_non_ws: bool,
     /// Highlighted spans with byte offsets relative to this line's start.
     spans: Vec<RelativeSpan>,
+    /// `()[]{}` that are code (not inside strings or comments), for bracket matching.
+    brackets: Vec<LineBracket>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -630,6 +633,51 @@ impl IncrementalHighlighter {
         };
     }
 
+    /// True when bracket data is kept for the current file type.
+    pub(crate) fn tracks_brackets(&self) -> bool {
+        match self.lang_ids {
+            LangStyleIds::Json(_) => true,
+            LangStyleIds::Code(ids) => ids.lang.has_bracket_blocks(),
+            _ => false,
+        }
+    }
+
+    /// True for languages whose blocks are set by indentation (Python, YAML).
+    pub(crate) fn uses_indent_blocks(&self) -> bool {
+        matches!(self.lang_ids, LangStyleIds::Code(ids) if ids.lang.has_indent_blocks())
+    }
+
+    /// Bracket pair and block around `caret_byte`, if the highlighter last saw exactly `text`.
+    pub(crate) fn bracket_highlight(&self, text: &str, caret_byte: usize) -> Option<BracketHighlight> {
+        if !self.tracks_brackets() || self.text.len() != text.len() || self.text != text {
+            return None;
+        }
+        let indent = self.uses_indent_blocks();
+        Some(crate::editor::brackets::analyze(self, text, caret_byte, indent))
+    }
+
+    /// Caret position for "Go to Bracket", if the highlighter last saw exactly `text`.
+    pub(crate) fn bracket_jump_target(&self, text: &str, caret_byte: usize) -> Option<usize> {
+        if !self.tracks_brackets() || self.text.len() != text.len() || self.text != text {
+            return None;
+        }
+        crate::editor::brackets::jump_target(self, text, caret_byte)
+    }
+
+    /// Next "Select to Bracket" range for the selection `start..end` (bytes), if the highlighter
+    /// last saw exactly `text`.
+    pub(crate) fn bracket_select_target(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize)> {
+        if !self.tracks_brackets() || self.text.len() != text.len() || self.text != text {
+            return None;
+        }
+        crate::editor::brackets::select_target(self, text, start, end, self.uses_indent_blocks())
+    }
+
     fn materialize_layout_job(&self, wrap_width: f32) -> LayoutJob {
         let mut job = new_layout_job(wrap_width);
         if self.text.is_empty() {
@@ -656,6 +704,20 @@ impl IncrementalHighlighter {
         }
 
         job
+    }
+}
+
+impl BracketLines for IncrementalHighlighter {
+    fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn line_len(&self, line: usize) -> usize {
+        self.lines[line].byte_len
+    }
+
+    fn brackets(&self, line: usize) -> &[LineBracket] {
+        &self.lines[line].brackets
     }
 }
 
@@ -968,6 +1030,7 @@ fn lex_single_line(
     let mut emitter = LineSpanEmitter::new(styles, &mut spans);
     let mut first_non_ws = None;
     let mut depends_on_next_non_ws = false;
+    let mut brackets = Vec::new();
 
     match (&mut *state, lang_ids) {
         (LineState::Markdown { fence }, LangStyleIds::Markdown(ids)) => {
@@ -993,7 +1056,18 @@ fn lex_single_line(
         }
         (LineState::Code(code_state), LangStyleIds::Code(ids)) => {
             let (line, nl) = split_line_ending(full_line);
+            let track = ids.lang.has_bracket_blocks();
             scan_code_line(line, ids.lang, code_state, |len, kind| {
+                if track && kind == CodeTokenKind::Punct && len == 1 {
+                    let at = emitter.cursor;
+                    let b = line.as_bytes()[at];
+                    if is_bracket(b) {
+                        brackets.push(LineBracket {
+                            offset: at as u32,
+                            byte: b,
+                        });
+                    }
+                }
                 emitter.push_id(len, ids.get(kind));
             });
             emitter.push_id(nl.len(), ids.base);
@@ -1005,7 +1079,7 @@ fn lex_single_line(
         (LineState::Json(json_state), LangStyleIds::Json(ids)) => {
             first_non_ws = first_non_ascii_ws_byte(full_line);
             depends_on_next_non_ws =
-                highlight_json_line(&mut emitter, full_line, after_line, json_state, &ids);
+                highlight_json_line(&mut emitter, full_line, after_line, json_state, &ids, &mut brackets);
         }
         _ => {
             emitter.push_id(full_line.len(), 0);
@@ -1021,6 +1095,7 @@ fn lex_single_line(
         first_non_ws,
         depends_on_next_non_ws,
         spans,
+        brackets,
     }
 }
 
@@ -1791,6 +1866,7 @@ fn highlight_json_line(
     after_line: &str,
     state: &mut JsonLineState,
     ids: &JsonStyleIds,
+    brackets: &mut Vec<LineBracket>,
 ) -> bool {
     let bytes = full_line.as_bytes();
     let mut pos = 0usize;
@@ -1821,6 +1897,12 @@ fn highlight_json_line(
         }
 
         if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+            if is_bracket(b) {
+                brackets.push(LineBracket {
+                    offset: pos as u32,
+                    byte: b,
+                });
+            }
             emitter.push_id(1, ids.punct);
             pos += 1;
             continue;
@@ -3201,5 +3283,64 @@ Trailing line without newline";
                 );
             }
         }
+    }
+
+    #[test]
+    fn bracket_data_skips_strings_and_comments_and_follows_edits() {
+        use crate::model::CodeLang;
+        let palette = dummy_palette();
+        let zoom = ZoomState::default();
+        let lex = |hl: &mut IncrementalHighlighter, text: &str, ft: FileType| {
+            hl.build_layout_job(text, ft, CsvDelimiter::Auto, true, 600.0, &palette, zoom);
+        };
+        let rust = FileType::Code(CodeLang::Rust);
+
+        let mut hl = IncrementalHighlighter::new();
+        let text = "fn a() {\n    let s = \"}\"; // }\n    /* { */\n}\n";
+        lex(&mut hl, text, rust);
+        let open = text.find('{').unwrap();
+        let got = hl.bracket_highlight(text, open).unwrap();
+        assert_eq!(got.pair, Some((open, text.rfind('}').unwrap())));
+        // Text the highlighter has not seen gives nothing rather than wrong offsets.
+        assert_eq!(hl.bracket_highlight("fn b() {}", 0), None);
+
+        // After an incremental edit turns the comment into code, the outer `{` is unmatched.
+        let edited = text.replace("/* { */", "{ /* */");
+        lex(&mut hl, &edited, rust);
+        assert!(hl.last_stats().was_incremental);
+        let got = hl.bracket_highlight(&edited, open).unwrap();
+        assert_eq!(got.unmatched, Some(open));
+        assert_eq!(hl.bracket_jump_target(&edited, open), None);
+    }
+
+    #[test]
+    fn bracket_data_for_json_python_and_unsupported_types() {
+        use crate::model::CodeLang;
+        let palette = dummy_palette();
+        let zoom = ZoomState::default();
+        let lex = |hl: &mut IncrementalHighlighter, text: &str, ft: FileType| {
+            hl.build_layout_job(text, ft, CsvDelimiter::Auto, true, 600.0, &palette, zoom);
+        };
+
+        let mut hl = IncrementalHighlighter::new();
+        let json = "{\"a\": \"[}\", \"b\": [1, 2]}";
+        lex(&mut hl, json, FileType::Json);
+        let got = hl.bracket_highlight(json, 0).unwrap();
+        assert_eq!(got.pair, Some((0, json.len() - 1)));
+
+        let py = "def f():\n    x = (1,\n         2)\n    y\n";
+        lex(&mut hl, py, FileType::Code(CodeLang::Python));
+        assert!(hl.uses_indent_blocks());
+        let caret = py.find("    y").unwrap() + 5;
+        let scope = hl.bracket_highlight(py, caret).unwrap().scope.unwrap();
+        assert_eq!(scope.top, 0);
+        assert!(scope.include_bottom_line);
+
+        let html = "<div>(x)</div>";
+        lex(&mut hl, html, FileType::Code(CodeLang::Html));
+        assert_eq!(hl.bracket_highlight(html, 5), None);
+        let md = "(x)";
+        lex(&mut hl, md, FileType::Markdown);
+        assert_eq!(hl.bracket_highlight(md, 0), None);
     }
 }

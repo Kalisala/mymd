@@ -950,6 +950,7 @@ pub struct AppConfig {
     pub show_outline: bool,
     pub side_panel_tab: SidePanelTab,
     pub show_line_numbers: bool,
+    pub auto_close_brackets: bool,
     pub split_ratio: f32,
     pub recent_files: Vec<PathBuf>,
     pub mermaid_style: MermaidStyleConfig,
@@ -973,6 +974,7 @@ impl Default for AppConfig {
             show_outline: false,
             side_panel_tab: SidePanelTab::Files,
             show_line_numbers: true,
+            auto_close_brackets: true,
             split_ratio: 0.5,
             recent_files: Vec::new(),
             mermaid_style: MermaidStyleConfig::default(),
@@ -1065,6 +1067,9 @@ pub enum EditAction {
     MoveLineDown,
     DuplicateLine,
     GoToLine,
+    GoToBracket,
+    SelectToBracket,
+    ToggleAutoClose,
     TriggerCompletions,
     RevealInPreview,
 }
@@ -1079,6 +1084,8 @@ pub struct EditCapabilities {
     pub can_delete: bool,
     pub can_select_all: bool,
     pub can_reveal_in_preview: bool,
+    /// Whether bracket and quote auto-close is on (shown as a check in the Lines menu).
+    pub auto_close: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

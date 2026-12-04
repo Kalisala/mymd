@@ -436,6 +436,7 @@ impl MyMdApp {
             can_delete: has_editor_sel,
             can_select_all: editor_visible && !self.doc.content.is_empty(),
             can_reveal_in_preview: file_type.supports_preview(),
+            auto_close: self.config.auto_close_brackets,
         }
     }
 
@@ -558,6 +559,20 @@ impl MyMdApp {
                 }
             }
             EditAction::GoToLine => self.open_goto_line(ctx),
+            EditAction::GoToBracket => {
+                if editor_visible {
+                    self.editor.go_to_bracket(ctx, &self.doc.content);
+                }
+            }
+            EditAction::SelectToBracket => {
+                if editor_visible {
+                    self.editor.select_to_bracket(ctx, &self.doc.content);
+                }
+            }
+            EditAction::ToggleAutoClose => {
+                self.config.auto_close_brackets = !self.config.auto_close_brackets;
+                self.editor.auto_close = self.config.auto_close_brackets;
+            }
             EditAction::TriggerCompletions => {
                 if editor_visible && file_type == FileType::Markdown {
                     self.editor.trigger_completions();
@@ -2354,6 +2369,7 @@ impl MyMdApp {
 impl eframe::App for MyMdApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.editor.auto_close = self.config.auto_close_brackets;
 
         if self.pending_clear_undo {
             self.pending_clear_undo = false;

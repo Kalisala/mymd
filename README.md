@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.7.8-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.7.9-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
@@ -32,7 +32,8 @@
   - **`Alt + Drag` straight downward**: Creates synchronized blinking multi-cursors across lines.
   - **`Alt + Drag` across an area** (or **`Alt + Shift + Arrows`**): Visual-row rectangular/box selection supporting `Tab` indent, `Shift+Tab` outdent, `Delete`/`Backspace`, typing replacement, `Enter`, copy/cut, and row-by-row paste.
   - **`Ctrl + Click` / `Ctrl + Drag` / `Ctrl + D` / `Ctrl + Alt + ↑/↓`**: Add/toggle arbitrary carets, disjoint selections, or next matching word occurrences.
-- **Code Editing Commands**: Smart `Tab` / `Shift+Tab` indentation (auto-detecting tabs vs. spaces per file), `Ctrl+/` line & block comment toggling, `Alt+↑` / `Alt+↓` line moving, `Ctrl+Shift+D` line duplication, auto-indenting `Enter`, closing-bracket alignment, and `Ctrl+G` Go to Line (`line` or `line:col`).
+- **Code Editing Commands**: Smart `Tab` / `Shift+Tab` indentation (auto-detecting tabs vs. spaces per file), `Ctrl+/` line & block comment toggling, `Alt+↑` / `Alt+↓` line moving, `Ctrl+Shift+D` line duplication, auto-indenting `Enter`, closing-bracket alignment, bracket & quote auto-close (type-over, pair delete, wrap selection; toggleable), and `Ctrl+G` Go to Line (`line` or `line:col`).
+- **Bracket Matching & Block Guides**: Matching-pair outlines, unmatched brackets in the danger color, and a block guide line plus gutter bar for the block around the caret (wrap-aware). Python and YAML use indentation blocks. `Ctrl+Shift+\` jumps to the matching bracket; `Ctrl+Shift+M` selects outward from bracket contents to whole pairs (and indentation blocks). Brackets in strings and comments are ignored.
 - **Find & Replace**: Incremental search (`Ctrl+F` / `Ctrl+H`) with case-sensitive, whole-word, replace, replace-all (single atomic undo), and high-contrast hit rows.
 - **Visual Line Diff & Atomic Undo**: Live gutter & background diff indicators against the last-saved baseline, diff-based memory-efficient undo/redo, and crash-safe saving that preserves UTF-8 BOM and `CRLF`/`LF` line endings.
 - **IntelliSense & Drag-and-Drop**: Trigger completions with `Ctrl+Space` or `/`, `[`, `#`, `:`, `` ``` `` (headings, relative file paths, emojis, code languages, Markdown snippets). Drop `.md`/text files to open them or drop images (`.png`, `.jpg`, `.svg`, `.webp`) to insert relative Markdown image links.
@@ -80,6 +81,8 @@
 | | `Ctrl+/` | Toggle line or block comment |
 | | `Alt+↑` / `Alt+↓` | Move line(s) up / down |
 | | `Ctrl+Shift+D` | Duplicate line(s) below |
+| | `Ctrl+Shift+\` | Go to matching bracket |
+| | `Ctrl+Shift+M` | Select to bracket (repeat to expand) |
 | | `Ctrl+Space` | Trigger IntelliSense completions |
 | **Zoom** | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / Zoom out / Reset (`Ctrl + Scroll` also supported) |
 

@@ -1363,7 +1363,7 @@ fn render_edit_menu(
             }
         }
 
-        if let Some(act) = render_line_menu(ui, file_type, i18n) {
+        if let Some(act) = render_line_menu(ui, file_type, caps.auto_close, i18n) {
             actions.push(ToolbarAction::Edit(act));
         }
 

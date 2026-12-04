@@ -83,6 +83,17 @@ pub(crate) enum LangKind {
 }
 
 impl LangKind {
+    /// Languages where `()[]{}` pairs are worth matching in the editor. Markup, diagrams and
+    /// plain text are left out.
+    pub(crate) fn has_bracket_blocks(self) -> bool {
+        !matches!(self, Self::XmlHtml | Self::Mermaid | Self::Plain)
+    }
+
+    /// Languages whose blocks are set by indentation.
+    pub(crate) fn has_indent_blocks(self) -> bool {
+        matches!(self, Self::Python | Self::Yaml)
+    }
+
     pub(crate) fn from_tag(lang: Option<&str>) -> Self {
         match lang {
             Some("rs" | "rust") => Self::Rust,
