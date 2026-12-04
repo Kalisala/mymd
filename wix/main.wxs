@@ -130,6 +130,8 @@
             </Feature>
         </Feature>
 
+        <WixVariable Id="WixUIBannerBmp" Value="wix\banner.bmp" />
+        <WixVariable Id="WixUIDialogBmp" Value="wix\dialog.bmp" />
         <ui:WixUI Id="WixUI_FeatureTree" />
         <UI>
             <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Order="99" Condition="1" />
