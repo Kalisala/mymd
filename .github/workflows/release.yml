@@ -1,0 +1,132 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+      notes:
+        description: "Release notes (leave empty to auto-generate)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create as draft release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-msi:
+    name: Build & Publish WiX MSI (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX Toolset & UI extension
+        shell: pwsh
+        run: |
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix
+          }
+          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          if (Test-Path $dotnetTools) {
+            $env:PATH = "$dotnetTools;$env:PATH"
+            "$dotnetTools" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+          $wixVer = ((wix --version).Trim() -split '\+')[0]
+          wix extension add -g "WixToolset.UI.wixext/$wixVer"
+
+      - name: Resolve version and release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse package version from Cargo.toml."
+          }
+          $version = $Matches[1]
+
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+            if ($tag -ne "v$version") {
+              throw "Tag '$tag' does not match Cargo.toml version 'v$version'."
+            }
+          } else {
+            $inputTag = "${{ inputs.tag }}".Trim()
+            $tag = if ($inputTag) { $inputTag } else { "v$version" }
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build and validate WiX MSI
+        shell: pwsh
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          .\wix\build-msi.ps1 -Build -Arch x64 -Notes "$env:RELEASE_NOTES"
+
+      - name: Publish MSI to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+          IS_DRAFT: ${{ inputs.draft }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $msi = "target\wix\mymd-$env:RELEASE_VERSION-x86_64.msi"
+          $meta = "$msi.json"
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view "$env:RELEASE_TAG" 2>&1 | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            gh release upload "$env:RELEASE_TAG" $msi $meta --clobber
+          } else {
+            $args = @(
+              "release", "create", "$env:RELEASE_TAG",
+              $msi, $meta,
+              "--target", "${{ github.sha }}",
+              "--title", "MyMD v$env:RELEASE_VERSION"
+            )
+            if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_NOTES)) {
+              $args += @("--notes", $env:RELEASE_NOTES)
+            } else {
+              $args += "--generate-notes"
+            }
+            if ($env:IS_DRAFT -eq "true") {
+              $args += "--draft"
+            }
+            if ($env:IS_PRERELEASE -eq "true") {
+              $args += "--prerelease"
+            }
+            gh @args
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release publish failed with exit code $LASTEXITCODE"
+          }

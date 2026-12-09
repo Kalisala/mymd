@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.7.12-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.7.13-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
@@ -58,7 +58,7 @@
 
 ### Lightweight Native Packaging & Auto-Updates
 - **Single-Binary Release**: Static CRT, `opt-level = "z"`, fat LTO, and stripped symbols keep the Windows executable around ~3.4 MB MSI.
-- **Non-Blocking Auto-Updater**: Windows-native WinHTTP updater with SHA-256 verification, OLE/MSI header validation, quiet status-bar feedback, and a pure-Rust handoff installer helper.
+- **Non-Blocking Auto-Updater**: Windows-native WinHTTP updater checking GitHub Releases with SHA-256 verification, OLE/MSI header validation, quiet status-bar feedback, and a pure-Rust handoff installer helper.
 
 ---
 
@@ -111,13 +111,19 @@ cargo test
 cargo build --release
 ```
 
-### Build Windows MSI Installer
+### Build & Publish Windows MSI Installer
 
 ```powershell
+# Build MSI and SHA-256 metadata locally
 .\wix\build-msi.ps1 -Build -Arch x64 -Notes "Release notes here"
+
+# Build and publish directly to a GitHub Release via GitHub CLI (`gh`)
+.\wix\build-msi.ps1 -Build -Arch x64 -Notes "Release notes here" -Publish
 ```
 
-Outputs `target\wix\mymd-<version>-x86_64.msi` and its accompanying SHA-256 metadata manifest `mymd-<version>-x86_64.msi.json`.
+Outputs `target\wix\mymd-<version>-x86_64.msi` and its accompanying SHA-256 metadata manifest `mymd-<version>-x86_64.msi.json`. With `-Publish`, both files are uploaded to the `v<version>` GitHub Release (pass `-Tag <tag> -Clobber` to update an existing release, or `-Draft` / `-Prerelease` as needed).
+
+You can also push a version tag (`git tag v<version> && git push origin v<version>`) or trigger `.github/workflows/release.yml` manually to build and publish the MSI on GitHub Actions.
 
 ---
 

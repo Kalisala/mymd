@@ -4829,7 +4829,7 @@ mod tests {
             file_name: "mymd-0.5.6-x86_64.msi".to_owned(),
             size_bytes: 3_530_752,
             sha256: "0".repeat(64),
-            download_url: "https://drive.usercontent.google.com/download?id=abc&export=download&confirm=t".to_owned(),
+            download_url: "https://github.com/Kalisala/mymd/releases/download/v0.5.6/mymd-0.5.6-x86_64.msi".to_owned(),
             notes: "Added auto-updater.".to_owned(),
             published_at: String::new(),
         };

@@ -4,7 +4,14 @@ param(
     [ValidateSet("x64", "arm64", "x86")]
     [string]$Arch = "x64",
     [string]$TargetBinDir = "target\release",
-    [string]$Notes = ""
+    [string]$Notes = "",
+    [switch]$Publish,
+    [string]$Tag = "",
+    [string]$ReleaseTitle = "",
+    [string]$Repo = "",
+    [switch]$Draft,
+    [switch]$Prerelease,
+    [switch]$Clobber
 )
 
 Set-StrictMode -Version Latest
@@ -103,6 +110,80 @@ try {
     Write-Host "Built: $($msi.FullName) ($([math]::Round($msi.Length / 1MB, 2)) MB)"
     Write-Host "Meta:  $((Get-Item $metaPath).FullName)"
     Write-Host "SHA256: $hash"
+
+    if ($Publish) {
+        if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+            throw "GitHub CLI ('gh') not found in PATH. Install it from https://cli.github.com/ and run 'gh auth login'."
+        }
+
+        $releaseTag = if ([string]::IsNullOrWhiteSpace($Tag)) { "v$version" } else { $Tag.Trim() }
+        $title = if ([string]::IsNullOrWhiteSpace($ReleaseTitle)) { "MyMD v$version" } else { $ReleaseTitle.Trim() }
+        $repoArgs = if ([string]::IsNullOrWhiteSpace($Repo)) { @() } else { @("--repo", $Repo.Trim()) }
+
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & gh release view $releaseTag @repoArgs 2>&1 | Out-Null
+        $releaseExists = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = $prevEap
+
+        if ($releaseExists) {
+            if (-not $Clobber) {
+                throw "GitHub release '$releaseTag' already exists. Pass -Clobber to upload/replace assets on the existing release."
+            }
+
+            Write-Host "Uploading MSI assets to existing GitHub release '$releaseTag'..."
+            & gh release upload $releaseTag $msi.FullName $metaFullPath --clobber @repoArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "gh release upload failed with exit code $LASTEXITCODE"
+            }
+
+            $editArgs = @("release", "edit", $releaseTag)
+            $needsEdit = $false
+            if (-not [string]::IsNullOrWhiteSpace($ReleaseTitle)) {
+                $editArgs += @("--title", $title)
+                $needsEdit = $true
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Notes)) {
+                $editArgs += @("--notes", $Notes)
+                $needsEdit = $true
+            }
+            if ($needsEdit) {
+                $editArgs += $repoArgs
+                & gh @editArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "gh release edit failed with exit code $LASTEXITCODE"
+                }
+            }
+        }
+        else {
+            Write-Host "Creating GitHub release '$releaseTag' ($title)..."
+            $createArgs = @(
+                "release", "create", $releaseTag,
+                $msi.FullName, $metaFullPath,
+                "--title", $title
+            )
+            if (-not [string]::IsNullOrWhiteSpace($Notes)) {
+                $createArgs += @("--notes", $Notes)
+            }
+            else {
+                $createArgs += "--generate-notes"
+            }
+            if ($Draft) {
+                $createArgs += "--draft"
+            }
+            if ($Prerelease) {
+                $createArgs += "--prerelease"
+            }
+            $createArgs += $repoArgs
+
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "gh release create failed with exit code $LASTEXITCODE"
+            }
+        }
+
+        Write-Host "Published to GitHub release '$releaseTag'."
+    }
 }
 finally {
     Pop-Location

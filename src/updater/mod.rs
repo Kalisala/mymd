@@ -1,4 +1,4 @@
-//! Non-blocking Google Drive / Google Apps Script auto-updater using Windows-native WinHTTP.
+//! Non-blocking GitHub Releases auto-updater using Windows-native WinHTTP.
 //!
 //! Startup behavior:
 //! - Construction (`UpdaterController::new()`) performs zero I/O and spawns zero threads.
@@ -21,12 +21,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{AppConfig, PendingUpdateRecord};
 
-/// Deployed Google Apps Script Web App `/exec` URL serving the latest MyMD release
-/// manifest from Google Drive.
+/// GitHub Releases REST API URL serving the latest published MyMD release.
 ///
 /// You can also override it at runtime without recompiling by setting `"update_feed_url"`
-/// in `%APPDATA%\mymd\config.json`.
-pub const DEFAULT_UPDATE_FEED_URL: &str = "https://script.google.com/macros/s/AKfycbw2ZSHZrXNbkOtpc9c39FIcEgGsKdIX291oRuV1HHQ_M53viNUxzue40To6urIYkmIOQw/exec";
+/// in `%APPDATA%\mymd\config.json` (either another GitHub Releases API endpoint or a direct
+/// JSON manifest URL).
+pub const DEFAULT_UPDATE_FEED_URL: &str =
+    "https://api.github.com/repos/Kalisala/mymd/releases/latest";
 
 /// Current compiled package version (matches Cargo.toml and WiX MSI version).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -45,8 +46,8 @@ pub const UP_TO_DATE_DISPLAY_DURATION: Duration = Duration::from_secs(8);
 /// Windows Installer (OLE Compound File) magic header.
 pub const MSI_MAGIC_HEADER: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
-/// Maximum JSON manifest size accepted from Apps Script (256 KiB).
-const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// Maximum JSON manifest / GitHub release payload size accepted (512 KiB).
+const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 
 /// Maximum MSI download size accepted (100 MiB).
 const MAX_MSI_BYTES: u64 = 100 * 1024 * 1024;
@@ -102,7 +103,7 @@ impl fmt::Display for SemVer {
     }
 }
 
-/// JSON payload returned by the Google Apps Script Web App.
+/// Normalized release manifest produced from the GitHub Releases API (or a direct JSON manifest).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UpdateManifest {
     pub version: String,
@@ -122,20 +123,164 @@ pub struct UpdateManifest {
 }
 
 #[derive(Debug, Deserialize)]
-struct FeedErrorEnvelope {
-    error: String,
+struct GitHubRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
 }
 
-/// Parse an Apps Script JSON response into an `UpdateManifest` (or surface an `{ "error": ... }` envelope).
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    digest: Option<String>,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SidecarManifestMeta {
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    notes: String,
+}
+
+fn arch_msi_suffixes(arch: &str) -> &'static [&'static str] {
+    match arch {
+        "x86_64" => &["-x86_64.msi", "-x64.msi"],
+        "aarch64" => &["-aarch64.msi", "-arm64.msi"],
+        "x86" => &["-x86.msi"],
+        _ => &[],
+    }
+}
+
+fn strip_msi_arch_suffix<'a>(file_name: &'a str, arch: &str) -> Option<&'a str> {
+    let lower = file_name.to_ascii_lowercase();
+    for suffix in arch_msi_suffixes(arch) {
+        if lower.ends_with(suffix) {
+            return Some(&file_name[..file_name.len() - suffix.len()]);
+        }
+    }
+    let dynamic_suffix = format!("-{}.msi", arch.to_ascii_lowercase());
+    if lower.ends_with(&dynamic_suffix) {
+        return Some(&file_name[..file_name.len() - dynamic_suffix.len()]);
+    }
+    None
+}
+
+fn extract_version_from_msi_name(file_name: &str, arch: &str) -> Option<SemVer> {
+    let stem = strip_msi_arch_suffix(file_name, arch)?;
+    let ver_part = if stem.len() >= 5 && stem[..5].eq_ignore_ascii_case("mymd-") {
+        &stem[5..]
+    } else {
+        stem
+    };
+    SemVer::parse(ver_part)
+}
+
+fn extract_version_from_release(
+    release: &GitHubRelease,
+    asset_name: &str,
+    arch: &str,
+) -> Option<SemVer> {
+    if let Some(v) = extract_version_from_msi_name(asset_name, arch) {
+        return Some(v);
+    }
+    if let Some(v) = SemVer::parse(&release.tag_name) {
+        return Some(v);
+    }
+    for token in release.name.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        if let Some(v) = SemVer::parse(cleaned) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn extract_sha256_from_digest(digest: Option<&str>) -> Option<String> {
+    let raw = digest?.trim();
+    let hex = if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("sha256:") {
+        &raw[7..]
+    } else {
+        raw
+    };
+    is_valid_sha256_hex(hex).then(|| hex.to_ascii_lowercase())
+}
+
+fn validate_download_url(url: &str) -> Result<(), String> {
+    let parsed_url = http::parse_https_url(url)?;
+    if !http::is_allowed_download_host(&parsed_url.host) {
+        return Err(format!(
+            "Refusing update download from untrusted host '{}'.",
+            parsed_url.host
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a GitHub Releases JSON response (or direct `UpdateManifest` JSON) for `current_arch()`.
 pub fn parse_manifest_json(raw: &str) -> Result<UpdateManifest, String> {
+    parse_manifest_json_for_arch(raw, current_arch())
+}
+
+/// Parse a GitHub Releases JSON response (or direct `UpdateManifest` JSON) for the given architecture.
+pub fn parse_manifest_json_for_arch(raw: &str, arch: &str) -> Result<UpdateManifest, String> {
+    parse_manifest_json_for_arch_with_sidecar(raw, arch, |_| {
+        Err("GitHub release asset is missing a SHA-256 digest.".to_owned())
+    })
+}
+
+fn parse_manifest_json_for_arch_with_sidecar<F>(
+    raw: &str,
+    arch: &str,
+    mut fetch_sidecar: F,
+) -> Result<UpdateManifest, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    if let Ok(err_env) = serde_json::from_str::<FeedErrorEnvelope>(raw)
-        && !err_env.error.trim().is_empty()
-    {
-        return Err(err_env.error);
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|err| format!("Invalid update manifest JSON: {err}"))?;
+
+    if let Some(obj) = value.as_object() {
+        if let Some(err_msg) = obj
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(err_msg.to_owned());
+        }
+
+        if !obj.contains_key("assets")
+            && !obj.contains_key("download_url")
+            && let Some(gh_msg) = obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Err(format!("GitHub API error: {gh_msg}"));
+        }
+
+        if obj.get("assets").is_some_and(|v| v.is_array()) {
+            let release: GitHubRelease = serde_json::from_value(value)
+                .map_err(|err| format!("Invalid GitHub release JSON: {err}"))?;
+            return resolve_github_release(release, arch, &mut fetch_sidecar);
+        }
     }
 
-    let manifest: UpdateManifest = serde_json::from_str(raw)
+    let manifest: UpdateManifest = serde_json::from_value(value)
         .map_err(|err| format!("Invalid update manifest JSON: {err}"))?;
 
     if SemVer::parse(&manifest.version).is_none() {
@@ -147,15 +292,94 @@ pub fn parse_manifest_json(raw: &str) -> Result<UpdateManifest, String> {
     if !is_valid_sha256_hex(&manifest.sha256) {
         return Err("Update manifest is missing a valid SHA-256 checksum.".to_owned());
     }
-    let parsed_url = http::parse_https_url(&manifest.download_url)?;
-    if !http::is_allowed_download_host(&parsed_url.host) {
+    validate_download_url(&manifest.download_url)?;
+
+    Ok(manifest)
+}
+
+fn resolve_github_release<F>(
+    release: GitHubRelease,
+    arch: &str,
+    fetch_sidecar: &mut F,
+) -> Result<UpdateManifest, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let matching_indices: Vec<usize> = release
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, asset)| strip_msi_arch_suffix(&asset.name, arch).is_some())
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if matching_indices.is_empty() {
         return Err(format!(
-            "Refusing update download from untrusted host '{}'.",
-            parsed_url.host
+            "No Windows installer (.msi) found in the GitHub release for architecture '{arch}'."
         ));
     }
 
-    Ok(manifest)
+    let mut best: Option<(usize, SemVer)> = None;
+    for idx in matching_indices {
+        if let Some(ver) = extract_version_from_release(&release, &release.assets[idx].name, arch)
+            && best.is_none_or(|(_, cur)| ver > cur)
+        {
+            best = Some((idx, ver));
+        }
+    }
+
+    let Some((best_idx, version)) = best else {
+        return Err(format!(
+            "GitHub release '{}' does not contain a valid semantic version.",
+            release.tag_name
+        ));
+    };
+
+    let asset = &release.assets[best_idx];
+    validate_download_url(&asset.browser_download_url)?;
+
+    let mut sidecar_notes = String::new();
+    let sha256 = if let Some(digest_sha) = extract_sha256_from_digest(asset.digest.as_deref()) {
+        digest_sha
+    } else {
+        let sidecar_name = format!("{}.json", asset.name);
+        let sidecar_asset = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(&sidecar_name))
+            .ok_or_else(|| {
+                "GitHub release asset is missing a valid SHA-256 checksum.".to_owned()
+            })?;
+        validate_download_url(&sidecar_asset.browser_download_url)?;
+        let sidecar_raw = fetch_sidecar(&sidecar_asset.browser_download_url)?;
+        let sidecar_raw = sidecar_raw.strip_prefix('\u{FEFF}').unwrap_or(&sidecar_raw);
+        let meta: SidecarManifestMeta = serde_json::from_str(sidecar_raw)
+            .map_err(|err| format!("Invalid release checksum metadata JSON: {err}"))?;
+        if !is_valid_sha256_hex(&meta.sha256) {
+            return Err("Release checksum metadata is missing a valid SHA-256 checksum.".to_owned());
+        }
+        sidecar_notes = meta.notes.trim().to_owned();
+        meta.sha256.trim().to_ascii_lowercase()
+    };
+
+    let notes = release
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(sidecar_notes);
+
+    Ok(UpdateManifest {
+        version: version.to_string(),
+        arch: arch.to_owned(),
+        file_name: asset.name.clone(),
+        size_bytes: asset.size,
+        sha256,
+        download_url: asset.browser_download_url.clone(),
+        notes,
+        published_at: release.published_at.unwrap_or_default(),
+    })
 }
 
 pub fn is_valid_sha256_hex(s: &str) -> bool {
@@ -171,7 +395,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-/// Resolve the active Apps Script feed URL from config override or compiled default.
+/// Resolve the active update feed URL from config override or compiled GitHub Releases default.
 pub fn effective_feed_url(config: &AppConfig) -> Option<String> {
     config
         .update_feed_url
@@ -185,10 +409,9 @@ pub fn effective_feed_url(config: &AppConfig) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Append `?arch=<arch>` (or `&arch=<arch>`) to the Apps Script feed URL.
-pub fn build_feed_request_url(base_url: &str, arch: &str) -> String {
-    let sep = if base_url.contains('?') { '&' } else { '?' };
-    format!("{base_url}{sep}arch={arch}")
+/// Normalize the configured update feed URL for the request.
+pub fn build_feed_request_url(base_url: &str, _arch: &str) -> String {
+    base_url.trim().to_owned()
 }
 
 /// Current UI-facing state of the updater.
@@ -544,8 +767,13 @@ impl UpdaterController {
                 cleanup_stale_update_files();
             }
 
-            let result = http::get_text(&request_url, &user_agent, MAX_MANIFEST_BYTES)
-                .and_then(|body| parse_manifest_json(&body));
+            let result = http::get_text(&request_url, &user_agent, MAX_MANIFEST_BYTES).and_then(
+                |body| {
+                    parse_manifest_json_for_arch_with_sidecar(&body, current_arch(), |sidecar_url| {
+                        http::get_text(sidecar_url, &user_agent, MAX_MANIFEST_BYTES)
+                    })
+                },
+            );
 
             let event = match result {
                 Ok(manifest) => UpdateEvent::CheckSucceeded { manual, manifest },
@@ -1246,20 +1474,26 @@ mod tests {
             "file_name": "mymd-0.5.4-x86_64.msi",
             "size_bytes": 3530752,
             "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "download_url": "https://drive.usercontent.google.com/download?id=abc123&export=download&confirm=t",
+            "download_url": "https://github.com/Kalisala/mymd/releases/download/v0.5.4/mymd-0.5.4-x86_64.msi",
             "notes": "Bug fixes"
         }"#;
         let m = parse_manifest_json(valid).unwrap();
         assert_eq!(m.version, "0.5.4");
         assert_eq!(m.notes, "Bug fixes");
 
-        // Apps Script error envelope
+        // Error envelopes (custom + GitHub API)
         let err_json = r#"{"error": "No release found for arch: x86_64"}"#;
         assert!(parse_manifest_json(err_json).unwrap_err().contains("No release found"));
 
-        // Untrusted host rejected
-        let evil_host = valid.replace("drive.usercontent.google.com", "evil.example.com");
+        let gh_err = r#"{"message": "Not Found"}"#;
+        assert!(parse_manifest_json(gh_err).unwrap_err().contains("Not Found"));
+
+        // Untrusted host rejected (including legacy Google Drive host)
+        let evil_host = valid.replace("github.com", "evil.example.com");
         assert!(parse_manifest_json(&evil_host).unwrap_err().contains("untrusted host"));
+
+        let gdrive_host = valid.replace("github.com", "drive.usercontent.google.com");
+        assert!(parse_manifest_json(&gdrive_host).unwrap_err().contains("untrusted host"));
 
         // Bad SHA-256 rejected
         let bad_sha = valid.replace(
@@ -1270,17 +1504,101 @@ mod tests {
     }
 
     #[test]
-    fn feed_url_resolution_and_query_building() {
+    fn parses_github_release_with_digest_and_sidecar_fallback() {
+        let gh_release = r#"{
+            "tag_name": "Beta",
+            "name": "MyMD ver 0.7.12",
+            "body": "First installer release, still adding features.",
+            "published_at": "2026-12-04T10:01:56Z",
+            "assets": [
+                {
+                    "name": "mymd-0.7.12-x86_64.msi",
+                    "size": 4055040,
+                    "digest": "sha256:ea86f58ba680f4de873036b5f4ac4593df3874a663e756ad605693e69037cddd",
+                    "browser_download_url": "https://github.com/Kalisala/mymd/releases/download/Beta/mymd-0.7.12-x86_64.msi"
+                },
+                {
+                    "name": "mymd-0.7.11-x86_64.msi",
+                    "size": 4000000,
+                    "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "browser_download_url": "https://github.com/Kalisala/mymd/releases/download/Beta/mymd-0.7.11-x86_64.msi"
+                }
+            ]
+        }"#;
+
+        let manifest = parse_manifest_json_for_arch(gh_release, "x86_64").unwrap();
+        assert_eq!(manifest.version, "0.7.12");
+        assert_eq!(manifest.arch, "x86_64");
+        assert_eq!(manifest.file_name, "mymd-0.7.12-x86_64.msi");
+        assert_eq!(manifest.size_bytes, 4_055_040);
+        assert_eq!(
+            manifest.sha256,
+            "ea86f58ba680f4de873036b5f4ac4593df3874a663e756ad605693e69037cddd"
+        );
+        assert_eq!(
+            manifest.download_url,
+            "https://github.com/Kalisala/mymd/releases/download/Beta/mymd-0.7.12-x86_64.msi"
+        );
+        assert_eq!(manifest.notes, "First installer release, still adding features.");
+        assert_eq!(manifest.published_at, "2026-12-04T10:01:56Z");
+
+        // Missing arch returns a clear error
+        assert!(
+            parse_manifest_json_for_arch(gh_release, "aarch64")
+                .unwrap_err()
+                .contains("aarch64")
+        );
+
+        // When asset.digest is omitted, falls back to the .msi.json sidecar asset
+        let gh_without_digest = r#"{
+            "tag_name": "v0.8.0",
+            "name": "MyMD v0.8.0",
+            "body": "",
+            "published_at": "2026-12-10T00:00:00Z",
+            "assets": [
+                {
+                    "name": "mymd-0.8.0-x86_64.msi",
+                    "size": 4100000,
+                    "browser_download_url": "https://github.com/Kalisala/mymd/releases/download/v0.8.0/mymd-0.8.0-x86_64.msi"
+                },
+                {
+                    "name": "mymd-0.8.0-x86_64.msi.json",
+                    "size": 250,
+                    "browser_download_url": "https://github.com/Kalisala/mymd/releases/download/v0.8.0/mymd-0.8.0-x86_64.msi.json"
+                }
+            ]
+        }"#;
+
+        let sidecar = parse_manifest_json_for_arch_with_sidecar(
+            gh_without_digest,
+            "x86_64",
+            |url| {
+                assert!(url.ends_with("mymd-0.8.0-x86_64.msi.json"));
+                Ok(r#"{"sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "notes": "From sidecar"}"#.to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(sidecar.version, "0.8.0");
+        assert_eq!(
+            sidecar.sha256,
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        );
+        assert_eq!(sidecar.notes, "From sidecar");
+    }
+
+    #[test]
+    fn feed_url_resolution_and_normalization() {
         let mut cfg = AppConfig::default();
-        cfg.update_feed_url = Some("https://script.google.com/macros/s/test/exec".to_owned());
+        assert_eq!(
+            effective_feed_url(&cfg).as_deref(),
+            Some(DEFAULT_UPDATE_FEED_URL)
+        );
+        cfg.update_feed_url =
+            Some("https://api.github.com/repos/Kalisala/mymd/releases/tags/v0.7.12".to_owned());
         let url = effective_feed_url(&cfg).unwrap();
         assert_eq!(
             build_feed_request_url(&url, "x86_64"),
-            "https://script.google.com/macros/s/test/exec?arch=x86_64"
-        );
-        assert_eq!(
-            build_feed_request_url("https://script.google.com/exec?foo=1", "aarch64"),
-            "https://script.google.com/exec?foo=1&arch=aarch64"
+            "https://api.github.com/repos/Kalisala/mymd/releases/tags/v0.7.12"
         );
     }
 

@@ -86,22 +86,21 @@ pub fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
     })
 }
 
-/// Allowlist of trusted Google Drive / Google Apps Script download hosts.
+/// Allowlist of trusted GitHub Releases download hosts.
 pub fn is_allowed_download_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
         h.as_str(),
-        "drive.usercontent.google.com"
-            | "drive.google.com"
-            | "docs.google.com"
-            | "docs.googleusercontent.com"
-            | "script.google.com"
-            | "script.googleusercontent.com"
-    ) || h.ends_with(".googleusercontent.com")
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
 }
 
 /// Validate initial magic bytes (e.g. MSI OLE header) and return a clear diagnostic if
-/// Google Drive returned an HTML error/quota page instead of the installer binary.
+/// the server returned an HTML error page instead of the installer binary.
 pub fn validate_magic_prefix(prefix: &[u8], expected: &[u8]) -> Result<(), String> {
     if prefix.len() >= expected.len() && &prefix[..expected.len()] == expected {
         return Ok(());
@@ -114,7 +113,7 @@ pub fn validate_magic_prefix(prefix: &[u8], expected: &[u8]) -> Result<(), Strin
         || trimmed.starts_with('<')
     {
         return Err(
-            "Google Drive returned a web page instead of the installer (check sharing permissions or daily download quota)."
+            "Update server returned a web page instead of the installer (check release URL or network settings)."
                 .to_owned(),
         );
     }
@@ -124,11 +123,15 @@ pub fn validate_magic_prefix(prefix: &[u8], expected: &[u8]) -> Result<(), Strin
 
 /// Fetch a UTF-8 text/JSON payload over HTTPS via WinHTTP.
 pub fn get_text(url: &str, user_agent: &str, max_bytes: usize) -> Result<String, String> {
+    let parsed = parse_https_url(url)?;
+    let extra_headers = (parsed.host == "api.github.com")
+        .then_some("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
     let cancel = AtomicBool::new(false);
     let mut buf = Vec::with_capacity(4096);
-    download_to_writer(
-        url,
+    download_parsed_to_writer(
+        &parsed,
         user_agent,
+        extra_headers,
         max_bytes as u64,
         None,
         &cancel,
@@ -150,11 +153,34 @@ pub fn download_to_writer<W: Write>(
     on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<DownloadResult, String> {
     let parsed = parse_https_url(url)?;
+    download_parsed_to_writer(
+        &parsed,
+        user_agent,
+        None,
+        max_bytes,
+        expected_magic,
+        cancel,
+        out,
+        on_progress,
+    )
+}
+
+fn download_parsed_to_writer<W: Write>(
+    parsed: &ParsedHttpsUrl,
+    user_agent: &str,
+    extra_headers: Option<&str>,
+    max_bytes: u64,
+    expected_magic: Option<&[u8]>,
+    cancel: &AtomicBool,
+    out: &mut W,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<DownloadResult, String> {
     #[cfg(windows)]
     {
         winhttp::download_https(
-            &parsed,
+            parsed,
             user_agent,
+            extra_headers,
             max_bytes,
             expected_magic,
             cancel,
@@ -164,7 +190,16 @@ pub fn download_to_writer<W: Write>(
     }
     #[cfg(not(windows))]
     {
-        let _ = (parsed, user_agent, max_bytes, expected_magic, cancel, out, on_progress);
+        let _ = (
+            parsed,
+            user_agent,
+            extra_headers,
+            max_bytes,
+            expected_magic,
+            cancel,
+            out,
+            on_progress,
+        );
         Err("Automatic updates are only supported on Windows.".to_owned())
     }
 }
@@ -357,6 +392,7 @@ mod winhttp {
     pub fn download_https<W: Write>(
         parsed: &ParsedHttpsUrl,
         user_agent: &str,
+        extra_headers: Option<&str>,
         max_bytes: u64,
         expected_magic: Option<&[u8]>,
         cancel: &AtomicBool,
@@ -417,7 +453,7 @@ mod winhttp {
             "Failed to create HTTPS request",
         )?;
 
-        // Follow HTTPS->HTTPS redirects (needed for Apps Script 302 and Google Drive),
+        // Follow HTTPS->HTTPS redirects (needed for GitHub Releases asset CDN redirects),
         // while refusing any HTTPS->HTTP downgrade.
         let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         unsafe {
@@ -433,11 +469,17 @@ mod winhttp {
             return Err("Download cancelled.".to_owned());
         }
 
+        let headers_w = extra_headers.filter(|h| !h.is_empty()).map(to_wide_null);
+        let (headers_ptr, headers_len) = match &headers_w {
+            Some(buf) => (buf.as_ptr(), buf.len().saturating_sub(1) as u32),
+            None => (ptr::null(), 0),
+        };
+
         let sent = unsafe {
             WinHttpSendRequest(
                 request.raw(),
-                ptr::null(),
-                0,
+                headers_ptr,
+                headers_len,
                 ptr::null_mut(),
                 0,
                 0,
@@ -455,7 +497,12 @@ mod winhttp {
 
         let status = query_status_code(request.raw())?;
         if !(200..300).contains(&status) {
-            return Err(format!("Update server returned HTTP {status}."));
+            return Err(match status {
+                403 => "Update server returned HTTP 403 (GitHub API rate limit or access denied)."
+                    .to_owned(),
+                404 => "Update server returned HTTP 404 (no published release found).".to_owned(),
+                _ => format!("Update server returned HTTP {status}."),
+            });
         }
 
         let content_length = query_content_length(request.raw());
@@ -555,11 +602,13 @@ mod tests {
     #[test]
     fn parses_valid_https_urls() {
         let parsed =
-            parse_https_url("https://script.google.com/macros/s/AKfycb123/exec?arch=x86_64")
-                .unwrap();
-        assert_eq!(parsed.host, "script.google.com");
+            parse_https_url("https://api.github.com/repos/Kalisala/mymd/releases/latest").unwrap();
+        assert_eq!(parsed.host, "api.github.com");
         assert_eq!(parsed.port, 443);
-        assert_eq!(parsed.path_and_query, "/macros/s/AKfycb123/exec?arch=x86_64");
+        assert_eq!(
+            parsed.path_and_query,
+            "/repos/Kalisala/mymd/releases/latest"
+        );
 
         let with_port = parse_https_url("https://Example.COM:8443/feed#ignored").unwrap();
         assert_eq!(with_port.host, "example.com");
@@ -569,19 +618,23 @@ mod tests {
 
     #[test]
     fn rejects_non_https_and_malformed_urls() {
-        assert!(parse_https_url("http://script.google.com/exec").is_err());
+        assert!(parse_https_url("http://api.github.com/repos/Kalisala/mymd/releases/latest").is_err());
         assert!(parse_https_url("file:///C:/evil.msi").is_err());
-        assert!(parse_https_url("https://user:pass@drive.google.com/x").is_err());
-        assert!(parse_https_url("https://drive.google.com/path with space").is_err());
+        assert!(parse_https_url("https://user:pass@github.com/x").is_err());
+        assert!(parse_https_url("https://github.com/path with space").is_err());
         assert!(parse_https_url("https://").is_err());
     }
 
     #[test]
-    fn allowlists_google_download_hosts() {
-        assert!(is_allowed_download_host("drive.usercontent.google.com"));
-        assert!(is_allowed_download_host("DRIVE.GOOGLE.COM"));
-        assert!(is_allowed_download_host("doc-00-12-docs.googleusercontent.com"));
-        assert!(!is_allowed_download_host("evil-google.com"));
+    fn allowlists_github_download_hosts() {
+        assert!(is_allowed_download_host("github.com"));
+        assert!(is_allowed_download_host("GITHUB.COM"));
+        assert!(is_allowed_download_host("api.github.com"));
+        assert!(is_allowed_download_host("objects.githubusercontent.com"));
+        assert!(is_allowed_download_host("release-assets.githubusercontent.com"));
+        assert!(is_allowed_download_host("github-releases.githubusercontent.com"));
+        assert!(!is_allowed_download_host("drive.usercontent.google.com"));
+        assert!(!is_allowed_download_host("evil-github.com"));
         assert!(!is_allowed_download_host("example.org"));
     }
 
