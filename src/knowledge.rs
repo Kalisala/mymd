@@ -8,6 +8,9 @@
 //!
 //! K3: with a protocol v3 daemon, the file's MyMagni tags and note are shown read-only above the
 //! backlinks (they are edited in MyMagni).
+//!
+//! K4: with a protocol v4 daemon, the Related tab shows semantic + link neighbours for the current
+//! document.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -18,11 +21,15 @@ use std::time::{Duration, Instant};
 
 use magni_proto::{
     BacklinksResponse, Client, ClientError, FileAnnotations, LinkCompletion, LinkTarget,
-    MIN_ANNOTATIONS_PROTO, MIN_LINKS_PROTO,
+    RelatedResponse, MIN_ANNOTATIONS_PROTO, MIN_LINKS_PROTO, MIN_SEMANTIC_PROTO,
 };
 
 /// How often the Backlinks list refreshes while visible (other notes may change).
 const BACKLINKS_REFRESH: Duration = Duration::from_secs(3);
+/// How often the Related list refreshes while visible.
+const RELATED_REFRESH: Duration = Duration::from_secs(5);
+/// Max related items requested for the Related sidebar tab.
+const RELATED_LIMIT: usize = 15;
 /// How often `[[` completion candidates (and daemon availability) refresh.
 const COMPLETIONS_REFRESH: Duration = Duration::from_secs(10);
 /// Max candidates fetched for local `[[` filtering.
@@ -50,6 +57,7 @@ pub struct WikiNote {
 enum Job {
     Backlinks(PathBuf),
     Annotations(PathBuf),
+    Related(PathBuf),
     Completions(PathBuf),
     Resolve { from: PathBuf, target: String, anchor: Option<String> },
 }
@@ -58,6 +66,7 @@ enum Job {
 enum Event {
     Backlinks { path: PathBuf, result: Result<BacklinksResponse, String> },
     Annotations { path: PathBuf, result: Option<FileAnnotations> },
+    Related { path: PathBuf, result: Result<RelatedResponse, String> },
     Completions { path: PathBuf, items: Option<Vec<LinkCompletion>> },
     Resolved { target: String, anchor: Option<String>, result: Result<LinkTarget, String> },
 }
@@ -80,6 +89,15 @@ pub enum BacklinksState {
     Unavailable(String),
 }
 
+/// Related panel state for the current document (K4).
+#[derive(Debug, Clone)]
+pub enum RelatedState {
+    Idle,
+    Loading,
+    Ready(RelatedResponse),
+    Unavailable(String),
+}
+
 pub struct Knowledge {
     jobs: Sender<Job>,
     events: Receiver<Event>,
@@ -90,10 +108,13 @@ pub struct Knowledge {
     pub backlinks: BacklinksState,
     /// MyMagni tags / note of the current document (read-only here).
     pub annotations: Option<FileAnnotations>,
+    /// Semantic + link neighbours for the current document (K4).
+    pub related: RelatedState,
     notes: Vec<WikiNote>,
     notes_from_engine: bool,
     notes_revision: u64,
     last_backlinks_req: Option<Instant>,
+    last_related_req: Option<Instant>,
     last_completions_req: Option<Instant>,
     opens: VecDeque<WikiOpen>,
 }
@@ -117,13 +138,20 @@ impl Knowledge {
             doc_path: None,
             backlinks: BacklinksState::Idle,
             annotations: None,
+            related: RelatedState::Idle,
             notes: Vec::new(),
             notes_from_engine: false,
             notes_revision: 0,
             last_backlinks_req: None,
+            last_related_req: None,
             last_completions_req: None,
             opens: VecDeque::new(),
         }
+    }
+
+    /// True once the initial daemon handshake attempt has finished.
+    pub fn probe_done(&self) -> bool {
+        self.available.load(Ordering::Relaxed) != AVAIL_UNKNOWN
     }
 
     /// True once the daemon answered a link-graph capable handshake.
@@ -136,6 +164,11 @@ impl Knowledge {
         self.engine_available() && self.proto.load(Ordering::Relaxed) >= MIN_ANNOTATIONS_PROTO
     }
 
+    /// True if the daemon can answer Related requests (MyMagni K4, protocol v4+).
+    pub fn semantic_available(&self) -> bool {
+        self.engine_available() && self.proto.load(Ordering::Relaxed) >= MIN_SEMANTIC_PROTO
+    }
+
     /// Call once per frame with the current document.
     pub fn tick(
         &mut self,
@@ -143,6 +176,7 @@ impl Knowledge {
         doc_path: Option<&Path>,
         is_markdown: bool,
         backlinks_visible: bool,
+        related_visible: bool,
     ) {
         self.drain_events();
 
@@ -151,7 +185,9 @@ impl Knowledge {
             self.doc_path = doc_path.clone();
             self.backlinks = BacklinksState::Idle;
             self.annotations = None;
+            self.related = RelatedState::Idle;
             self.last_backlinks_req = None;
+            self.last_related_req = None;
             self.last_completions_req = None;
             self.notes.clear();
             self.notes_from_engine = false;
@@ -185,11 +221,25 @@ impl Knowledge {
             if self.annotations_available() {
                 let _ = self.jobs.send(Job::Annotations(path.clone()));
             }
-            let _ = self.jobs.send(Job::Backlinks(path));
+            let _ = self.jobs.send(Job::Backlinks(path.clone()));
+        }
+        if related_visible
+            && self.semantic_available()
+            && self
+                .last_related_req
+                .is_none_or(|t| now.duration_since(t) >= RELATED_REFRESH)
+        {
+            if self.last_related_req.is_none() {
+                self.related = RelatedState::Loading;
+            }
+            self.last_related_req = Some(now);
+            let _ = self.jobs.send(Job::Related(path));
         }
         // Keep polling while there is something to refresh (cheap; no work when idle otherwise).
         let next = if backlinks_visible && self.engine_available() {
             BACKLINKS_REFRESH
+        } else if related_visible && self.semantic_available() {
+            RELATED_REFRESH
         } else {
             COMPLETIONS_REFRESH
         };
@@ -199,6 +249,7 @@ impl Knowledge {
     /// Force a refresh soon (e.g. after saving).
     pub fn invalidate(&mut self) {
         self.last_backlinks_req = None;
+        self.last_related_req = None;
         self.last_completions_req = None;
     }
 
@@ -253,6 +304,15 @@ impl Knowledge {
                         self.annotations = result;
                     }
                 }
+                Event::Related { path, result } => {
+                    if self.doc_path.as_deref() != Some(path.as_path()) {
+                        continue;
+                    }
+                    self.related = match result {
+                        Ok(r) => RelatedState::Ready(r),
+                        Err(e) => RelatedState::Unavailable(e),
+                    };
+                }
                 Event::Completions { path, items } => {
                     if self.doc_path.as_deref() != Some(path.as_path()) {
                         continue;
@@ -296,7 +356,10 @@ fn worker(
     proto: Arc<AtomicU32>,
     ctx: egui::Context,
 ) {
-    let client = Client::new("mymd");
+    let client = match std::env::var("MAGNI_PIPE") {
+        Ok(p) if !p.is_empty() => Client::with_pipe("mymd", p),
+        _ => Client::new("mymd"),
+    };
     let mut last_probe: Option<Instant> = None;
     while let Ok(first) = jobs.recv() {
         // Coalesce bursts: keep only the newest Backlinks/Completions job per path.
@@ -307,6 +370,7 @@ fn worker(
         let mut seen_bl = Vec::<PathBuf>::new();
         let mut seen_cp = Vec::<PathBuf>::new();
         let mut seen_an = Vec::<PathBuf>::new();
+        let mut seen_rel = Vec::<PathBuf>::new();
         batch.reverse();
         batch.retain(|j| match j {
             Job::Backlinks(p) if seen_bl.contains(p) => false,
@@ -317,6 +381,11 @@ fn worker(
             Job::Annotations(p) if seen_an.contains(p) => false,
             Job::Annotations(p) => {
                 seen_an.push(p.clone());
+                true
+            }
+            Job::Related(p) if seen_rel.contains(p) => false,
+            Job::Related(p) => {
+                seen_rel.push(p.clone());
                 true
             }
             Job::Completions(p) if seen_cp.contains(p) => false,
@@ -359,6 +428,17 @@ fn worker(
                         .then(|| client.annotations(&path).ok())
                         .flatten();
                     Event::Annotations { path, result }
+                }
+                Job::Related(path) => {
+                    let result = if up && proto.load(Ordering::Relaxed) >= MIN_SEMANTIC_PROTO {
+                        client.related(&path, RELATED_LIMIT).map_err(|e| err_text(&e))
+                    } else {
+                        Err(err_text(&ClientError::NotRunning))
+                    };
+                    if matches!(&result, Err(_)) && up {
+                        mark_if_down(&client, &available);
+                    }
+                    Event::Related { path, result }
                 }
                 Job::Completions(path) => {
                     let items = if up {

@@ -18,7 +18,7 @@ use crate::editor::{EditorContextAction, EditorState};
 use crate::file_tree::{FileTree, FileTreeAction, render_file_tree, render_file_tree_header};
 use crate::fonts::{FontManager, apply_preview_font_to_style};
 use crate::i18n::{I18n, LocaleRegistry};
-use crate::knowledge::{BacklinksState, Knowledge, WikiOpen};
+use crate::knowledge::{BacklinksState, Knowledge, RelatedState, WikiOpen};
 use crate::launch::byte_offset_of;
 use crate::model::{
     AppConfig, CodeLang, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
@@ -376,13 +376,20 @@ impl MyMdApp {
         }
     }
 
-    /// Knowledge-engine housekeeping: refresh backlinks / completions and follow wikilinks.
+    /// Knowledge-engine housekeeping: refresh backlinks / related / completions and follow wikilinks.
     fn tick_knowledge(&mut self, ctx: &egui::Context) {
         let is_markdown = self.doc.file_type() == FileType::Markdown;
         let backlinks_visible =
             self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Backlinks;
-        self.knowledge
-            .tick(ctx, self.doc.path.as_deref(), is_markdown, backlinks_visible);
+        let related_visible =
+            self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Related;
+        self.knowledge.tick(
+            ctx,
+            self.doc.path.as_deref(),
+            is_markdown,
+            backlinks_visible,
+            related_visible,
+        );
         let (notes, rev) = self.knowledge.wiki_notes();
         self.editor.set_wiki_notes(notes, rev);
 
@@ -2738,9 +2745,13 @@ impl eframe::App for MyMdApp {
                 ));
             });
 
-        // 3. Left sidebar: Files, Outline and (with the MyMagni engine) Backlinks tabs.
+        // 3. Left sidebar: Files, Outline and (with the MyMagni engine) Backlinks / Related tabs.
         let backlinks_tab_available = self.knowledge.engine_available();
-        if self.config.side_panel_tab == SidePanelTab::Backlinks && !backlinks_tab_available {
+        let related_tab_available = self.knowledge.semantic_available();
+        if self.knowledge.probe_done()
+            && ((self.config.side_panel_tab == SidePanelTab::Backlinks && !backlinks_tab_available)
+                || (self.config.side_panel_tab == SidePanelTab::Related && !related_tab_available))
+        {
             self.config.side_panel_tab = SidePanelTab::Files;
         }
         let files_visible =
@@ -2752,6 +2763,7 @@ impl eframe::App for MyMdApp {
         }
         let mut tree_actions = Vec::new();
         let mut backlink_click: Option<(PathBuf, usize, usize)> = None;
+        let mut related_click: Option<(PathBuf, Option<usize>)> = None;
         if self.config.show_outline {
             egui::Panel::left("mymd_outline_panel")
                 .resizable(true)
@@ -2767,50 +2779,79 @@ impl eframe::App for MyMdApp {
                 .show(ui, |ui| {
                     let palette = &self.active_palette;
                     let mut header_on_own_row = false;
-                    ui.horizontal(|ui| {
-                        let mut tabs = vec![
-                            (SidePanelTab::Files, "file_tree.title"),
-                            (SidePanelTab::Outline, "outline.title"),
-                        ];
-                        if backlinks_tab_available {
-                            tabs.push((SidePanelTab::Backlinks, "backlinks.title"));
-                        }
-                        for (tab, key) in tabs {
-                            let active = self.config.side_panel_tab == tab;
-                            let color = if active {
-                                palette.ui.text_primary
-                            } else {
-                                palette.ui.text_muted
-                            };
-                            let label = egui::RichText::new(self.i18n.t(key))
-                                .size(11.5)
-                                .strong()
-                                .color(color.to_color32());
-                            if ui.selectable_label(active, label).clicked() {
-                                self.config.side_panel_tab = tab;
+                    let mut tabs = vec![
+                        (SidePanelTab::Files, "file_tree.title"),
+                        (SidePanelTab::Outline, "outline.title"),
+                    ];
+                    if backlinks_tab_available {
+                        tabs.push((SidePanelTab::Backlinks, "backlinks.title"));
+                    }
+                    if related_tab_available {
+                        tabs.push((SidePanelTab::Related, "related.title"));
+                    }
+                    let multi_row_tabs = tabs.len() >= 4;
+                    if multi_row_tabs {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (tab, key) in &tabs {
+                                let active = self.config.side_panel_tab == *tab;
+                                let color = if active {
+                                    palette.ui.text_primary
+                                } else {
+                                    palette.ui.text_muted
+                                };
+                                let label = egui::RichText::new(self.i18n.t(key))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(color.to_color32());
+                                if ui.selectable_label(active, label).clicked() {
+                                    self.config.side_panel_tab = *tab;
+                                }
                             }
-                        }
+                        });
                         if self.config.side_panel_tab == SidePanelTab::Files {
-                            // With three tabs a narrow sidebar has no room for the file tree's
-                            // header buttons; they then move to their own row below.
-                            if ui.available_width() >= FILE_TREE_HEADER_MIN_WIDTH {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        render_file_tree_header(
-                                            ui,
-                                            &mut self.file_tree,
-                                            palette,
-                                            &self.i18n,
-                                        );
-                                    },
-                                );
-                            } else {
-                                header_on_own_row = true;
-                            }
+                            header_on_own_row = true;
                         }
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            for (tab, key) in &tabs {
+                                let active = self.config.side_panel_tab == *tab;
+                                let color = if active {
+                                    palette.ui.text_primary
+                                } else {
+                                    palette.ui.text_muted
+                                };
+                                let label = egui::RichText::new(self.i18n.t(key))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(color.to_color32());
+                                if ui.selectable_label(active, label).clicked() {
+                                    self.config.side_panel_tab = *tab;
+                                }
+                            }
+                            if self.config.side_panel_tab == SidePanelTab::Files {
+                                // With three tabs a narrow sidebar has no room for the file tree's
+                                // header buttons; they then move to their own row below.
+                                if ui.available_width() >= FILE_TREE_HEADER_MIN_WIDTH {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            render_file_tree_header(
+                                                ui,
+                                                &mut self.file_tree,
+                                                palette,
+                                                &self.i18n,
+                                            );
+                                        },
+                                    );
+                                } else {
+                                    header_on_own_row = true;
+                                }
+                            }
+                        });
+                    }
                     if header_on_own_row {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
@@ -2852,6 +2893,15 @@ impl eframe::App for MyMdApp {
                                 &self.i18n,
                             );
                         }
+                        SidePanelTab::Related => {
+                            related_click = render_related_panel(
+                                ui,
+                                &self.knowledge.related,
+                                file_type == FileType::Markdown && self.doc.path.is_some(),
+                                palette,
+                                &self.i18n,
+                            );
+                        }
                     }
                 });
         }
@@ -2864,6 +2914,16 @@ impl eframe::App for MyMdApp {
                     col: Some(col),
                 }),
             );
+        }
+        if let Some((path, line)) = related_click {
+            if is_rich_external_doc(&path) {
+                open_in_os_default(&path);
+            } else {
+                self.open_and_jump(
+                    path,
+                    line.map(|line| JumpTarget::Line { line, col: None }),
+                );
+            }
         }
 
         // Apply toolbar/outline/status actions before rendering central panes.
@@ -3496,4 +3556,248 @@ fn render_backlinks_panel(
             }
         });
     clicked
+}
+
+fn is_rich_external_doc(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "pdf" | "docx" | "xlsx" | "pptx"))
+}
+
+fn open_in_os_default(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn render_related_panel(
+    ui: &mut egui::Ui,
+    state: &RelatedState,
+    has_note: bool,
+    palette: &ThemePalette,
+    i18n: &I18n,
+) -> Option<(PathBuf, Option<usize>)> {
+    let muted = palette.ui.text_muted.to_color32();
+    let note = |ui: &mut egui::Ui, text: &str| {
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(egui::RichText::new(text).italics().size(12.2).color(muted)).wrap(),
+        );
+    };
+    if !has_note {
+        note(ui, i18n.t("related.unsupported"));
+        return None;
+    }
+    let resp = match state {
+        RelatedState::Idle | RelatedState::Loading => {
+            note(ui, i18n.t("related.loading"));
+            return None;
+        }
+        RelatedState::Unavailable(msg) => {
+            note(ui, i18n.t("related.not_indexed"));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(egui::RichText::new(msg).size(11.0).color(muted)).wrap());
+            return None;
+        }
+        RelatedState::Ready(resp) => resp,
+    };
+
+    ui.add_space(2.0);
+    let count = resp.items.len().to_string();
+    ui.label(
+        egui::RichText::new(i18n.tf("related.count", &[("count", &count)]))
+            .size(11.5)
+            .color(muted),
+    );
+    if !resp.semantic_available {
+        ui.add_space(3.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(i18n.t("related.semantic_off"))
+                    .italics()
+                    .size(11.2)
+                    .color(muted),
+            )
+            .wrap(),
+        );
+    }
+    if resp.items.is_empty() {
+        note(ui, i18n.t("related.empty"));
+        return None;
+    }
+
+    let mut clicked = None;
+    ScrollArea::vertical()
+        .id_salt("mymd_related_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for item in &resp.items {
+                ui.add_space(7.0);
+                let display_name = Path::new(&item.full_path)
+                    .file_stem()
+                    .or_else(|| Path::new(&item.full_path).file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| item.rel_path.clone());
+                let title = egui::RichText::new(&display_name)
+                    .size(12.8)
+                    .strong()
+                    .color(palette.ui.accent.to_color32());
+                let r = ui
+                    .add(egui::Label::new(title).sense(Sense::click()))
+                    .on_hover_text(&item.full_path);
+                if r.clicked() {
+                    clicked = Some((
+                        PathBuf::from(&item.full_path),
+                        item.line.map(|l| l as usize),
+                    ));
+                }
+                if r.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                // Reason pills + anchor
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                    for reason in &item.reasons {
+                        let (label, accent) = match reason {
+                            magni_proto::RelatedReason::Similar => {
+                                let text = match item.similarity {
+                                    Some(sim) => format!(
+                                        "{} ~{}%",
+                                        i18n.t("related.reason_similar"),
+                                        (sim.clamp(0.0, 1.0) * 100.0).round() as u32
+                                    ),
+                                    None => i18n.t("related.reason_similar").to_string(),
+                                };
+                                (text, true)
+                            }
+                            magni_proto::RelatedReason::LinksTo => {
+                                (i18n.t("related.reason_links_to").to_string(), false)
+                            }
+                            magni_proto::RelatedReason::LinkedFrom => {
+                                (i18n.t("related.reason_linked_from").to_string(), false)
+                            }
+                        };
+                        let (fill, fg) = if accent {
+                            (
+                                palette.ui.selection_bg.to_color32(),
+                                palette.ui.accent.to_color32(),
+                            )
+                        } else {
+                            (palette.ui.hover_bg.to_color32(), muted)
+                        };
+                        Frame::new()
+                            .fill(fill)
+                            .corner_radius(3.0)
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(label).size(10.8).color(fg));
+                            });
+                    }
+                    if let Some(anchor) = item.anchor.as_deref().filter(|a| !a.is_empty()) {
+                        ui.label(
+                            egui::RichText::new(format!("· {anchor}"))
+                                .size(11.0)
+                                .color(muted),
+                        );
+                    }
+                });
+
+                if let Some(snippet) = item.snippet.as_deref().filter(|s| !s.is_empty()) {
+                    let text = egui::RichText::new(snippet)
+                        .size(11.6)
+                        .color(palette.ui.text_primary.to_color32());
+                    let sr = ui.add(egui::Label::new(text).wrap().sense(Sense::click()));
+                    if sr.clicked() {
+                        clicked = Some((
+                            PathBuf::from(&item.full_path),
+                            item.line.map(|l| l as usize),
+                        ));
+                    }
+                    if sr.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                }
+            }
+        });
+    clicked
+}
+
+#[cfg(test)]
+mod related_tests {
+    use super::*;
+    use crate::i18n::I18n;
+    use crate::theme::ThemeRegistry;
+
+    #[test]
+    fn headless_renders_related_panel_across_states() {
+        let ctx = egui::Context::default();
+        let themes = ThemeRegistry::new_with_builtins();
+        let palette = themes.get("one-dark");
+        let i18n = I18n::default();
+        let ready = RelatedState::Ready(magni_proto::RelatedResponse {
+            items: vec![
+                magni_proto::RelatedItem {
+                    full_path: "C:/vault/cat_fr.md".into(),
+                    rel_path: "cat_fr.md".into(),
+                    score: 0.032,
+                    similarity: Some(0.89),
+                    reasons: vec![
+                        magni_proto::RelatedReason::Similar,
+                        magni_proto::RelatedReason::LinkedFrom,
+                    ],
+                    line: Some(3),
+                    anchor: Some("Le Chat".into()),
+                    snippet: Some("Le chat dort sur le canapé.".into()),
+                },
+                magni_proto::RelatedItem {
+                    full_path: "C:/vault/report.pdf".into(),
+                    rel_path: "report.pdf".into(),
+                    score: 0.015,
+                    similarity: Some(0.75),
+                    reasons: vec![magni_proto::RelatedReason::Similar],
+                    line: Some(1),
+                    anchor: Some("Page 2".into()),
+                    snippet: None,
+                },
+            ],
+            semantic_available: true,
+        });
+        let link_only = RelatedState::Ready(magni_proto::RelatedResponse {
+            items: vec![],
+            semantic_available: false,
+        });
+        for (has_note, state) in [
+            (false, RelatedState::Idle),
+            (true, RelatedState::Loading),
+            (true, RelatedState::Unavailable("not indexed".into())),
+            (true, ready),
+            (true, link_only),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::Panel::left("test_related").show(ui, |ui| {
+                    let _ = render_related_panel(ui, &state, has_note, palette, &i18n);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(is_rich_external_doc(Path::new("C:/vault/report.pdf")));
+        assert!(!is_rich_external_doc(Path::new("C:/vault/cat_fr.md")));
+    }
 }

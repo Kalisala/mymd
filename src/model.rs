@@ -320,6 +320,8 @@ pub enum SidePanelTab {
     Outline,
     /// Notes linking to the current document (needs the MyMagni engine).
     Backlinks,
+    /// Semantically similar and linked files (needs the MyMagni engine, proto ≥ 4).
+    Related,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
