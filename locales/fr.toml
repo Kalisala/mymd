@@ -623,3 +623,4 @@ unsupported = "Les rétroliens sont disponibles pour les notes Markdown enregist
 line_tooltip = "Ouvrir à la ligne {line}"
 not_found = "Note introuvable : {target}"
 ambiguous = "« {target} » correspond à plusieurs notes :\n{candidates}"
+annotations_hint = "Les étiquettes et notes se modifient dans MyMagni"

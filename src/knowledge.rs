@@ -5,15 +5,21 @@
 //! runs on a background worker thread; the UI only polls results. When the daemon is not running
 //! MyMD keeps working: the Backlinks tab is hidden, and wikilinks / `[[` completion fall back to
 //! a small scan of the current document's folder.
+//!
+//! K3: with a protocol v3 daemon, the file's MyMagni tags and note are shown read-only above the
+//! backlinks (they are edited in MyMagni).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use magni_proto::{BacklinksResponse, Client, ClientError, LinkCompletion, LinkTarget};
+use magni_proto::{
+    BacklinksResponse, Client, ClientError, FileAnnotations, LinkCompletion, LinkTarget,
+    MIN_ANNOTATIONS_PROTO, MIN_LINKS_PROTO,
+};
 
 /// How often the Backlinks list refreshes while visible (other notes may change).
 const BACKLINKS_REFRESH: Duration = Duration::from_secs(3);
@@ -43,6 +49,7 @@ pub struct WikiNote {
 #[derive(Debug)]
 enum Job {
     Backlinks(PathBuf),
+    Annotations(PathBuf),
     Completions(PathBuf),
     Resolve { from: PathBuf, target: String, anchor: Option<String> },
 }
@@ -50,6 +57,7 @@ enum Job {
 #[derive(Debug)]
 enum Event {
     Backlinks { path: PathBuf, result: Result<BacklinksResponse, String> },
+    Annotations { path: PathBuf, result: Option<FileAnnotations> },
     Completions { path: PathBuf, items: Option<Vec<LinkCompletion>> },
     Resolved { target: String, anchor: Option<String>, result: Result<LinkTarget, String> },
 }
@@ -76,8 +84,12 @@ pub struct Knowledge {
     jobs: Sender<Job>,
     events: Receiver<Event>,
     available: Arc<AtomicU8>,
+    /// Protocol version of the daemon from the last handshake (0 = unknown / down).
+    proto: Arc<AtomicU32>,
     doc_path: Option<PathBuf>,
     pub backlinks: BacklinksState,
+    /// MyMagni tags / note of the current document (read-only here).
+    pub annotations: Option<FileAnnotations>,
     notes: Vec<WikiNote>,
     notes_from_engine: bool,
     notes_revision: u64,
@@ -91,16 +103,20 @@ impl Knowledge {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (evt_tx, evt_rx) = mpsc::channel::<Event>();
         let available = Arc::new(AtomicU8::new(AVAIL_UNKNOWN));
+        let proto = Arc::new(AtomicU32::new(0));
         let avail = Arc::clone(&available);
+        let proto_bg = Arc::clone(&proto);
         let _ = std::thread::Builder::new()
             .name("mymd-knowledge".into())
-            .spawn(move || worker(job_rx, evt_tx, avail, ctx));
+            .spawn(move || worker(job_rx, evt_tx, avail, proto_bg, ctx));
         Self {
             jobs: job_tx,
             events: evt_rx,
             available,
+            proto,
             doc_path: None,
             backlinks: BacklinksState::Idle,
+            annotations: None,
             notes: Vec::new(),
             notes_from_engine: false,
             notes_revision: 0,
@@ -113,6 +129,11 @@ impl Knowledge {
     /// True once the daemon answered a link-graph capable handshake.
     pub fn engine_available(&self) -> bool {
         self.available.load(Ordering::Relaxed) == AVAIL_YES
+    }
+
+    /// True if the daemon can answer annotation requests (MyMagni K3, protocol v3+).
+    pub fn annotations_available(&self) -> bool {
+        self.engine_available() && self.proto.load(Ordering::Relaxed) >= MIN_ANNOTATIONS_PROTO
     }
 
     /// Call once per frame with the current document.
@@ -129,6 +150,7 @@ impl Knowledge {
         if doc_path != self.doc_path {
             self.doc_path = doc_path.clone();
             self.backlinks = BacklinksState::Idle;
+            self.annotations = None;
             self.last_backlinks_req = None;
             self.last_completions_req = None;
             self.notes.clear();
@@ -160,6 +182,9 @@ impl Knowledge {
                 self.backlinks = BacklinksState::Loading;
             }
             self.last_backlinks_req = Some(now);
+            if self.annotations_available() {
+                let _ = self.jobs.send(Job::Annotations(path.clone()));
+            }
             let _ = self.jobs.send(Job::Backlinks(path));
         }
         // Keep polling while there is something to refresh (cheap; no work when idle otherwise).
@@ -223,6 +248,11 @@ impl Knowledge {
                         Err(e) => BacklinksState::Unavailable(e),
                     };
                 }
+                Event::Annotations { path, result } => {
+                    if self.doc_path.as_deref() == Some(path.as_path()) {
+                        self.annotations = result;
+                    }
+                }
                 Event::Completions { path, items } => {
                     if self.doc_path.as_deref() != Some(path.as_path()) {
                         continue;
@@ -259,7 +289,13 @@ impl Knowledge {
     }
 }
 
-fn worker(jobs: Receiver<Job>, events: Sender<Event>, available: Arc<AtomicU8>, ctx: egui::Context) {
+fn worker(
+    jobs: Receiver<Job>,
+    events: Sender<Event>,
+    available: Arc<AtomicU8>,
+    proto: Arc<AtomicU32>,
+    ctx: egui::Context,
+) {
     let client = Client::new("mymd");
     let mut last_probe: Option<Instant> = None;
     while let Ok(first) = jobs.recv() {
@@ -270,11 +306,17 @@ fn worker(jobs: Receiver<Job>, events: Sender<Event>, available: Arc<AtomicU8>, 
         }
         let mut seen_bl = Vec::<PathBuf>::new();
         let mut seen_cp = Vec::<PathBuf>::new();
+        let mut seen_an = Vec::<PathBuf>::new();
         batch.reverse();
         batch.retain(|j| match j {
             Job::Backlinks(p) if seen_bl.contains(p) => false,
             Job::Backlinks(p) => {
                 seen_bl.push(p.clone());
+                true
+            }
+            Job::Annotations(p) if seen_an.contains(p) => false,
+            Job::Annotations(p) => {
+                seen_an.push(p.clone());
                 true
             }
             Job::Completions(p) if seen_cp.contains(p) => false,
@@ -290,7 +332,9 @@ fn worker(jobs: Receiver<Job>, events: Sender<Event>, available: Arc<AtomicU8>, 
         let stale = last_probe.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
         if stale || available.load(Ordering::Relaxed) != AVAIL_YES {
             if last_probe.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                let ok = client.supports_links();
+                let version = client.hello().unwrap_or(0);
+                proto.store(version, Ordering::Relaxed);
+                let ok = version >= MIN_LINKS_PROTO;
                 available.store(if ok { AVAIL_YES } else { AVAIL_NO }, Ordering::Relaxed);
                 last_probe = Some(Instant::now());
             }
@@ -309,6 +353,12 @@ fn worker(jobs: Receiver<Job>, events: Sender<Event>, available: Arc<AtomicU8>, 
                         mark_if_down(&client, &available);
                     }
                     Event::Backlinks { path, result }
+                }
+                Job::Annotations(path) => {
+                    let result = (up && proto.load(Ordering::Relaxed) >= MIN_ANNOTATIONS_PROTO)
+                        .then(|| client.annotations(&path).ok())
+                        .flatten();
+                    Event::Annotations { path, result }
                 }
                 Job::Completions(path) => {
                     let items = if up {

@@ -2846,6 +2846,7 @@ impl eframe::App for MyMdApp {
                             backlink_click = render_backlinks_panel(
                                 ui,
                                 &self.knowledge.backlinks,
+                                self.knowledge.annotations.as_ref(),
                                 file_type == FileType::Markdown && self.doc.path.is_some(),
                                 palette,
                                 &self.i18n,
@@ -3333,9 +3334,76 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Sidebar list of notes linking to the current document. Returns a clicked (path, line, col).
+/// MyMagni tags (accent) and file tags (muted) as chips, plus the file note; read-only.
+fn render_annotations(
+    ui: &mut egui::Ui,
+    annotations: &magni_proto::FileAnnotations,
+    palette: &ThemePalette,
+    i18n: &I18n,
+) {
+    let has_tags = !annotations.tags.is_empty() || !annotations.file_tags.is_empty();
+    if !has_tags && annotations.note.is_none() {
+        return;
+    }
+    let muted = palette.ui.text_muted.to_color32();
+    let hint = i18n.t("backlinks.annotations_hint");
+    ui.add_space(6.0);
+    if has_tags {
+        let resp = ui
+            .horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                let user_keys: Vec<String> =
+                    annotations.tags.iter().map(|t| t.to_lowercase()).collect();
+                let chips = annotations.tags.iter().map(|t| (t, true)).chain(
+                    annotations
+                        .file_tags
+                        .iter()
+                        .filter(|t| !user_keys.contains(&t.to_lowercase()))
+                        .map(|t| (t, false)),
+                );
+                for (tag, user) in chips {
+                    let (fill, fg) = if user {
+                        (palette.ui.selection_bg.to_color32(), palette.ui.accent.to_color32())
+                    } else {
+                        (palette.ui.hover_bg.to_color32(), muted)
+                    };
+                    Frame::new()
+                        .fill(fill)
+                        .corner_radius(3.0)
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(format!("#{tag}")).size(11.5).color(fg));
+                        });
+                }
+            })
+            .response;
+        resp.on_hover_text(hint);
+    }
+    if let Some(note) = &annotations.note {
+        ui.add_space(4.0);
+        let lines: Vec<&str> = note.body.lines().take(6).collect();
+        let mut text = lines.join("\n");
+        if note.body.lines().count() > 6 {
+            text.push_str("\n…");
+        }
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .size(11.8)
+                    .color(palette.ui.text_primary.to_color32()),
+            )
+            .wrap(),
+        )
+        .on_hover_text(hint);
+    }
+    ui.add_space(4.0);
+    ui.separator();
+}
+
 fn render_backlinks_panel(
     ui: &mut egui::Ui,
     state: &BacklinksState,
+    annotations: Option<&magni_proto::FileAnnotations>,
     has_note: bool,
     palette: &ThemePalette,
     i18n: &I18n,
@@ -3348,6 +3416,9 @@ fn render_backlinks_panel(
     if !has_note {
         note(ui, i18n.t("backlinks.unsupported"));
         return None;
+    }
+    if let Some(a) = annotations {
+        render_annotations(ui, a, palette, i18n);
     }
     let resp = match state {
         BacklinksState::Idle | BacklinksState::Loading => {

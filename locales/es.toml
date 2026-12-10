@@ -623,3 +623,4 @@ unsupported = "Los retroenlaces están disponibles para notas Markdown guardadas
 line_tooltip = "Abrir en la línea {line}"
 not_found = "Nota no encontrada: {target}"
 ambiguous = "\"{target}\" coincide con varias notas:\n{candidates}"
+annotations_hint = "Las etiquetas y notas se editan en MyMagni"
