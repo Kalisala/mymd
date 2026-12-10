@@ -254,6 +254,7 @@ badge_path = "Chemin"
 badge_emoji = "Emoji"
 badge_syntax = "Syntaxe"
 badge_footnote = "Note"
+badge_note = "note"
 
 [callout]
 note = "NOTE"
@@ -611,3 +612,14 @@ close_tooltip = "Quitter la vue de comparaison (Esc)"
 truncated = "Diff volumineux (simplifié)"
 expand_unchanged = "Déplier les lignes inchangées"
 apply_hunk_tooltip = "Appliquer cette modification au document actuel"
+
+[backlinks]
+title = "RÉTROLIENS"
+count = "{count} mention(s) liée(s)"
+empty = "Aucune note ne pointe encore ici"
+loading = "Chargement des rétroliens…"
+not_in_collection = "Cette note ne fait pas partie d’une collection de notes MyMagni"
+unsupported = "Les rétroliens sont disponibles pour les notes Markdown enregistrées"
+line_tooltip = "Ouvrir à la ligne {line}"
+not_found = "Note introuvable : {target}"
+ambiguous = "« {target} » correspond à plusieurs notes :\n{candidates}"

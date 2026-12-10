@@ -307,12 +307,19 @@ impl ZoomState {
     }
 }
 
+fn lenient_side_panel_tab<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SidePanelTab, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
 /// Which view the left sidebar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SidePanelTab {
     #[default]
     Files,
     Outline,
+    /// Notes linking to the current document (needs the MyMagni engine).
+    Backlinks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -948,6 +955,9 @@ pub struct AppConfig {
     pub view_mode: ViewMode,
     pub scroll_sync: bool,
     pub show_outline: bool,
+    /// Lenient: an unknown tab (e.g. written by a newer MyMD) falls back to the default instead of
+    /// making the whole config fail to load.
+    #[serde(deserialize_with = "lenient_side_panel_tab")]
     pub side_panel_tab: SidePanelTab,
     pub show_line_numbers: bool,
     pub auto_close_brackets: bool,
@@ -1020,6 +1030,8 @@ pub enum CompletionKind {
     Emoji,
     Syntax,
     Footnote,
+    /// A note for a `[[wikilink]]`.
+    Note,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1047,6 +1059,8 @@ pub struct CompletionRequest<'a> {
     pub base_dir: Option<&'a Path>,
     pub headings: &'a [HeadingAnchor],
     pub explicit: bool,
+    /// `[[` wikilink candidates (from the MyMagni engine, or a local folder scan).
+    pub wiki_notes: &'a [crate::knowledge::WikiNote],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

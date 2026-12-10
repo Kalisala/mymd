@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui;
@@ -22,7 +21,8 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
+    let launch = mymd::launch::parse_launch_args(std::env::args_os().skip(1));
+    let initial_file = launch.file.clone();
     let startup_cfg = mymd::config::load_config();
     let (startup_locales, locale_warnings) = mymd::i18n::LocaleRegistry::load_default();
     let startup_title = startup_locales
@@ -48,13 +48,17 @@ fn main() -> eframe::Result<()> {
         "MyMD",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(mymd::app::MyMdApp::new_with_startup(
+            let mut app = mymd::app::MyMdApp::new_with_startup(
                 cc,
                 initial_file,
                 startup_cfg,
                 startup_locales,
                 locale_warnings,
-            )))
+            );
+            if let Some(line) = launch.line {
+                app.queue_jump(line, launch.col);
+            }
+            Ok(Box::new(app))
         }),
     )
 }

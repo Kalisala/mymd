@@ -181,6 +181,9 @@ struct CachedLineDiff {
 
 #[derive(Debug, Default)]
 pub struct EditorState {
+    /// `[[` wikilink candidates, kept current by the app (see `crate::knowledge`).
+    wiki_notes: Arc<Vec<crate::knowledge::WikiNote>>,
+    wiki_notes_revision: u64,
     cursor_char: usize,
     selection_range: Option<(usize, usize)>,
     rect_selection: Option<RectSelection>,
@@ -2586,12 +2589,14 @@ impl EditorState {
             if is_dismissed_here {
                 self.popup_open = false;
             } else {
+                let wiki_notes = Arc::clone(&self.wiki_notes);
                 let req = CompletionRequest {
                     text: text.as_str(),
                     cursor_char: self.cursor_char,
                     base_dir,
                     headings,
                     explicit: explicit_trigger,
+                    wiki_notes: wiki_notes.as_slice(),
                 };
                 if let Some(result) = compute_completions(&req) {
                     if result.items.is_empty() {
@@ -3034,6 +3039,14 @@ impl EditorState {
             0.0,
         );
         true
+    }
+
+    /// Replace the `[[` completion candidates when their revision changes.
+    pub fn set_wiki_notes(&mut self, notes: &[crate::knowledge::WikiNote], revision: u64) {
+        if revision != self.wiki_notes_revision {
+            self.wiki_notes = Arc::new(notes.to_vec());
+            self.wiki_notes_revision = revision;
+        }
     }
 
     pub fn jump_to_byte(&mut self, text: &str, byte_offset: usize) {

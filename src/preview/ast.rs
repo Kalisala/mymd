@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use pulldown_cmark::{
-    Alignment as CmarkAlignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options,
-    Parser, Tag, TagEnd,
+    Alignment as CmarkAlignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType,
+    Options, Parser, Tag, TagEnd,
 };
 
 use crate::model::slugify_heading;
@@ -180,13 +180,17 @@ pub fn parse_markdown(markdown: &str) -> Vec<Block> {
     parse_markdown_with_offsets(markdown).blocks
 }
 
+/// URL prefix marking a `[[wikilink]]` target in the preview AST.
+pub const WIKILINK_SCHEME: &str = "wikilink:";
+
 pub(crate) fn parse_markdown_with_offsets(markdown: &str) -> ParsedDocument {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_HEADING_ATTRIBUTES
-        | Options::ENABLE_MATH;
+        | Options::ENABLE_MATH
+        | Options::ENABLE_WIKILINKS;
 
     let mut iter = Parser::new_ext(markdown, options).into_offset_iter();
     let mut state = ParserState {
@@ -705,11 +709,21 @@ impl<'a> ParserState<'a> {
                 out.push_inline(Inline::Strikethrough(children));
             }
             Event::Start(Tag::Link {
-                dest_url, title, ..
+                link_type,
+                dest_url,
+                title,
+                ..
             }) => {
                 let children = self.parse_inlines(iter, TagEnd::Link, None);
+                // `[[Target]]` links are resolved by the knowledge engine (or a local fallback)
+                // when clicked, so tag them with a private scheme.
+                let url = if matches!(link_type, LinkType::WikiLink { .. }) {
+                    format!("{WIKILINK_SCHEME}{dest_url}")
+                } else {
+                    dest_url.into_string()
+                };
                 out.push_inline(Inline::Link {
-                    url: dest_url.into_string(),
+                    url,
                     title: title.into_string(),
                     inlines: children,
                 });
@@ -1688,6 +1702,30 @@ mod tests {
                 CalloutKind::Tip,
                 CalloutKind::Important,
                 CalloutKind::Caution,
+            ]
+        );
+    }
+
+    #[test]
+    fn wikilinks_become_private_scheme_links_with_alias_text() {
+        let blocks = parse_markdown("See [[Project Plan#Goals|the plan]] and [[Other]].");
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let links: Vec<(String, String)> = inlines
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Link { url, inlines, .. } => {
+                    Some((url.clone(), collect_plain_text(inlines)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("wikilink:Project Plan#Goals".to_owned(), "the plan".to_owned()),
+                ("wikilink:Other".to_owned(), "Other".to_owned()),
             ]
         );
     }

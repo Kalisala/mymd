@@ -164,6 +164,7 @@ fn kind_badge<'a>(kind: CompletionKind, palette: &ThemePalette, i18n: &'a I18n) 
         CompletionKind::Emoji => (i18n.t("popup.badge_emoji"), palette.popup.badge_emoji.to_color32()),
         CompletionKind::Syntax => (i18n.t("popup.badge_syntax"), palette.popup.badge_syntax.to_color32()),
         CompletionKind::Footnote => (i18n.t("popup.badge_footnote"), palette.popup.badge_syntax.to_color32()),
+        CompletionKind::Note => (i18n.t("popup.badge_note"), palette.popup.badge_path.to_color32()),
     }
 }
 

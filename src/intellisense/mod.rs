@@ -30,6 +30,7 @@ mod tests {
             base_dir,
             headings,
             explicit,
+            wiki_notes: &[],
         }
     }
 
@@ -41,6 +42,40 @@ mod tests {
             line: 1,
             byte_offset: 0,
         }
+    }
+
+    #[test]
+    fn wikilink_completion_filters_notes_and_closes_brackets() {
+        use crate::knowledge::WikiNote;
+        let notes = vec![
+            WikiNote { insert: "Project Plan".into(), label: "Project Plan".into(), detail: "Projects/Project Plan.md".into() },
+            WikiNote { insert: "Plan|Roadmap".into(), label: "Roadmap".into(), detail: "alias · Plan.md".into() },
+            WikiNote { insert: "Daily".into(), label: "Daily".into(), detail: "Daily.md".into() },
+        ];
+        let text = "See [[pla";
+        let mut req = make_req(text, text.chars().count(), None, &[], false);
+        req.wiki_notes = &notes;
+        let res = compute_completions(&req).expect("wikilink completions");
+        assert_eq!(res.trigger, "[[");
+        let labels: Vec<&str> = res.items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Project Plan"));
+        assert!(!labels.contains(&"Daily"));
+        let item = res.items.iter().find(|i| i.label == "Project Plan").unwrap();
+        assert_eq!(item.insert_text, "Project Plan]]");
+        assert_eq!(item.kind, CompletionKind::Note);
+        let (applied, _) = apply_completion(text, item);
+        assert_eq!(applied, "See [[Project Plan]]");
+
+        // Existing closing brackets are not duplicated; typing an alias stops completion.
+        let text2 = "[[da]]";
+        let mut req2 = make_req(text2, 4, None, &[], false);
+        req2.wiki_notes = &notes;
+        let res2 = compute_completions(&req2).unwrap();
+        assert_eq!(res2.items[0].insert_text, "Daily");
+        let text3 = "[[Plan|al";
+        let mut req3 = make_req(text3, text3.chars().count(), None, &[], false);
+        req3.wiki_notes = &notes;
+        assert!(compute_completions(&req3).is_none_or(|r| r.trigger != "[["));
     }
 
     #[test]

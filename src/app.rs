@@ -18,6 +18,8 @@ use crate::editor::{EditorContextAction, EditorState};
 use crate::file_tree::{FileTree, FileTreeAction, render_file_tree, render_file_tree_header};
 use crate::fonts::{FontManager, apply_preview_font_to_style};
 use crate::i18n::{I18n, LocaleRegistry};
+use crate::knowledge::{BacklinksState, Knowledge, WikiOpen};
+use crate::launch::byte_offset_of;
 use crate::model::{
     AppConfig, CodeLang, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
     FormatAction, PendingUpdateRecord, PreviewAction, SidePanelTab, StructuredPreviewAction,
@@ -141,6 +143,21 @@ pub struct MyMdApp {
     file_tree: FileTree,
     compare: Option<CompareSession>,
     pending_compare_clipboard: bool,
+    knowledge: Knowledge,
+    pending_jump: Option<PendingJump>,
+}
+
+/// Where to put the caret once `path` is the open document (after launch or link navigation).
+#[derive(Debug, Clone)]
+struct PendingJump {
+    path: PathBuf,
+    target: JumpTarget,
+}
+
+#[derive(Debug, Clone)]
+enum JumpTarget {
+    Line { line: usize, col: Option<usize> },
+    Heading(String),
 }
 
 impl MyMdApp {
@@ -293,7 +310,121 @@ impl MyMdApp {
             file_tree: FileTree::new(),
             compare: None,
             pending_compare_clipboard: false,
+            knowledge: Knowledge::spawn(cc.egui_ctx.clone()),
+            pending_jump: None,
         }
+    }
+
+    /// Place the caret at `line`/`col` (1-based) of the startup document (`mymd file --line N`).
+    pub fn queue_jump(&mut self, line: usize, col: Option<usize>) {
+        if let Some(path) = self.doc.path.clone() {
+            self.pending_jump = Some(PendingJump {
+                path,
+                target: JumpTarget::Line { line, col },
+            });
+        }
+    }
+
+    /// Open `path` (respecting the unsaved-changes prompt) and then jump to `target`.
+    fn open_and_jump(&mut self, path: PathBuf, target: Option<JumpTarget>) {
+        let already_open = self
+            .doc
+            .path
+            .as_deref()
+            .is_some_and(|p| same_path(p, &path));
+        if let Some(target) = target {
+            self.pending_jump = Some(PendingJump {
+                path: path.clone(),
+                target,
+            });
+        }
+        if !already_open {
+            self.request_open_file(path);
+        }
+    }
+
+    /// Apply a queued caret jump once its document is open; drop it if navigation was abandoned.
+    fn apply_pending_jump(&mut self, ctx: &egui::Context) {
+        let Some(jump) = self.pending_jump.as_ref() else { return };
+        let is_open = self
+            .doc
+            .path
+            .as_deref()
+            .is_some_and(|p| same_path(p, &jump.path));
+        if !is_open {
+            if self.pending_dirty_action.is_none() {
+                self.pending_jump = None;
+            }
+            return;
+        }
+        let jump = self.pending_jump.take().unwrap();
+        let byte = match jump.target {
+            JumpTarget::Line { line, col } => Some(byte_offset_of(&self.doc.content, line, col)),
+            JumpTarget::Heading(name) => {
+                let want = name.trim().to_lowercase();
+                self.doc
+                    .headings
+                    .iter()
+                    .find(|h| h.title.trim().to_lowercase() == want || h.slug == want)
+                    .map(|h| h.byte_offset)
+            }
+        };
+        if let Some(byte) = byte {
+            self.ensure_editor_visible();
+            self.editor.jump_to_byte(&self.doc.content, byte);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Knowledge-engine housekeeping: refresh backlinks / completions and follow wikilinks.
+    fn tick_knowledge(&mut self, ctx: &egui::Context) {
+        let is_markdown = self.doc.file_type() == FileType::Markdown;
+        let backlinks_visible =
+            self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Backlinks;
+        self.knowledge
+            .tick(ctx, self.doc.path.as_deref(), is_markdown, backlinks_visible);
+        let (notes, rev) = self.knowledge.wiki_notes();
+        self.editor.set_wiki_notes(notes, rev);
+
+        for open in self.knowledge.take_opens() {
+            match open {
+                WikiOpen::Open { path, anchor } => {
+                    if path.is_file() {
+                        self.open_and_jump(path, anchor.map(JumpTarget::Heading));
+                    } else {
+                        let msg = self.i18n.tf(
+                            "backlinks.not_found",
+                            &[("target", &path.display().to_string())],
+                        );
+                        self.push_toast(msg, ToastLevel::Warning);
+                    }
+                }
+                WikiOpen::Ambiguous { target, candidates } => {
+                    // Show candidates relative to the current note's folder when possible.
+                    let base = self.doc.base_dir().map(Path::to_path_buf);
+                    let list = candidates
+                        .iter()
+                        .map(|c| {
+                            base.as_deref()
+                                .and_then(|b| Path::new(c).strip_prefix(b).ok())
+                                .map(|r| r.display().to_string())
+                                .unwrap_or_else(|| c.clone())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let msg = self.i18n.tf(
+                        "backlinks.ambiguous",
+                        &[("target", &target), ("candidates", &list)],
+                    );
+                    self.push_toast(msg, ToastLevel::Warning);
+                }
+                WikiOpen::NotFound { target } => {
+                    let msg = self.i18n.tf("backlinks.not_found", &[("target", &target)]);
+                    self.push_toast(msg, ToastLevel::Warning);
+                }
+            }
+        }
+        self.apply_pending_jump(ctx);
     }
 
     fn current_preview_diff(&mut self) -> Option<std::sync::Arc<SourceDiffIndex>> {
@@ -1061,6 +1192,7 @@ impl MyMdApp {
                     }
                     let msg = self.i18n.tf("toast.saved", &[("title", &title)]);
                     self.push_toast(msg, ToastLevel::Success);
+                    self.knowledge.invalidate();
                     true
                 }
                 Err(err) => {
@@ -2149,6 +2281,13 @@ impl MyMdApp {
                     self.suppress_sync_for_jump = true;
                     ctx.request_repaint();
                 }
+                PreviewAction::OpenUrl(url)
+                    if url.starts_with(crate::preview::ast::WIKILINK_SCHEME) =>
+                {
+                    let raw = &url[crate::preview::ast::WIKILINK_SCHEME.len()..];
+                    self.knowledge.follow_wikilink(self.doc.path.as_deref(), raw);
+                    ctx.request_repaint();
+                }
                 PreviewAction::OpenUrl(url) => {
                     match resolve_link_target(&url, self.doc.base_dir()) {
                         ResolvedLink::ExternalUrl(target) => {
@@ -2522,6 +2661,7 @@ impl eframe::App for MyMdApp {
         let update_notices = self.updater.poll(&mut self.config);
         self.handle_update_notices(update_notices);
         self.poll_pdf_export();
+        self.tick_knowledge(&ctx);
 
         let file_type = self.doc.file_type();
         let structured_mode = self.active_structured_mode(file_type);
@@ -2598,7 +2738,11 @@ impl eframe::App for MyMdApp {
                 ));
             });
 
-        // 3. Left sidebar: Files and Outline tabs.
+        // 3. Left sidebar: Files, Outline and (with the MyMagni engine) Backlinks tabs.
+        let backlinks_tab_available = self.knowledge.engine_available();
+        if self.config.side_panel_tab == SidePanelTab::Backlinks && !backlinks_tab_available {
+            self.config.side_panel_tab = SidePanelTab::Files;
+        }
         let files_visible =
             self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Files;
         self.file_tree.set_active(&ctx, files_visible);
@@ -2607,6 +2751,7 @@ impl eframe::App for MyMdApp {
             self.file_tree.poll(&ctx);
         }
         let mut tree_actions = Vec::new();
+        let mut backlink_click: Option<(PathBuf, usize, usize)> = None;
         if self.config.show_outline {
             egui::Panel::left("mymd_outline_panel")
                 .resizable(true)
@@ -2621,11 +2766,16 @@ impl eframe::App for MyMdApp {
                 .show_separator_line(true)
                 .show(ui, |ui| {
                     let palette = &self.active_palette;
+                    let mut header_on_own_row = false;
                     ui.horizontal(|ui| {
-                        for (tab, key) in [
+                        let mut tabs = vec![
                             (SidePanelTab::Files, "file_tree.title"),
                             (SidePanelTab::Outline, "outline.title"),
-                        ] {
+                        ];
+                        if backlinks_tab_available {
+                            tabs.push((SidePanelTab::Backlinks, "backlinks.title"));
+                        }
+                        for (tab, key) in tabs {
                             let active = self.config.side_panel_tab == tab;
                             let color = if active {
                                 palette.ui.text_primary
@@ -2641,12 +2791,32 @@ impl eframe::App for MyMdApp {
                             }
                         }
                         if self.config.side_panel_tab == SidePanelTab::Files {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                render_file_tree_header(ui, &mut self.file_tree, palette, &self.i18n);
-                            });
+                            // With three tabs a narrow sidebar has no room for the file tree's
+                            // header buttons; they then move to their own row below.
+                            if ui.available_width() >= FILE_TREE_HEADER_MIN_WIDTH {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        render_file_tree_header(
+                                            ui,
+                                            &mut self.file_tree,
+                                            palette,
+                                            &self.i18n,
+                                        );
+                                    },
+                                );
+                            } else {
+                                header_on_own_row = true;
+                            }
                         }
                     });
+                    if header_on_own_row {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            render_file_tree_header(ui, &mut self.file_tree, palette, &self.i18n);
+                        });
+                    }
                     ui.separator();
                     match self.config.side_panel_tab {
                         SidePanelTab::Files => {
@@ -2672,10 +2842,28 @@ impl eframe::App for MyMdApp {
                                     .color(palette.ui.text_muted.to_color32()),
                             );
                         }
+                        SidePanelTab::Backlinks => {
+                            backlink_click = render_backlinks_panel(
+                                ui,
+                                &self.knowledge.backlinks,
+                                file_type == FileType::Markdown && self.doc.path.is_some(),
+                                palette,
+                                &self.i18n,
+                            );
+                        }
                     }
                 });
         }
         self.handle_file_tree_actions(&ctx, tree_actions);
+        if let Some((path, line, col)) = backlink_click {
+            self.open_and_jump(
+                path,
+                Some(JumpTarget::Line {
+                    line,
+                    col: Some(col),
+                }),
+            );
+        }
 
         // Apply toolbar/outline/status actions before rendering central panes.
         self.handle_toolbar_actions(&ctx, toolbar_actions);
@@ -3131,4 +3319,110 @@ impl eframe::App for MyMdApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_config_if_changed(true);
     }
+}
+
+/// Width the file tree's header buttons need beside the sidebar tabs.
+const FILE_TREE_HEADER_MIN_WIDTH: f32 = 100.0;
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Sidebar list of notes linking to the current document. Returns a clicked (path, line, col).
+fn render_backlinks_panel(
+    ui: &mut egui::Ui,
+    state: &BacklinksState,
+    has_note: bool,
+    palette: &ThemePalette,
+    i18n: &I18n,
+) -> Option<(PathBuf, usize, usize)> {
+    let muted = palette.ui.text_muted.to_color32();
+    let note = |ui: &mut egui::Ui, text: &str| {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(text).italics().size(12.5).color(muted));
+    };
+    if !has_note {
+        note(ui, i18n.t("backlinks.unsupported"));
+        return None;
+    }
+    let resp = match state {
+        BacklinksState::Idle | BacklinksState::Loading => {
+            note(ui, i18n.t("backlinks.loading"));
+            return None;
+        }
+        BacklinksState::Unavailable(msg) => {
+            note(ui, i18n.t("backlinks.not_in_collection"));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(msg).size(11.0).color(muted));
+            return None;
+        }
+        BacklinksState::Ready(resp) => resp,
+    };
+
+    ui.add_space(2.0);
+    let count = resp.backlinks.len().to_string();
+    ui.label(
+        egui::RichText::new(i18n.tf("backlinks.count", &[("count", &count)]))
+            .size(11.5)
+            .color(muted),
+    );
+    if resp.backlinks.is_empty() {
+        note(ui, i18n.t("backlinks.empty"));
+        return None;
+    }
+
+    let mut clicked = None;
+    ScrollArea::vertical()
+        .id_salt("mymd_backlinks_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut last_source: Option<&str> = None;
+            for b in &resp.backlinks {
+                if last_source != Some(b.source_full_path.as_str()) {
+                    last_source = Some(b.source_full_path.as_str());
+                    ui.add_space(6.0);
+                    let title = egui::RichText::new(&b.source_title)
+                        .size(12.8)
+                        .strong()
+                        .color(palette.ui.accent.to_color32());
+                    let r = ui
+                        .add(egui::Label::new(title).sense(Sense::click()))
+                        .on_hover_text(&b.source_full_path);
+                    if r.clicked() {
+                        clicked = Some((
+                            PathBuf::from(&b.source_full_path),
+                            b.link.line as usize,
+                            b.link.col as usize,
+                        ));
+                    }
+                    if r.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                }
+                let line = egui::RichText::new(format!("{}  {}", b.link.line, b.link.context))
+                    .size(11.8)
+                    .color(palette.ui.text_primary.to_color32());
+                let r = ui
+                    .add(egui::Label::new(line).wrap().sense(Sense::click()))
+                    .on_hover_text(i18n.tf(
+                        "backlinks.line_tooltip",
+                        &[("line", &b.link.line.to_string())],
+                    ));
+                if r.clicked() {
+                    clicked = Some((
+                        PathBuf::from(&b.source_full_path),
+                        b.link.line as usize,
+                        b.link.col as usize,
+                    ));
+                }
+                if r.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+            }
+        });
+    clicked
 }

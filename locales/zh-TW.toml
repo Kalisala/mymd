@@ -254,6 +254,7 @@ badge_path = "路徑"
 badge_emoji = "表情"
 badge_syntax = "語法"
 badge_footnote = "註腳"
+badge_note = "筆記"
 
 [callout]
 note = "備註"
@@ -611,3 +612,14 @@ close_tooltip = "離開比對檢視 (Esc)"
 truncated = "差異過大（已簡化）"
 expand_unchanged = "展開未變更的行"
 apply_hunk_tooltip = "將此變更套用至目前文件"
+
+[backlinks]
+title = "反向連結"
+count = "{count} 處連結提及"
+empty = "尚無筆記連結到此處"
+loading = "正在載入反向連結…"
+not_in_collection = "此筆記不在 MyMagni 筆記集合中"
+unsupported = "反向連結僅適用於已儲存的 Markdown 筆記"
+line_tooltip = "在第 {line} 行開啟"
+not_found = "找不到筆記：{target}"
+ambiguous = "「{target}」符合多個筆記：\n{candidates}"

@@ -254,6 +254,7 @@ badge_path = "Ruta"
 badge_emoji = "Emoji"
 badge_syntax = "Sintaxis"
 badge_footnote = "Nota"
+badge_note = "nota"
 
 [callout]
 note = "NOTA"
@@ -611,3 +612,14 @@ close_tooltip = "Salir de la vista de comparación (Esc)"
 truncated = "Diff grande (simplificado)"
 expand_unchanged = "Expandir líneas sin cambios"
 apply_hunk_tooltip = "Aplicar este cambio al documento actual"
+
+[backlinks]
+title = "RETROENLACES"
+count = "{count} mención(es) enlazada(s)"
+empty = "Ninguna nota enlaza aquí todavía"
+loading = "Cargando retroenlaces…"
+not_in_collection = "Esta nota no está en una colección de notas de MyMagni"
+unsupported = "Los retroenlaces están disponibles para notas Markdown guardadas"
+line_tooltip = "Abrir en la línea {line}"
+not_found = "Nota no encontrada: {target}"
+ambiguous = "\"{target}\" coincide con varias notas:\n{candidates}"

@@ -254,6 +254,7 @@ badge_path = "パス"
 badge_emoji = "絵文字"
 badge_syntax = "構文"
 badge_footnote = "脚注"
+badge_note = "ノート"
 
 [callout]
 note = "注記"
@@ -611,3 +612,14 @@ close_tooltip = "比較ビューを閉じる (Esc)"
 truncated = "大きな差分（簡略表示）"
 expand_unchanged = "変更のない行を展開"
 apply_hunk_tooltip = "この変更を現在のドキュメントに適用"
+
+[backlinks]
+title = "バックリンク"
+count = "{count} 件のリンク"
+empty = "このノートへのリンクはまだありません"
+loading = "バックリンクを読み込み中…"
+not_in_collection = "このノートは MyMagni のノートコレクションに含まれていません"
+unsupported = "バックリンクは保存済みの Markdown ノートで利用できます"
+line_tooltip = "{line} 行目を開く"
+not_found = "ノートが見つかりません: {target}"
+ambiguous = "「{target}」は複数のノートに一致します:\n{candidates}"

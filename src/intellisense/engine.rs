@@ -61,6 +61,37 @@ pub fn compute_completions(req: &CompletionRequest<'_>) -> Option<CompletionResu
     let line_before = &req.text[line_start_byte..cursor_byte];
     let line_start_char = byte_to_char(req.text, line_start_byte);
 
+    // 0. Wikilink: [[prefix  (completes note names; closes with `]]`)
+    if let Some((open_rel_byte, prefix)) = parse_wikilink_trigger(line_before) {
+        let replace_start_char = byte_to_char(req.text, line_start_byte + open_rel_byte + 2);
+        let close = !after_cursor.starts_with("]]");
+        let mut items = Vec::new();
+        for note in req.wiki_notes {
+            let score = fuzzy_score(&note.label, prefix)
+                .into_iter()
+                .chain(fuzzy_score(&note.insert, prefix).map(|s| s - 1))
+                .max();
+            let Some(score) = score else { continue };
+            let insert_text = if close {
+                format!("{}]]", note.insert)
+            } else {
+                note.insert.clone()
+            };
+            let cursor_offset_chars = insert_text.chars().count();
+            items.push(CompletionItem {
+                label: note.label.clone(),
+                detail: note.detail.clone(),
+                kind: CompletionKind::Note,
+                insert_text,
+                replace_start_char,
+                replace_end_char: cursor_char,
+                cursor_offset_chars,
+                score,
+            });
+        }
+        return finalize_result(items, "[[");
+    }
+
     // 1. Image link path: ![...](prefix
     // 2. Link path: [...](prefix
     if let Some((paren_rel_byte, is_image, prefix)) = parse_link_path_trigger(line_before) {
@@ -460,6 +491,16 @@ fn subsequence_score(cand_lower: &str, query_lower: &str) -> Option<i32> {
 
     let raw = 300 + contiguous_bonus + boundary_bonus - gap_penalty - (cand_vec.len() as i32).min(100);
     Some(raw.clamp(1, 500))
+}
+
+/// `...[[prefix` with no closing `]]` yet. Returns (byte index of `[[` in the line, prefix).
+fn parse_wikilink_trigger(line_before: &str) -> Option<(usize, &str)> {
+    let open = line_before.rfind("[[")?;
+    let prefix = &line_before[open + 2..];
+    if prefix.contains(']') || prefix.contains('|') || prefix.contains('[') {
+        return None;
+    }
+    Some((open, prefix))
 }
 
 fn finalize_result(mut items: Vec<CompletionItem>, trigger: &str) -> Option<CompletionResult> {

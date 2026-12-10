@@ -254,6 +254,7 @@ badge_path = "Pfad"
 badge_emoji = "Emoji"
 badge_syntax = "Syntax"
 badge_footnote = "Fußnote"
+badge_note = "Notiz"
 
 [callout]
 note = "HINWEIS"
@@ -611,3 +612,14 @@ close_tooltip = "Vergleichsansicht schließen (Esc)"
 truncated = "Großer Diff (vereinfacht)"
 expand_unchanged = "Unveränderte Zeilen ausklappen"
 apply_hunk_tooltip = "Diese Änderung auf das aktuelle Dokument anwenden"
+
+[backlinks]
+title = "RÜCKVERWEISE"
+count = "{count} verlinkte Erwähnung(en)"
+empty = "Noch keine Notizen verweisen hierher"
+loading = "Rückverweise werden geladen…"
+not_in_collection = "Diese Notiz gehört zu keiner MyMagni-Notizsammlung"
+unsupported = "Rückverweise sind für gespeicherte Markdown-Notizen verfügbar"
+line_tooltip = "In Zeile {line} öffnen"
+not_found = "Notiz nicht gefunden: {target}"
+ambiguous = "„{target}“ passt zu mehreren Notizen:\n{candidates}"

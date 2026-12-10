@@ -8,6 +8,8 @@ pub mod file_tree;
 pub mod fonts;
 pub mod i18n;
 pub mod intellisense;
+pub mod knowledge;
+pub mod launch;
 pub mod model;
 pub mod preview;
 pub mod safe_save;

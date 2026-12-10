@@ -202,4 +202,18 @@ mod tests {
         assert_eq!(cfg.recent_files.len(), 1);
         assert_eq!(cfg.recent_files[0], PathBuf::from(r"c:/docs/note.md"));
     }
+    #[test]
+    fn unknown_side_panel_tab_falls_back_instead_of_resetting_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.zoom.factor = 1.5;
+        let mut json: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        json["side_panel_tab"] = serde_json::Value::String("SomeFutureTab".into());
+        std::fs::write(&path, json.to_string()).unwrap();
+        let loaded = load_config_from(&path);
+        assert_eq!(loaded.side_panel_tab, crate::model::SidePanelTab::Files);
+        assert_eq!(loaded.zoom.factor, 1.5);
+    }
+
 }

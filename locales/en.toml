@@ -254,6 +254,7 @@ badge_path = "Path"
 badge_emoji = "Emoji"
 badge_syntax = "Syntax"
 badge_footnote = "Footnote"
+badge_note = "note"
 
 [callout]
 note = "NOTE"
@@ -611,3 +612,14 @@ close_tooltip = "Exit Compare view (Esc)"
 truncated = "Large diff (simplified)"
 expand_unchanged = "Expand unchanged lines"
 apply_hunk_tooltip = "Apply this change to current document"
+
+[backlinks]
+title = "BACKLINKS"
+count = "{count} linked mention(s)"
+empty = "No notes link here yet"
+loading = "Loading backlinks…"
+not_in_collection = "This note is not in a MyMagni note collection"
+unsupported = "Backlinks are available for saved Markdown notes"
+line_tooltip = "Open at line {line}"
+not_found = "Note not found: {target}"
+ambiguous = "\"{target}\" matches several notes:\n{candidates}"
