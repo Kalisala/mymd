@@ -34,6 +34,8 @@ const RELATED_LIMIT: usize = 15;
 const COMPLETIONS_REFRESH: Duration = Duration::from_secs(10);
 /// Max candidates fetched for local `[[` filtering.
 const COMPLETION_FETCH_LIMIT: usize = 5000;
+/// How often to look for the daemon while no note is open and it has not answered yet.
+const IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// Local fallback scan bounds (no daemon).
 const LOCAL_SCAN_MAX_FILES: usize = 3000;
 const LOCAL_SCAN_MAX_DEPTH: usize = 4;
@@ -55,6 +57,8 @@ pub struct WikiNote {
 
 #[derive(Debug)]
 enum Job {
+    /// Handshake only, so the Backlinks / Related tabs appear even before a note is opened.
+    Probe,
     Backlinks(PathBuf),
     Annotations(PathBuf),
     Related(PathBuf),
@@ -116,6 +120,7 @@ pub struct Knowledge {
     last_backlinks_req: Option<Instant>,
     last_related_req: Option<Instant>,
     last_completions_req: Option<Instant>,
+    last_probe_req: Option<Instant>,
     opens: VecDeque<WikiOpen>,
 }
 
@@ -130,6 +135,7 @@ impl Knowledge {
         let _ = std::thread::Builder::new()
             .name("mymd-knowledge".into())
             .spawn(move || worker(job_rx, evt_tx, avail, proto_bg, ctx));
+        let _ = job_tx.send(Job::Probe);
         Self {
             jobs: job_tx,
             events: evt_rx,
@@ -145,6 +151,7 @@ impl Knowledge {
             last_backlinks_req: None,
             last_related_req: None,
             last_completions_req: None,
+            last_probe_req: Some(Instant::now()),
             opens: VecDeque::new(),
         }
     }
@@ -199,7 +206,21 @@ impl Knowledge {
                 }
             }
         }
-        let Some(path) = doc_path else { return };
+        let Some(path) = doc_path else {
+            // No note open: keep checking for the daemon so its tabs show up once it is running.
+            if !self.engine_available() {
+                let now = Instant::now();
+                if self
+                    .last_probe_req
+                    .is_none_or(|t| now.duration_since(t) >= IDLE_PROBE_INTERVAL)
+                {
+                    self.last_probe_req = Some(now);
+                    let _ = self.jobs.send(Job::Probe);
+                }
+                ctx.request_repaint_after(IDLE_PROBE_INTERVAL);
+            }
+            return;
+        };
 
         let now = Instant::now();
         if self
@@ -394,6 +415,7 @@ fn worker(
                 true
             }
             Job::Resolve { .. } => true,
+            Job::Probe => true,
         });
         batch.reverse();
 
@@ -412,6 +434,7 @@ fn worker(
 
         for job in batch {
             let evt = match job {
+                Job::Probe => continue,
                 Job::Backlinks(path) => {
                     let result = if up {
                         client.backlinks(&path).map_err(|e| err_text(&e))

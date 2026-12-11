@@ -3255,17 +3255,6 @@ pub fn render_outline_panel(
 ) -> Option<ToolbarAction> {
     let mut action = None;
 
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(i18n.t("outline.title"))
-                .size(11.5)
-                .strong()
-                .color(palette.ui.text_muted.to_color32()),
-        );
-    });
-    ui.separator();
-
     if headings.is_empty() {
         ui.add_space(8.0);
         ui.label(

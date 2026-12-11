@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.7.13-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.8.0-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>

@@ -15,7 +15,9 @@ use crate::editor::diff::SourceDiffIndex;
 use crate::editor::code_edit::{CodeCommand, IndentStyle, detect_indent};
 use crate::editor::find::FindField;
 use crate::editor::{EditorContextAction, EditorState};
-use crate::file_tree::{FileTree, FileTreeAction, render_file_tree, render_file_tree_header};
+use crate::file_tree::{
+    FileTree, FileTreeAction, render_file_tree, render_file_tree_header, render_sidebar_tab_bar,
+};
 use crate::fonts::{FontManager, apply_preview_font_to_style};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::knowledge::{BacklinksState, Knowledge, RelatedState, WikiOpen};
@@ -2778,86 +2780,61 @@ impl eframe::App for MyMdApp {
                 .show_separator_line(true)
                 .show(ui, |ui| {
                     let palette = &self.active_palette;
-                    let mut header_on_own_row = false;
                     let mut tabs = vec![
-                        (SidePanelTab::Files, "file_tree.title"),
-                        (SidePanelTab::Outline, "outline.title"),
+                        (SidePanelTab::Files, self.i18n.t("file_tree.title")),
+                        (SidePanelTab::Outline, self.i18n.t("outline.title")),
                     ];
                     if backlinks_tab_available {
-                        tabs.push((SidePanelTab::Backlinks, "backlinks.title"));
+                        tabs.push((SidePanelTab::Backlinks, self.i18n.t("backlinks.title")));
                     }
                     if related_tab_available {
-                        tabs.push((SidePanelTab::Related, "related.title"));
+                        tabs.push((SidePanelTab::Related, self.i18n.t("related.title")));
                     }
-                    let multi_row_tabs = tabs.len() >= 4;
-                    if multi_row_tabs {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            for (tab, key) in &tabs {
-                                let active = self.config.side_panel_tab == *tab;
-                                let color = if active {
-                                    palette.ui.text_primary
-                                } else {
-                                    palette.ui.text_muted
-                                };
-                                let label = egui::RichText::new(self.i18n.t(key))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(color.to_color32());
-                                if ui.selectable_label(active, label).clicked() {
-                                    self.config.side_panel_tab = *tab;
-                                }
-                            }
-                        });
-                        if self.config.side_panel_tab == SidePanelTab::Files {
-                            header_on_own_row = true;
-                        }
-                    } else {
-                        ui.horizontal(|ui| {
-                            for (tab, key) in &tabs {
-                                let active = self.config.side_panel_tab == *tab;
-                                let color = if active {
-                                    palette.ui.text_primary
-                                } else {
-                                    palette.ui.text_muted
-                                };
-                                let label = egui::RichText::new(self.i18n.t(key))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(color.to_color32());
-                                if ui.selectable_label(active, label).clicked() {
-                                    self.config.side_panel_tab = *tab;
-                                }
-                            }
+                    render_sidebar_tab_bar(
+                        ui,
+                        &mut self.config.side_panel_tab,
+                        &tabs,
+                        palette,
+                    );
+                    ui.add_space(6.0);
+                    let active_title = match self.config.side_panel_tab {
+                        SidePanelTab::Files => self.i18n.t("file_tree.title"),
+                        SidePanelTab::Outline => self.i18n.t("outline.title"),
+                        SidePanelTab::Backlinks => self.i18n.t("backlinks.title"),
+                        SidePanelTab::Related => self.i18n.t("related.title"),
+                    };
+                    // Unified view header: localized view title on the left, contextual action
+                    // icons on the right so the separator stays fixed across every tab.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 24.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
                             if self.config.side_panel_tab == SidePanelTab::Files {
-                                // With three tabs a narrow sidebar has no room for the file tree's
-                                // header buttons; they then move to their own row below.
-                                if ui.available_width() >= FILE_TREE_HEADER_MIN_WIDTH {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            render_file_tree_header(
-                                                ui,
-                                                &mut self.file_tree,
-                                                palette,
-                                                &self.i18n,
-                                            );
-                                        },
-                                    );
-                                } else {
-                                    header_on_own_row = true;
-                                }
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                render_file_tree_header(
+                                    ui,
+                                    &mut self.file_tree,
+                                    palette,
+                                    &self.i18n,
+                                );
                             }
-                        });
-                    }
-                    if header_on_own_row {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            render_file_tree_header(ui, &mut self.file_tree, palette, &self.i18n);
-                        });
-                    }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(active_title)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(palette.ui.text_muted.to_color32()),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                    ui.add_space(2.0);
                     ui.separator();
                     match self.config.side_panel_tab {
                         SidePanelTab::Files => {
@@ -3381,9 +3358,6 @@ impl eframe::App for MyMdApp {
         self.persist_config_if_changed(true);
     }
 }
-
-/// Width the file tree's header buttons need beside the sidebar tabs.
-const FILE_TREE_HEADER_MIN_WIDTH: f32 = 100.0;
 
 fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {

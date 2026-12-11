@@ -2,12 +2,12 @@
 //! painted (same approach as the find bar icons).
 
 use egui::{
-    Color32, ColorImage, CornerRadius, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
+    Color32, ColorImage, CornerRadius, CursorIcon, Frame, Margin, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use resvg::{tiny_skia, usvg};
 
-use crate::model::ThemePalette;
+use crate::model::{SidePanelTab, ThemePalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum TreeIcon {
@@ -23,6 +23,9 @@ pub(super) enum TreeIcon {
     ChevronDown,
     Search,
     Clear,
+    SidebarOutline,
+    SidebarBacklinks,
+    SidebarRelated,
 }
 
 impl TreeIcon {
@@ -40,6 +43,18 @@ impl TreeIcon {
             Self::ChevronDown => include_str!("../../assets/icons/tree-chevron-down.svg"),
             Self::Search => include_str!("../../assets/icons/find-search.svg"),
             Self::Clear => include_str!("../../assets/icons/find-close.svg"),
+            Self::SidebarOutline => include_str!("../../assets/icons/sidebar-outline.svg"),
+            Self::SidebarBacklinks => include_str!("../../assets/icons/sidebar-backlinks.svg"),
+            Self::SidebarRelated => include_str!("../../assets/icons/sidebar-related.svg"),
+        }
+    }
+
+    fn for_sidebar_tab(tab: SidePanelTab) -> Self {
+        match tab {
+            SidePanelTab::Files => Self::Folder,
+            SidePanelTab::Outline => Self::SidebarOutline,
+            SidePanelTab::Backlinks => Self::SidebarBacklinks,
+            SidePanelTab::Related => Self::SidebarRelated,
         }
     }
 }
@@ -119,5 +134,89 @@ pub(super) fn icon_button(
         palette.ui.text_muted.to_color32()
     };
     paint_icon(ui, icon, rect.center(), 15.0, tint);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     resp.on_hover_text(tooltip)
+}
+
+/// Full-width segmented icon tab strip at the top of the left sidebar.
+pub fn render_sidebar_tab_bar(
+    ui: &mut Ui,
+    current: &mut SidePanelTab,
+    tabs: &[(SidePanelTab, &str)],
+    palette: &ThemePalette,
+) {
+    if tabs.is_empty() {
+        return;
+    }
+    Frame::new()
+        .fill(palette.ui.bg_toolbar.to_color32())
+        .stroke(Stroke::new(
+            1.0,
+            palette.ui.border.to_color32().gamma_multiply(0.55),
+        ))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            let total_w = ui.available_width();
+            let count = tabs.len();
+            let gap = 2.0_f32;
+            let total_gaps = gap * count.saturating_sub(1) as f32;
+            let base_w = ((total_w - total_gaps) / count as f32).max(20.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let mut used = 0.0_f32;
+                for (idx, &(tab, label)) in tabs.iter().enumerate() {
+                    let w = if idx + 1 == count {
+                        (total_w - used).max(20.0)
+                    } else {
+                        let slot = base_w.floor();
+                        used += slot + gap;
+                        slot
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                    let active = *current == tab;
+                    let hovered = resp.hovered() || resp.has_focus();
+                    resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, active, label));
+
+                    let tint = if active {
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(5),
+                            palette.ui.bg_elevated.to_color32(),
+                            Stroke::new(1.0, palette.ui.border.to_color32().gamma_multiply(0.75)),
+                            StrokeKind::Inside,
+                        );
+                        palette.ui.accent.to_color32()
+                    } else if hovered {
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(5),
+                            palette.ui.hover_bg.to_color32(),
+                            Stroke::NONE,
+                            StrokeKind::Inside,
+                        );
+                        palette.ui.text_primary.to_color32()
+                    } else {
+                        palette.ui.text_muted.to_color32()
+                    };
+
+                    paint_icon(
+                        ui,
+                        TreeIcon::for_sidebar_tab(tab),
+                        rect.center(),
+                        15.0,
+                        tint,
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.on_hover_text(label).clicked() {
+                        *current = tab;
+                    }
+                }
+            });
+        });
 }

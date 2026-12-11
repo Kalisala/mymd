@@ -10,6 +10,7 @@ pub mod ops;
 mod view;
 mod watcher;
 
+pub use icons::render_sidebar_tab_bar;
 pub use view::{FileTreeAction, render_file_tree, render_file_tree_header};
 
 use std::collections::{HashMap, HashSet};
