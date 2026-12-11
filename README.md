@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.8.0-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.8.1-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
@@ -19,6 +19,7 @@
 ## Highlights
 
 ### Markdown Editor & Live Preview
+- **Multi-File Tabs, Hot Exit & Single-Instance Window**: Open multiple files in a reorderable tab strip with path deduplication, automatic parent-folder title disambiguation, middle-click/context-menu tab actions, and an overflow tab switcher. **Hot Exit** automatically backs up unsaved edits and untitled tabs (`session.json` + atomic `backups/*.bak`) with zero exit prompts and lazy restore on relaunch (plus external-edit conflict detection). Double-clicking files in Explorer or opening hits from MyMagni forwards them directly into the running window via named-pipe IPC (`--new-window` to opt out). Background tabs evict heavy layout/preview caches and share a 64 MB undo budget, with a confirmation guard for files over 10 MB.
 - **Flexible Layouts**: Switch seamlessly between **Editor**, **Split**, and **Preview** modes with synchronized scrolling and a resizable split pane.
 - **Rich Markdown Rendering**: Headings, collapsible **Outline** panel, interactive task-list checkboxes (clicking in Preview toggles `- [ ]` / `- [x]` directly in source), GitHub-style callouts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), interlaced tables, local & remote images, and syntax-highlighted fenced code blocks.
 - **Footnotes**: Clickable superscript footnote references with rich hover tooltip previews, jump-to-definition, and jump-back navigation.
@@ -66,9 +67,12 @@
 
 | Category | Shortcut | Action |
 | :--- | :--- | :--- |
-| **File** | `Ctrl+N` / `Ctrl+O` | New / Open file |
+| **File** | `Ctrl+N` / `Ctrl+O` | New tab / Open file(s) |
 | | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | | `Ctrl+Shift+E` | Export Preview as PDF |
+| **Tabs** | `Ctrl+W` / `Ctrl+Shift+T` | Close active tab / Reopen closed tab |
+| | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous tab (`Ctrl+PageDown` / `Ctrl+PageUp` also supported) |
+| | `Ctrl+1`…`Ctrl+9` | Jump to tab 1–8 / last tab |
 | **Formatting (Markdown)** | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Bold / Italic / Link |
 | **Navigation & Search** | `Ctrl+F` / `Ctrl+H` | Find / Replace |
 | | `Ctrl+G` | Go to Line (`line` or `line:col`) |

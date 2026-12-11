@@ -24,6 +24,14 @@ pub fn config_file_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("config.json"))
 }
 
+pub fn session_file_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("session.json"))
+}
+
+pub fn backups_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("backups"))
+}
+
 pub fn themes_dir() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("themes"))
 }
@@ -82,7 +90,7 @@ pub fn push_recent_file(config: &mut AppConfig, path: PathBuf, max_items: usize)
     config.recent_files.truncate(max_items);
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
+pub fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }

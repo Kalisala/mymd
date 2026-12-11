@@ -282,7 +282,7 @@ impl EditorState {
 
     /// Whether Escape belongs to the find bar rather than a popup, menu, or multi/rect selection.
     pub fn find_wants_escape(&self, ctx: &egui::Context) -> bool {
-        let editor_uses_escape = ctx.memory(|m| m.has_focus(Self::editor_id()))
+        let editor_uses_escape = ctx.memory(|m| m.has_focus(self.widget_id()))
             && (self.popup_open || self.rect_selection.is_some() || self.multi_selection.is_some());
         self.find.open && !editor_uses_escape && !egui::Popup::is_any_open(ctx)
     }

@@ -977,7 +977,7 @@ impl EditorState {
                 multi.primary_idx(),
             );
         }
-        let live = TextEdit::load_state(ctx, Self::editor_id()).and_then(|s| s.cursor.char_range());
+        let live = TextEdit::load_state(ctx, self.widget_id()).and_then(|s| s.cursor.char_range());
         let (anchor, head) = match (self.pending_cursor, live) {
             (Some(pending), _) => pending,
             (None, Some(r)) => (r.secondary.index.0, r.primary.index.0),
@@ -1200,7 +1200,7 @@ impl EditorState {
         text: &mut String,
         file_type: FileType,
     ) -> bool {
-        if !ctx.memory(|m| m.has_focus(Self::editor_id())) {
+        if !ctx.memory(|m| m.has_focus(self.widget_id())) {
             self.code_input.deferred.clear();
             self.code_input.ime_composing = false;
             return false;

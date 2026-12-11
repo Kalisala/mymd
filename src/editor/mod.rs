@@ -181,6 +181,8 @@ struct CachedLineDiff {
 
 #[derive(Debug, Default)]
 pub struct EditorState {
+    /// Per-tab runtime ID so each tab gets isolated egui `TextEdit` and `ScrollArea` state.
+    tab_id: u64,
     /// `[[` wikilink candidates, kept current by the app (see `crate::knowledge`).
     wiki_notes: Arc<Vec<crate::knowledge::WikiNote>>,
     wiki_notes_revision: u64,
@@ -240,8 +242,56 @@ impl EditorState {
         }
     }
 
+    pub fn new_for_tab(tab_id: u64) -> Self {
+        Self {
+            tab_id,
+            auto_close: true,
+            ..Self::default()
+        }
+    }
+
     pub fn editor_id() -> egui::Id {
         egui::Id::unique(EDITOR_WIDGET_ID)
+    }
+
+    pub fn widget_id(&self) -> egui::Id {
+        if self.tab_id == 0 {
+            Self::editor_id()
+        } else {
+            Self::editor_id().with(self.tab_id)
+        }
+    }
+
+    /// Drop heavy per-frame/per-line render caches while keeping cursor, scroll, selection, and undo.
+    pub fn evict_render_caches(&mut self) {
+        self.cached_layout_job = None;
+        self.highlighter = highlighter::IncrementalHighlighter::default();
+        self.highlighter.set_font_family(self.active_font_family());
+        self.bracket_cache = brackets::BracketPaintCache::default();
+        self.cached_line_diff = None;
+        self.cached_completions = None;
+        self.cached_text_meta = None;
+        self.cached_cursor_pos = None;
+    }
+
+    pub fn undo_bytes(&self) -> usize {
+        self.undo_stack.total_bytes()
+    }
+
+    pub fn trim_undo_to(&mut self, max_bytes: usize) -> usize {
+        self.undo_stack.trim_oldest_to(max_bytes)
+    }
+
+    /// Restore cursor position from session without triggering the jump-flash animation.
+    pub fn restore_cursor_at_byte(&mut self, text: &str, byte_offset: usize) {
+        let char_idx = byte_to_char(text, byte_offset);
+        self.cursor_char = char_idx;
+        self.rect_selection = None;
+        self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
+        self.clear_multi_selection();
+        self.selection_range = None;
+        self.pending_cursor = Some((char_idx, char_idx));
     }
 
     pub fn set_font(&mut self, font_family: FontFamily, generation: u64) {
@@ -303,7 +353,7 @@ impl EditorState {
         if self.builtin_undoer_disabled {
             return;
         }
-        let id = Self::editor_id();
+        let id = self.widget_id();
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         // Keep `max_undos: 1` (not 0) with infinite timers so egui's Undoer::feed_state
         // retains one matching entry and skips cloning the whole document every frame.
@@ -409,7 +459,7 @@ impl EditorState {
         self.pending_focus = true;
         self.popup_open = false;
 
-        let id = Self::editor_id();
+        let id = self.widget_id();
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         let range = if primary != secondary {
             CCursorRange::two(CCursor::new(secondary), CCursor::new(primary))
@@ -618,7 +668,7 @@ impl EditorState {
         };
         self.pending_cursor = Some((0, max_chars));
         self.pending_focus = true;
-        let id = Self::editor_id();
+        let id = self.widget_id();
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::two(
             CCursor::new(0),
@@ -629,7 +679,7 @@ impl EditorState {
     }
 
     pub fn request_paste(&mut self, ctx: &egui::Context, text: &str) {
-        let id = Self::editor_id();
+        let id = self.widget_id();
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         state
             .cursor
@@ -730,7 +780,7 @@ impl EditorState {
         i18n: &I18n,
     ) -> EditorOutput {
         let mut changed = false;
-        let editor_id = Self::editor_id();
+        let editor_id = self.widget_id();
         let popup_id = ui.scope_id().with("mymd_editor_completion_popup");
         let is_markdown = file_type == FileType::Markdown;
         self.disable_builtin_text_edit_undoer(ui.ctx());
@@ -2036,7 +2086,7 @@ impl EditorState {
         ui.painter().rect_filled(avail_rect, CornerRadius::ZERO, editor_bg);
 
         let mut scroll_area = ScrollArea::vertical()
-            .id_salt("mymd_editor_scroll")
+            .id_salt(("mymd_editor_scroll", self.tab_id))
             .wheel_scroll_multiplier(vec2(1.0, 1.6))
             .auto_shrink([false, false]);
         if let Some(y) = self.pending_scroll_y.take() {

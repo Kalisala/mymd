@@ -21,8 +21,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let launch = mymd::launch::parse_launch_args(std::env::args_os().skip(1));
-    let initial_file = launch.file.clone();
+    let mut launch = mymd::launch::parse_launch_args(std::env::args_os().skip(1));
+    launch.absolutize();
+
+    let (instance_listener, persist_session) = if launch.new_window {
+        (None, false)
+    } else {
+        match mymd::single_instance::acquire_or_forward(&launch) {
+            mymd::single_instance::SingleInstanceRole::Forwarded => return Ok(()),
+            mymd::single_instance::SingleInstanceRole::Primary(listener) => (Some(listener), true),
+        }
+    };
+
     let startup_cfg = mymd::config::load_config();
     let (startup_locales, locale_warnings) = mymd::i18n::LocaleRegistry::load_default();
     let startup_title = startup_locales
@@ -48,16 +58,15 @@ fn main() -> eframe::Result<()> {
         "MyMD",
         options,
         Box::new(move |cc| {
-            let mut app = mymd::app::MyMdApp::new_with_startup(
+            let app = mymd::app::MyMdApp::new_with_launch(
                 cc,
-                initial_file,
+                launch,
                 startup_cfg,
                 startup_locales,
                 locale_warnings,
+                instance_listener,
+                persist_session,
             );
-            if let Some(line) = launch.line {
-                app.queue_jump(line, launch.col);
-            }
             Ok(Box::new(app))
         }),
     )

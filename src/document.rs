@@ -190,6 +190,9 @@ impl Document {
         }
     }
 
+    /// Threshold above which opening a file triggers a large-file confirmation warning.
+    pub const LARGE_FILE_WARNING_BYTES: u64 = 10 * 1024 * 1024;
+
     pub fn open(path: PathBuf) -> Result<Self, String> {
         let bytes = std::fs::read(&path)
             .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
@@ -245,12 +248,99 @@ impl Document {
         Ok(())
     }
 
+    /// Restore a Hot Exit backed-up document.
+    ///
+    /// If `path` is present and readable on disk, the disk file becomes the saved baseline; if the
+    /// disk file's content hash differs from `expected_baseline_hash`, `disk_conflict` is `true`
+    /// so the UI can warn the user before overwriting external changes.
+    /// If `path` is missing on disk, the document is detached as an unsaved untitled buffer so the
+    /// user's unsaved text is preserved.
+    pub fn restore_from_backup(
+        path: Option<PathBuf>,
+        file_type_override: Option<FileType>,
+        backup_content: String,
+        expected_baseline_hash: Option<u64>,
+    ) -> (Self, bool) {
+        let mut disk_conflict = false;
+        let (final_path, final_override, saved_content, saved_len, saved_hash, disk_format) =
+            if let Some(p) = path {
+                match std::fs::read(&p)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                {
+                    Some(raw) => {
+                        let (decoded, fmt) = DiskFormat::decode(&raw);
+                        let dh = hash_content(&decoded);
+                        let dlen = decoded.len();
+                        if let Some(expected) = expected_baseline_hash
+                            && dh != expected
+                        {
+                            disk_conflict = true;
+                        }
+                        (Some(p), file_type_override, decoded, dlen, dh, fmt)
+                    }
+                    None => {
+                        // Original file deleted/unavailable: preserve text as a detached unsaved tab.
+                        let ft = file_type_override.unwrap_or_else(|| FileType::from_path(Some(&p)));
+                        (None, Some(ft), String::new(), usize::MAX, 0, DiskFormat::default())
+                    }
+                }
+            } else {
+                // Untitled dirty tab: keep saved_len = usize::MAX if empty or empty baseline if non-empty.
+                let empty_hash = hash_content("");
+                let saved_len = if backup_content.is_empty() { usize::MAX } else { 0 };
+                (None, file_type_override, String::new(), saved_len, empty_hash, DiskFormat::default())
+            };
+
+        let ft = final_override.unwrap_or_else(|| FileType::from_path(final_path.as_deref()));
+        let headings = if ft == FileType::Markdown {
+            extract_headings(&backup_content)
+        } else {
+            Vec::new()
+        };
+        let stats = compute_stats(&backup_content);
+        let content_hash = hash_content(&backup_content);
+        (
+            Self {
+                path: final_path,
+                file_type_override: final_override,
+                content: backup_content,
+                saved_content,
+                saved_generation: next_saved_generation(),
+                saved_len,
+                saved_hash,
+                content_hash,
+                disk_format,
+                revision: 1,
+                headings,
+                stats,
+            },
+            disk_conflict,
+        )
+    }
+
     pub fn saved_content(&self) -> &str {
         &self.saved_content
     }
 
     pub fn saved_generation(&self) -> u64 {
         self.saved_generation
+    }
+
+    pub fn saved_hash(&self) -> u64 {
+        self.saved_hash
+    }
+
+    pub fn saved_len(&self) -> usize {
+        self.saved_len
+    }
+
+    pub fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    pub fn is_welcome_content(&self) -> bool {
+        self.path.is_none() && self.file_type_override.is_none() && self.content == WELCOME_MARKDOWN
     }
 
     pub fn set_content(&mut self, content: String) {

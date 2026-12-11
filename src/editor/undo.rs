@@ -174,9 +174,25 @@ impl UndoStack {
         self.redos.len()
     }
 
-    #[cfg(test)]
     pub fn total_bytes(&self) -> usize {
         self.total_undo_bytes
+    }
+
+    /// Evict oldest undo entries until `total_undo_bytes <= max_bytes` (or the stack is empty).
+    /// Returns the number of bytes freed.
+    pub fn trim_oldest_to(&mut self, max_bytes: usize) -> usize {
+        let before = self.total_undo_bytes;
+        while self.total_undo_bytes > max_bytes {
+            if let Some(evicted) = self.undos.pop_front() {
+                self.total_undo_bytes = self.total_undo_bytes.saturating_sub(evicted.byte_cost());
+            } else {
+                break;
+            }
+        }
+        if self.undos.is_empty() && max_bytes == 0 {
+            self.redos.clear();
+        }
+        before.saturating_sub(self.total_undo_bytes)
     }
 
     pub fn push_patches(

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,38 +15,45 @@ use crate::document::Document;
 use crate::editor::diff::SourceDiffIndex;
 use crate::editor::code_edit::{CodeCommand, IndentStyle, detect_indent};
 use crate::editor::find::FindField;
-use crate::editor::{EditorContextAction, EditorState};
+use crate::editor::EditorContextAction;
 use crate::file_tree::{
     FileTree, FileTreeAction, render_file_tree, render_file_tree_header, render_sidebar_tab_bar,
 };
 use crate::fonts::{FontManager, apply_preview_font_to_style};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::knowledge::{BacklinksState, Knowledge, RelatedState, WikiOpen};
-use crate::launch::byte_offset_of;
+use crate::launch::{LaunchArgs, byte_offset_of};
 use crate::model::{
-    AppConfig, CodeLang, CsvDelimiter, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
+    AppConfig, CodeLang, DataToolAction, DropAction, EditAction, EditCapabilities, FileType,
     FormatAction, PendingUpdateRecord, PreviewAction, SidePanelTab, StructuredPreviewAction,
     StructuredViewMode,
     ThemePalette, ViewMode, ZoomState,
 };
 use crate::preview::mermaid::{
     ExpandedMermaidModal, ExpandedMermaidModalAction, MermaidStyleModalAction,
-    StandaloneMermaidAction, StandaloneMermaidPreview, compile_mermaid_with_style,
+    StandaloneMermaidAction, compile_mermaid_with_style,
     render_mermaid_style_modal, validate_mermaid,
 };
 use crate::preview::mermaid_templates::{
     INITIAL_MERMAID_EXAMPLE, find_mermaid_template, upsert_mermaid_init_directive,
 };
 use crate::preview::renderer::{ResolvedLink, resolve_link_target};
-use crate::preview::{PreviewCache, PreviewMenuContext};
+use crate::preview::PreviewMenuContext;
+use crate::session::{self, MAX_RECENTLY_CLOSED, SessionState};
 use crate::shell_integration;
-use crate::structured::StructuredPreviewCache;
+use crate::single_instance::InstanceListener;
+use crate::tab::{
+    HydrateOutcome, MAX_HOT_RENDER_TABS, MAX_TOTAL_UNDO_BYTES, ScrollSyncSource, Tab, TabId,
+    enforce_shared_undo_budget, evict_cold_tab_caches, find_tab_by_path,
+};
+use crate::tab_bar::{TabBarAction, TabBarState, render_tab_bar};
 use crate::theme::{self, ThemeRegistry};
 use crate::toolbar::{
-    AboutModalAction, AboutTab, FontPickerState, LICENSE_TEXT, ModalAction, PendingAction,
-    THIRD_PARTY_NOTICES_TEXT, ToastLevel, ToastNotification, ToolbarAction, UpdateToastAction,
-    render_about_modal, render_dirty_modal, render_outline_panel, render_status_bar,
-    render_toasts, render_top_toolbar, render_update_notes_modal, render_update_toast,
+    AboutModalAction, AboutTab, DiskConflictAction, FontPickerState, LICENSE_TEXT, ModalAction,
+    PendingAction, THIRD_PARTY_NOTICES_TEXT, ToastLevel, ToastNotification, ToolbarAction,
+    UpdateToastAction, render_about_modal, render_dirty_modal, render_disk_conflict_banner,
+    render_large_file_modal, render_outline_panel, render_status_bar, render_toasts,
+    render_top_toolbar, render_update_notes_modal, render_update_toast,
 };
 use crate::updater::{CURRENT_VERSION, UpdateNotice, UpdaterController, launch_msi_installer};
 
@@ -73,12 +81,6 @@ impl Plugin for PreviewSelectionTracker {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScrollSyncSource {
-    Editor,
-    Preview,
-}
-
 struct PreviewPaneOutput {
     preview_actions: Vec<PreviewAction>,
     structured_actions: Vec<StructuredPreviewAction>,
@@ -98,27 +100,18 @@ pub struct MyMdApp {
     fonts: FontManager,
     fonts_dirty: bool,
     font_picker_state: FontPickerState,
-    doc: Document,
-    editor: EditorState,
-    preview: PreviewCache,
-    structured_preview: StructuredPreviewCache,
-    mermaid_preview: StandaloneMermaidPreview,
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    tab_bar_state: TabBarState,
+    tab_access_seq: u64,
+    recently_closed: Vec<PathBuf>,
+    persist_session: bool,
+    last_saved_session: Option<SessionState>,
+    session_dirty_since: Option<Instant>,
+    instance_listener: Option<InstanceListener>,
     expanded_mermaid: Option<ExpandedMermaidModal>,
-    json_view_mode: StructuredViewMode,
-    xml_view_mode: StructuredViewMode,
-    csv_view_mode: StructuredViewMode,
-    csv_delimiter: CsvDelimiter,
-    csv_has_header: bool,
-    line_col: (usize, usize),
-    last_editor_scroll_y: f32,
-    last_preview_scroll_y: f32,
-    last_preview_content_h: f32,
-    last_preview_viewport_h: f32,
-    pending_preview_scroll_y: Option<f32>,
-    applied_editor_sync: bool,
-    suppress_sync_for_jump: bool,
-    scroll_sync_source: Option<ScrollSyncSource>,
     pending_dirty_action: Option<PendingAction>,
+    pending_large_file: Option<(PathBuf, u64)>,
     show_about_modal: bool,
     show_mermaid_style_modal: bool,
     about_tab: AboutTab,
@@ -136,10 +129,6 @@ pub struct MyMdApp {
     content_pane_rect: Option<Rect>,
     image_loaders_installed: bool,
     file_assoc_registered: bool,
-    cached_preview_selection: Option<String>,
-    cached_preview_diff: Option<(u64, u64, std::sync::Arc<SourceDiffIndex>)>,
-    cached_indent: Option<(u64, u64, FileType, IndentStyle)>,
-    pending_clear_undo: bool,
     updater: UpdaterController,
     pending_pdf_export: Option<std::sync::mpsc::Receiver<Result<(String, usize), String>>>,
     file_tree: FileTree,
@@ -172,13 +161,33 @@ impl MyMdApp {
     pub fn new_with_startup(
         cc: &eframe::CreationContext<'_>,
         initial_file: Option<PathBuf>,
+        config: AppConfig,
+        locales: LocaleRegistry,
+        locale_warnings: Vec<String>,
+    ) -> Self {
+        let mut launch = LaunchArgs::default();
+        if let Some(p) = initial_file {
+            launch.file = Some(p.clone());
+            launch.files = vec![p];
+        }
+        Self::new_with_launch(cc, launch, config, locales, locale_warnings, None, true)
+    }
+
+    pub fn new_with_launch(
+        cc: &eframe::CreationContext<'_>,
+        launch: LaunchArgs,
         mut config: AppConfig,
         locales: LocaleRegistry,
         locale_warnings: Vec<String>,
+        instance_listener: Option<InstanceListener>,
+        persist_session: bool,
     ) -> Self {
         cc.egui_ctx
             .options_mut(|opts| opts.zoom_with_keyboard = false);
         cc.egui_ctx.add_plugin(PreviewSelectionTracker::default());
+        if let Some(listener) = &instance_listener {
+            listener.attach_egui_context(cc.egui_ctx.clone());
+        }
 
         let mut themes = ThemeRegistry::new_with_builtins();
         let mut toasts = Vec::new();
@@ -219,21 +228,62 @@ impl MyMdApp {
         let initial_fonts = fonts.apply_to_context(&cc.egui_ctx, None, None);
         fonts.start_scan(cc.egui_ctx.clone());
 
-        let mut editor = EditorState::new();
-        editor.set_font(initial_fonts.editor_family, initial_fonts.generation);
-        let mut preview = PreviewCache::new();
-        preview.set_fonts(
-            initial_fonts.preview_family,
-            initial_fonts.preview_bold_family,
-            initial_fonts.preview_inline_code_scale,
-            initial_fonts.generation,
-        );
+        // Restore session lazily (only the active tab is hydrated immediately).
+        let mut tabs: Vec<Tab> = Vec::new();
+        let mut active_tab = 0usize;
+        let mut recently_closed: Vec<PathBuf> = Vec::new();
+        let backups_dir = config::backups_dir();
 
-        let doc = if let Some(path) = initial_file {
+        if persist_session && config.restore_session {
+            if let Some(restored) = session::load_session() {
+                let mut active_backup_files: HashSet<String> = HashSet::new();
+                let mut mapped_active: Option<usize> = None;
+                for (orig_idx, entry) in restored.tabs.into_iter().enumerate() {
+                    let has_valid_backup = entry.backup.as_ref().is_some_and(|b| {
+                        backups_dir
+                            .as_deref()
+                            .is_some_and(|dir| dir.join(&b.file).is_file())
+                    });
+                    let has_valid_file = entry.path.as_ref().is_some_and(|p| p.is_file());
+                    if !has_valid_backup && !has_valid_file {
+                        continue;
+                    }
+                    if let Some(b) = &entry.backup
+                        && has_valid_backup
+                    {
+                        active_backup_files.insert(b.file.clone());
+                    }
+                    let new_idx = tabs.len();
+                    if orig_idx == restored.active_tab {
+                        mapped_active = Some(new_idx);
+                    }
+                    tabs.push(Tab::from_session_entry(entry, &initial_fonts));
+                }
+                if let Some(dir) = backups_dir.as_deref() {
+                    session::prune_orphaned_backups(dir, &active_backup_files);
+                }
+                recently_closed = restored.recently_closed;
+                if !tabs.is_empty() {
+                    active_tab = mapped_active.unwrap_or(tabs.len().saturating_sub(1));
+                }
+            }
+        }
+
+        // Open any CLI files on top of the restored session (focusing if already present).
+        let cli_files = launch.all_files();
+        let mut last_cli_opened: Option<PathBuf> = None;
+        for path in cli_files {
+            if let Some(existing) = find_tab_by_path(&tabs, &path) {
+                active_tab = existing;
+                last_cli_opened = Some(path);
+                continue;
+            }
             match Document::open(path.clone()) {
                 Ok(opened) => {
-                    config::push_recent_file(&mut config, path, MAX_RECENT_FILES);
-                    opened
+                    config::push_recent_file(&mut config, path.clone(), MAX_RECENT_FILES);
+                    tabs.push(Tab::from_document(opened, false, &initial_fonts));
+                    active_tab = tabs.len() - 1;
+                    last_cli_opened = Some(path);
                 }
                 Err(err) => {
                     toasts.push(ToastNotification::new(
@@ -242,12 +292,18 @@ impl MyMdApp {
                         ToastLevel::Error,
                     ));
                     next_toast_id += 1;
-                    Document::new_welcome()
                 }
             }
-        } else {
-            Document::new_welcome()
-        };
+        }
+
+        if tabs.is_empty() {
+            tabs.push(Tab::from_document(
+                Document::new_welcome(),
+                true,
+                &initial_fonts,
+            ));
+            active_tab = 0;
+        }
 
         let mut updater = UpdaterController::new();
         if updater.consume_pending_update_outcome(&mut config) {
@@ -256,7 +312,7 @@ impl MyMdApp {
 
         let last_saved_config = config.clone();
 
-        Self {
+        let mut app = Self {
             config,
             last_saved_config,
             themes,
@@ -265,27 +321,18 @@ impl MyMdApp {
             fonts,
             fonts_dirty: false,
             font_picker_state: FontPickerState::default(),
-            doc,
-            editor,
-            preview,
-            structured_preview: StructuredPreviewCache::new(),
-            mermaid_preview: StandaloneMermaidPreview::new(),
+            tabs,
+            active_tab,
+            tab_bar_state: TabBarState::default(),
+            tab_access_seq: 1,
+            recently_closed,
+            persist_session,
+            last_saved_session: None,
+            session_dirty_since: None,
+            instance_listener,
             expanded_mermaid: None,
-            json_view_mode: StructuredViewMode::Tree,
-            xml_view_mode: StructuredViewMode::Tree,
-            csv_view_mode: StructuredViewMode::Table,
-            csv_delimiter: CsvDelimiter::Auto,
-            csv_has_header: true,
-            line_col: (1, 1),
-            last_editor_scroll_y: 0.0,
-            last_preview_scroll_y: 0.0,
-            last_preview_content_h: 0.0,
-            last_preview_viewport_h: 0.0,
-            pending_preview_scroll_y: None,
-            applied_editor_sync: false,
-            suppress_sync_for_jump: false,
-            scroll_sync_source: None,
             pending_dirty_action: None,
+            pending_large_file: None,
             show_about_modal: false,
             show_mermaid_style_modal: false,
             about_tab: AboutTab::License,
@@ -303,10 +350,6 @@ impl MyMdApp {
             content_pane_rect: None,
             image_loaders_installed: false,
             file_assoc_registered: shell_integration::is_registered(),
-            cached_preview_selection: None,
-            cached_preview_diff: None,
-            cached_indent: None,
-            pending_clear_undo: false,
             updater,
             pending_pdf_export: None,
             file_tree: FileTree::new(),
@@ -314,12 +357,481 @@ impl MyMdApp {
             pending_compare_clipboard: false,
             knowledge: Knowledge::spawn(cc.egui_ctx.clone()),
             pending_jump: None,
+        };
+
+        app.ensure_active_hydrated();
+        app.tabs[app.active_tab].last_accessed_seq = app.tab_access_seq;
+        if let Some(line) = launch.line
+            && let Some(path) = last_cli_opened
+        {
+            app.pending_jump = Some(PendingJump {
+                path,
+                target: JumpTarget::Line {
+                    line,
+                    col: launch.col,
+                },
+            });
+        }
+        app
+    }
+
+    // -------------------------------------------------------------------------
+    // Active tab accessors & lifecycle helpers
+    // -------------------------------------------------------------------------
+
+    fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active_tab]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    fn active_doc(&self) -> &Document {
+        self.tabs[self.active_tab]
+            .doc()
+            .expect("active tab must always be hydrated")
+    }
+
+    fn active_doc_mut(&mut self) -> &mut Document {
+        self.tabs[self.active_tab]
+            .doc_mut()
+            .expect("active tab must always be hydrated")
+    }
+
+    fn ensure_active_hydrated(&mut self) {
+        let backups_dir = config::backups_dir();
+        loop {
+            if self.tabs.is_empty() {
+                let applied = self.fonts.applied().clone();
+                self.tabs
+                    .push(Tab::from_document(Document::new_empty(), false, &applied));
+                self.active_tab = 0;
+            }
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            let applied = self.fonts.applied().clone();
+            match self.tabs[self.active_tab].hydrate(backups_dir.as_deref()) {
+                Ok(HydrateOutcome::AlreadyLoaded) => {
+                    self.tabs[self.active_tab].ensure_caches(&applied);
+                    break;
+                }
+                Ok(HydrateOutcome::LoadedFromDisk) => {
+                    self.tabs[self.active_tab].apply_fonts(&applied);
+                    self.tabs[self.active_tab].ensure_caches(&applied);
+                    break;
+                }
+                Ok(HydrateOutcome::RestoredFromBackup { disk_conflict }) => {
+                    self.tabs[self.active_tab].apply_fonts(&applied);
+                    self.tabs[self.active_tab].ensure_caches(&applied);
+                    if disk_conflict {
+                        let title = self.tabs[self.active_tab].display_title();
+                        let msg = self
+                            .i18n
+                            .tf("session.disk_conflict_toast", &[("name", &title)]);
+                        self.push_toast(msg, ToastLevel::Warning);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    self.push_toast(err, ToastLevel::Error);
+                    self.tabs.remove(self.active_tab);
+                    if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                        self.active_tab = self.tabs.len() - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn select_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if idx != self.active_tab {
+            self.active_tab = idx;
+            self.expanded_mermaid = None;
+            self.compare = None;
+        }
+        self.ensure_active_hydrated();
+        self.tab_access_seq = self.tab_access_seq.saturating_add(1);
+        self.tabs[self.active_tab].last_accessed_seq = self.tab_access_seq;
+        let applied = self.fonts.applied().clone();
+        self.tabs[self.active_tab].apply_fonts(&applied);
+        self.tabs[self.active_tab].ensure_caches(&applied);
+        self.tabs[self.active_tab].editor.auto_close = self.config.auto_close_brackets;
+        evict_cold_tab_caches(&mut self.tabs, self.active_tab, MAX_HOT_RENDER_TABS);
+    }
+
+    fn enforce_undo_budget(&mut self) {
+        enforce_shared_undo_budget(&mut self.tabs, self.active_tab, MAX_TOTAL_UNDO_BYTES);
+    }
+
+    fn find_tab_index(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn delete_tab_backup(&mut self, idx: usize) {
+        if let Some(fname) = self.tabs[idx].backup_filename.take()
+            && let Some(dir) = config::backups_dir()
+        {
+            session::delete_backup(&dir, &fname);
+        }
+        self.tabs[idx].last_backed_up_revision = None;
+        self.tabs[idx].backup_dirty_since = None;
+    }
+
+    fn close_tab_immediately(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.delete_tab_backup(idx);
+        if let Some(path) = self.tabs[idx].path().map(Path::to_path_buf) {
+            self.recently_closed
+                .retain(|p| !config::paths_match(p, &path));
+            self.recently_closed.insert(0, path);
+            self.recently_closed.truncate(MAX_RECENTLY_CLOSED);
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            let applied = self.fonts.applied().clone();
+            self.tabs
+                .push(Tab::from_document(Document::new_empty(), false, &applied));
+            self.active_tab = 0;
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.expanded_mermaid = None;
+        self.compare = None;
+        self.ensure_active_hydrated();
+        self.tab_access_seq = self.tab_access_seq.saturating_add(1);
+        self.tabs[self.active_tab].last_accessed_seq = self.tab_access_seq;
+        evict_cold_tab_caches(&mut self.tabs, self.active_tab, MAX_HOT_RENDER_TABS);
+    }
+
+    fn request_close_tab_at(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].is_dirty() {
+            let id = self.tabs[idx].id;
+            self.select_tab(idx);
+            self.pending_dirty_action = Some(PendingAction::CloseTab(id));
+        } else {
+            self.close_tab_immediately(idx);
+        }
+    }
+
+    fn request_close_tabs(&mut self, ids: Vec<TabId>) {
+        let mut dirty_ids = Vec::new();
+        for id in ids {
+            if let Some(idx) = self.find_tab_index(id) {
+                if self.tabs[idx].is_dirty() {
+                    dirty_ids.push(id);
+                } else {
+                    self.close_tab_immediately(idx);
+                }
+            }
+        }
+        if let Some(&first_dirty) = dirty_ids.first()
+            && let Some(idx) = self.find_tab_index(first_dirty)
+        {
+            self.select_tab(idx);
+            self.pending_dirty_action = Some(PendingAction::CloseTabs(dirty_ids));
+        }
+    }
+
+    fn close_saved_tabs(&mut self) {
+        let clean_ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_dirty())
+            .map(|t| t.id)
+            .collect();
+        for id in clean_ids {
+            if let Some(idx) = self.find_tab_index(id) {
+                self.close_tab_immediately(idx);
+            }
+        }
+    }
+
+    fn reopen_last_closed(&mut self) {
+        while let Some(path) = self.recently_closed.first().cloned() {
+            self.recently_closed.remove(0);
+            if path.is_file() {
+                self.open_path_checked(path);
+                return;
+            }
+        }
+    }
+
+    fn reorder_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let active_id = self.tabs[self.active_tab].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(new_active) = self.find_tab_index(active_id) {
+            self.active_tab = new_active;
+        }
+    }
+
+    fn new_tab(&mut self) {
+        let applied = self.fonts.applied().clone();
+        let tab = Tab::from_document(Document::new_empty(), false, &applied);
+        self.tabs.push(tab);
+        self.select_tab(self.tabs.len() - 1);
+        let msg = self.i18n.t("toast.created_new").to_owned();
+        self.push_toast(msg, ToastLevel::Info);
+    }
+
+    fn new_tab_with_type(&mut self, ft: FileType) {
+        let doc = if ft == FileType::Mermaid {
+            Document::new_starter_with_type(ft, INITIAL_MERMAID_EXAMPLE.to_owned())
+        } else {
+            Document::new_empty_with_type(ft)
+        };
+        let applied = self.fonts.applied().clone();
+        let tab = Tab::from_document(doc, false, &applied);
+        self.tabs.push(tab);
+        self.select_tab(self.tabs.len() - 1);
+        let msg = self.i18n.tf(
+            "toast.created_new_type",
+            &[("file_type", ft.localized_name(&self.i18n))],
+        );
+        self.push_toast(msg, ToastLevel::Info);
+    }
+
+    /// Check file size against `Document::LARGE_FILE_WARNING_BYTES` before opening a new tab.
+    fn open_path_checked(&mut self, path: PathBuf) {
+        if let Some(existing) = find_tab_by_path(&self.tabs, &path) {
+            self.select_tab(existing);
+            return;
+        }
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > Document::LARGE_FILE_WARNING_BYTES
+        {
+            self.pending_large_file = Some((path, meta.len()));
+            return;
+        }
+        self.open_path_now(path);
+    }
+
+    fn any_tab_dirty(&self) -> bool {
+        self.tabs.iter().any(Tab::is_dirty)
+    }
+
+    fn first_dirty_tab_index(&self) -> Option<usize> {
+        self.tabs.iter().position(Tab::is_dirty)
+    }
+
+    fn build_session_snapshot(&self) -> SessionState {
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_replaceable_initial())
+            .map(Tab::to_session_entry)
+            .collect();
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.session_id.as_str());
+        let active_tab = active_id
+            .and_then(|id| tabs.iter().position(|e| e.id == id))
+            .unwrap_or(0);
+        SessionState {
+            version: session::SESSION_VERSION,
+            active_tab,
+            tabs,
+            recently_closed: self.recently_closed.clone(),
+        }
+    }
+
+    fn sync_hot_exit_backups(&mut self, force: bool) {
+        if !self.persist_session || !self.config.restore_session {
+            return;
+        }
+        let Some(backups_dir) = config::backups_dir() else {
+            return;
+        };
+        let now = Instant::now();
+        for tab in &mut self.tabs {
+            let Some(doc) = tab.content.doc() else {
+                continue;
+            };
+            if !doc.is_dirty() {
+                if let Some(fname) = tab.backup_filename.take() {
+                    session::delete_backup(&backups_dir, &fname);
+                }
+                tab.last_backed_up_revision = None;
+                tab.backup_dirty_since = None;
+                continue;
+            }
+            if tab.last_backed_up_revision == Some(doc.revision) && tab.backup_filename.is_some() {
+                tab.backup_dirty_since = None;
+                continue;
+            }
+            let dirty_since = *tab.backup_dirty_since.get_or_insert(now);
+            let allowed_bg = doc.content.len() <= session::HOT_EXIT_BG_MAX_BYTES
+                && dirty_since.elapsed() >= Duration::from_secs(2);
+            if force || allowed_bg {
+                let fname = tab
+                    .backup_filename
+                    .clone()
+                    .unwrap_or_else(|| session::backup_filename_for(&tab.session_id));
+                if session::write_backup(&backups_dir, &fname, &doc.content).is_ok() {
+                    tab.backup_filename = Some(fname);
+                    tab.last_backed_up_revision = Some(doc.revision);
+                    tab.backup_dirty_since = None;
+                }
+            }
+        }
+    }
+
+    fn persist_session_if_changed(&mut self, force: bool) {
+        if !self.persist_session || !self.config.restore_session {
+            return;
+        }
+        let snapshot = self.build_session_snapshot();
+        if self.last_saved_session.as_ref() != Some(&snapshot) {
+            let dirty_since = *self.session_dirty_since.get_or_insert_with(Instant::now);
+            if force || dirty_since.elapsed() >= Duration::from_millis(500) {
+                if session::save_session(&snapshot).is_ok() {
+                    self.last_saved_session = Some(snapshot);
+                    self.session_dirty_since = None;
+                }
+            }
+        } else {
+            self.session_dirty_since = None;
+        }
+    }
+
+    fn poll_forwarded_launches(&mut self, ctx: &egui::Context) {
+        let forwarded = match &self.instance_listener {
+            Some(listener) => listener.drain(),
+            None => return,
+        };
+        if forwarded.is_empty() {
+            return;
+        }
+        for launch in forwarded {
+            let files = launch.all_files();
+            let mut target_path = None;
+            for path in files {
+                target_path = Some(path.clone());
+                self.open_path_checked(path);
+            }
+            if let Some(line) = launch.line
+                && let Some(path) = target_path
+            {
+                self.pending_jump = Some(PendingJump {
+                    path,
+                    target: JumpTarget::Line {
+                        line,
+                        col: launch.col,
+                    },
+                });
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn handle_tab_bar_actions(&mut self, ctx: &egui::Context, actions: Vec<TabBarAction>) {
+        for action in actions {
+            match action {
+                TabBarAction::Select(idx) => {
+                    self.select_tab(idx);
+                    ctx.request_repaint();
+                }
+                TabBarAction::Close(idx) => {
+                    self.request_close_tab_at(idx);
+                }
+                TabBarAction::CloseOthers(keep_idx) => {
+                    let ids: Vec<TabId> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != keep_idx)
+                        .map(|(_, t)| t.id)
+                        .collect();
+                    self.request_close_tabs(ids);
+                }
+                TabBarAction::CloseToRight(pivot_idx) => {
+                    let ids: Vec<TabId> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i > pivot_idx)
+                        .map(|(_, t)| t.id)
+                        .collect();
+                    self.request_close_tabs(ids);
+                }
+                TabBarAction::CloseSaved => {
+                    self.close_saved_tabs();
+                }
+                TabBarAction::NewTab => {
+                    self.new_tab();
+                }
+                TabBarAction::Reorder { from, to } => {
+                    self.reorder_tab(from, to);
+                }
+                TabBarAction::CopyPath(path) => {
+                    ctx.copy_text(path.display().to_string());
+                    let msg = self.i18n.t("file_tree.copied_path").to_owned();
+                    self.push_toast(msg, ToastLevel::Info);
+                }
+                TabBarAction::RevealInFileTree(path) => {
+                    self.config.show_outline = true;
+                    self.config.side_panel_tab = SidePanelTab::Files;
+                    self.file_tree.follow_document(ctx, Some(path.as_path()));
+                }
+                TabBarAction::ReopenClosed => {
+                    self.reopen_last_closed();
+                }
+            }
+        }
+    }
+
+    fn handle_disk_conflict_action(&mut self, ctx: &egui::Context, action: DiskConflictAction) {
+        match action {
+            DiskConflictAction::CompareWithSaved => {
+                self.start_compare_with_saved();
+            }
+            DiskConflictAction::ReloadFromDisk => {
+                let Some(path) = self.active_doc().path.clone() else {
+                    self.active_tab_mut().disk_conflict_warning = false;
+                    return;
+                };
+                match Document::open(path) {
+                    Ok(reloaded) => {
+                        let idx = self.active_tab;
+                        self.delete_tab_backup(idx);
+                        let applied = self.fonts.applied().clone();
+                        let tab = self.active_tab_mut();
+                        tab.content = crate::tab::TabContent::Loaded(reloaded);
+                        tab.disk_conflict_warning = false;
+                        tab.reset_view_caches(&applied);
+                        tab.editor.clear_undo_history(ctx);
+                        let msg = self.i18n.t("session.reloaded_from_disk").to_owned();
+                        self.push_toast(msg, ToastLevel::Info);
+                    }
+                    Err(err) => {
+                        self.push_toast(err, ToastLevel::Error);
+                    }
+                }
+            }
+            DiskConflictAction::Dismiss => {
+                self.active_tab_mut().disk_conflict_warning = false;
+            }
         }
     }
 
     /// Place the caret at `line`/`col` (1-based) of the startup document (`mymd file --line N`).
     pub fn queue_jump(&mut self, line: usize, col: Option<usize>) {
-        if let Some(path) = self.doc.path.clone() {
+        if let Some(path) = self.active_doc().path.clone() {
             self.pending_jump = Some(PendingJump {
                 path,
                 target: JumpTarget::Line { line, col },
@@ -327,44 +839,39 @@ impl MyMdApp {
         }
     }
 
-    /// Open `path` (respecting the unsaved-changes prompt) and then jump to `target`.
+    /// Open `path` in a tab (or focus it if already open) and then jump to `target`.
     fn open_and_jump(&mut self, path: PathBuf, target: Option<JumpTarget>) {
-        let already_open = self
-            .doc
-            .path
-            .as_deref()
-            .is_some_and(|p| same_path(p, &path));
         if let Some(target) = target {
             self.pending_jump = Some(PendingJump {
                 path: path.clone(),
                 target,
             });
         }
-        if !already_open {
-            self.request_open_file(path);
-        }
+        self.open_path_checked(path);
     }
 
     /// Apply a queued caret jump once its document is open; drop it if navigation was abandoned.
     fn apply_pending_jump(&mut self, ctx: &egui::Context) {
         let Some(jump) = self.pending_jump.as_ref() else { return };
         let is_open = self
-            .doc
+            .active_doc()
             .path
             .as_deref()
             .is_some_and(|p| same_path(p, &jump.path));
         if !is_open {
-            if self.pending_dirty_action.is_none() {
+            if self.pending_dirty_action.is_none() && self.pending_large_file.is_none() {
                 self.pending_jump = None;
             }
             return;
         }
         let jump = self.pending_jump.take().unwrap();
         let byte = match jump.target {
-            JumpTarget::Line { line, col } => Some(byte_offset_of(&self.doc.content, line, col)),
+            JumpTarget::Line { line, col } => {
+                Some(byte_offset_of(&self.active_doc().content, line, col))
+            }
             JumpTarget::Heading(name) => {
                 let want = name.trim().to_lowercase();
-                self.doc
+                self.active_doc()
                     .headings
                     .iter()
                     .find(|h| h.title.trim().to_lowercase() == want || h.slug == want)
@@ -373,27 +880,33 @@ impl MyMdApp {
         };
         if let Some(byte) = byte {
             self.ensure_editor_visible();
-            self.editor.jump_to_byte(&self.doc.content, byte);
+            let tab = self.active_tab_mut();
+            let content = &tab.content.doc().expect("hydrated").content;
+            tab.editor.jump_to_byte(content, byte);
             ctx.request_repaint();
         }
     }
 
     /// Knowledge-engine housekeeping: refresh backlinks / related / completions and follow wikilinks.
     fn tick_knowledge(&mut self, ctx: &egui::Context) {
-        let is_markdown = self.doc.file_type() == FileType::Markdown;
+        let is_markdown = self.active_doc().file_type() == FileType::Markdown;
         let backlinks_visible =
             self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Backlinks;
         let related_visible =
             self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Related;
+        let doc_path = self.active_doc().path.clone();
         self.knowledge.tick(
             ctx,
-            self.doc.path.as_deref(),
+            doc_path.as_deref(),
             is_markdown,
             backlinks_visible,
             related_visible,
         );
-        let (notes, rev) = self.knowledge.wiki_notes();
-        self.editor.set_wiki_notes(notes, rev);
+        let (notes, rev) = {
+            let (n, r) = self.knowledge.wiki_notes();
+            (n.to_vec(), r)
+        };
+        self.active_tab_mut().editor.set_wiki_notes(&notes, rev);
 
         for open in self.knowledge.take_opens() {
             match open {
@@ -410,7 +923,7 @@ impl MyMdApp {
                 }
                 WikiOpen::Ambiguous { target, candidates } => {
                     // Show candidates relative to the current note's folder when possible.
-                    let base = self.doc.base_dir().map(Path::to_path_buf);
+                    let base = self.active_doc().base_dir().map(Path::to_path_buf);
                     let list = candidates
                         .iter()
                         .map(|c| {
@@ -437,19 +950,21 @@ impl MyMdApp {
     }
 
     fn current_preview_diff(&mut self) -> Option<std::sync::Arc<SourceDiffIndex>> {
-        let key = (self.doc.saved_generation(), self.doc.revision);
-        let hit = self
+        let tab = self.active_tab_mut();
+        let doc = tab.content.doc().expect("hydrated");
+        let key = (doc.saved_generation(), doc.revision);
+        let hit = tab
             .cached_preview_diff
             .as_ref()
             .is_some_and(|(gen_id, rev, _)| *gen_id == key.0 && *rev == key.1);
         if !hit {
             let idx = std::sync::Arc::new(SourceDiffIndex::build(
-                self.doc.saved_content(),
-                &self.doc.content,
+                doc.saved_content(),
+                &doc.content,
             ));
-            self.cached_preview_diff = Some((key.0, key.1, idx));
+            tab.cached_preview_diff = Some((key.0, key.1, idx));
         }
-        self.cached_preview_diff
+        tab.cached_preview_diff
             .as_ref()
             .map(|(_, _, idx)| std::sync::Arc::clone(idx))
             .filter(|idx| !idx.is_empty())
@@ -457,37 +972,30 @@ impl MyMdApp {
 
     /// Indentation shown in the status bar; only code-like files have one worth showing.
     fn current_indent(&mut self) -> Option<IndentStyle> {
-        let file_type = self.doc.file_type();
+        let tab = self.active_tab_mut();
+        let doc = tab.content.doc().expect("hydrated");
+        let file_type = doc.file_type();
         if matches!(file_type, FileType::Csv | FileType::Markdown | FileType::PlainText) {
             return None;
         }
-        let key = (self.doc.saved_generation(), self.doc.revision, file_type);
-        match self.cached_indent {
+        let key = (doc.saved_generation(), doc.revision, file_type);
+        match tab.cached_indent {
             Some((generation, revision, ft, style)) if (generation, revision, ft) == key => Some(style),
             _ => {
-                let style = detect_indent(&self.doc.content, file_type);
-                self.cached_indent = Some((key.0, key.1, key.2, style));
+                let style = detect_indent(&doc.content, file_type);
+                tab.cached_indent = Some((key.0, key.1, key.2, style));
                 Some(style)
             }
         }
     }
 
     fn active_structured_mode(&self, file_type: FileType) -> StructuredViewMode {
-        match file_type {
-            FileType::Json => self.json_view_mode,
-            FileType::Xml => self.xml_view_mode,
-            FileType::Csv => self.csv_view_mode,
-            _ => file_type.default_structured_mode(),
-        }
+        self.active_tab().active_structured_mode(file_type)
     }
 
     fn set_active_structured_mode(&mut self, file_type: FileType, mode: StructuredViewMode) {
-        match file_type {
-            FileType::Json => self.json_view_mode = mode,
-            FileType::Xml => self.xml_view_mode = mode,
-            FileType::Csv => self.csv_view_mode = mode,
-            _ => {}
-        }
+        self.active_tab_mut()
+            .set_active_structured_mode(file_type, mode);
     }
 
     fn sync_fonts(&mut self, ctx: &egui::Context) {
@@ -503,55 +1011,18 @@ impl MyMdApp {
                 self.config.editor_font.as_deref(),
                 self.config.preview_font.as_deref(),
             );
-            self.editor
-                .set_font(applied.editor_family, applied.generation);
-            self.preview.set_fonts(
-                applied.preview_family,
-                applied.preview_bold_family,
-                applied.preview_inline_code_scale,
-                applied.generation,
-            );
-            self.structured_preview.invalidate_font_cache();
+            for tab in &mut self.tabs {
+                tab.apply_fonts(&applied);
+            }
             ctx.request_repaint();
         }
-    }
-
-    fn reset_document_view_state(&mut self) {
-        let find = self.editor.take_find_for_new_document();
-        let applied = self.fonts.applied().clone();
-        self.editor = EditorState::new();
-        self.editor
-            .set_font(applied.editor_family, applied.generation);
-        self.editor.restore_find(find);
-        self.preview = PreviewCache::new();
-        self.preview.set_fonts(
-            applied.preview_family,
-            applied.preview_bold_family,
-            applied.preview_inline_code_scale,
-            applied.generation,
-        );
-        self.structured_preview = StructuredPreviewCache::new();
-        self.mermaid_preview.reset();
-        self.expanded_mermaid = None;
-        self.csv_delimiter = CsvDelimiter::Auto;
-        self.line_col = (1, 1);
-        self.last_editor_scroll_y = 0.0;
-        self.last_preview_scroll_y = 0.0;
-        self.last_preview_content_h = 0.0;
-        self.last_preview_viewport_h = 0.0;
-        self.pending_preview_scroll_y = Some(0.0);
-        self.applied_editor_sync = false;
-        self.suppress_sync_for_jump = false;
-        self.scroll_sync_source = None;
-        self.cached_preview_selection = None;
-        self.pending_clear_undo = true;
     }
 
     fn sync_preview_selection(&mut self, ctx: &egui::Context) {
         if let Some(tracker) = ctx.plugin_opt::<PreviewSelectionTracker>() {
             let mut guard = tracker.lock();
             if let Some(settled) = guard.latest_settled_text.take() {
-                self.cached_preview_selection = Some(settled);
+                self.active_tab_mut().cached_preview_selection = Some(settled);
             }
         }
 
@@ -559,7 +1030,7 @@ impl MyMdApp {
             .plugin_opt::<egui::text_selection::LabelSelectionState>()
             .is_some_and(|p| p.lock().has_selection());
         if !has_live_label_sel && !egui::Popup::is_any_open(ctx) {
-            self.cached_preview_selection = None;
+            self.active_tab_mut().cached_preview_selection = None;
         }
     }
 
@@ -569,96 +1040,146 @@ impl MyMdApp {
         file_type: FileType,
         effective_view_mode: ViewMode,
     ) -> EditCapabilities {
+        let tab = self.active_tab();
+        let doc = tab.doc().expect("hydrated");
         let editor_visible = effective_view_mode != ViewMode::PreviewOnly;
-        let has_editor_sel = editor_visible && self.editor.has_selection();
-        let has_preview_sel = self.cached_preview_selection.is_some();
+        let has_editor_sel = editor_visible && tab.editor.has_selection();
+        let has_preview_sel = tab.cached_preview_selection.is_some();
         EditCapabilities {
-            can_undo: editor_visible && self.editor.can_undo(ctx, &self.doc.content),
-            can_redo: editor_visible && self.editor.can_redo(ctx, &self.doc.content),
+            can_undo: editor_visible && tab.editor.can_undo(ctx, &doc.content),
+            can_redo: editor_visible && tab.editor.can_redo(ctx, &doc.content),
             can_cut: has_editor_sel,
             can_copy: has_editor_sel || has_preview_sel,
             can_paste: editor_visible,
             can_delete: has_editor_sel,
-            can_select_all: editor_visible && !self.doc.content.is_empty(),
+            can_select_all: editor_visible && !doc.content.is_empty(),
             can_reveal_in_preview: file_type.supports_preview(),
             auto_close: self.config.auto_close_brackets,
         }
     }
 
     fn reveal_cursor_in_preview(&mut self, ctx: &egui::Context) {
-        let file_type = self.doc.file_type();
+        let file_type = self.active_doc().file_type();
         if !file_type.supports_preview() {
             return;
         }
         if self.config.view_mode == ViewMode::EditorOnly {
             self.config.view_mode = ViewMode::Split;
         }
-        let byte_offset = self.editor.cursor_byte_offset(&self.doc.content);
-        if file_type == FileType::Markdown {
-            self.preview
-                .ensure_parsed(&self.doc.content, self.doc.revision);
-            if let Some(y) = self.preview.reveal_byte_offset(byte_offset) {
-                self.pending_preview_scroll_y = Some(y);
-                self.suppress_sync_for_jump = true;
+        let applied = self.fonts.applied().clone();
+        let palette = self.active_palette.clone();
+        let mermaid_style = self.config.mermaid_style.clone();
+        let mut toast_no_element = false;
+        {
+            let tab = self.active_tab_mut();
+            let mode = tab.active_structured_mode(file_type);
+            let csv_delim = tab.csv_delimiter;
+            let csv_header = tab.csv_has_header;
+            let caches = tab.caches.get_or_insert_with(|| crate::tab::TabRenderCaches::new(&applied));
+            let doc = match &tab.content {
+                crate::tab::TabContent::Loaded(d) => d,
+                _ => unreachable!("active tab must be hydrated"),
+            };
+            let byte_offset = tab.editor.cursor_byte_offset(&doc.content);
+            if file_type == FileType::Markdown {
+                caches.preview.ensure_parsed(&doc.content, doc.revision);
+                if let Some(y) = caches.preview.reveal_byte_offset(byte_offset) {
+                    tab.pending_preview_scroll_y = Some(y);
+                    tab.suppress_sync_for_jump = true;
+                }
+            } else if file_type == FileType::Mermaid {
+                caches.mermaid_preview.ensure_compiled(
+                    &doc.content,
+                    doc.revision,
+                    &palette,
+                    &mermaid_style,
+                );
+            } else {
+                caches.structured_preview.ensure_parsed_for_mode(
+                    &doc.content,
+                    doc.revision,
+                    file_type,
+                    mode,
+                    csv_delim,
+                    csv_header,
+                );
+                if !caches
+                    .structured_preview
+                    .reveal_byte_offset(mode, byte_offset)
+                {
+                    toast_no_element = true;
+                }
             }
-        } else if file_type == FileType::Mermaid {
-            self.mermaid_preview.ensure_compiled(
-                &self.doc.content,
-                self.doc.revision,
-                &self.active_palette,
-                &self.config.mermaid_style,
-            );
-        } else {
-            let mode = self.active_structured_mode(file_type);
-            self.structured_preview.ensure_parsed_for_mode(
-                &self.doc.content,
-                self.doc.revision,
-                file_type,
-                mode,
-                self.csv_delimiter,
-                self.csv_has_header,
-            );
-            if !self
-                .structured_preview
-                .reveal_byte_offset(mode, byte_offset)
-            {
-                let msg = self.i18n.t("toast.no_preview_element").to_owned();
-                self.push_toast(msg, ToastLevel::Info);
-            }
+        }
+        if toast_no_element {
+            let msg = self.i18n.t("toast.no_preview_element").to_owned();
+            self.push_toast(msg, ToastLevel::Info);
         }
         ctx.request_repaint();
     }
 
     fn handle_edit_action(&mut self, ctx: &egui::Context, action: EditAction) {
-        let file_type = self.doc.file_type();
+        let file_type = self.active_doc().file_type();
         let effective_view_mode = if file_type.supports_preview() {
             self.config.view_mode
         } else {
             ViewMode::EditorOnly
         };
         let editor_visible = effective_view_mode != ViewMode::PreviewOnly;
+        let mut modified = false;
 
         match action {
             EditAction::Undo => {
-                if editor_visible && self.editor.undo(ctx, &mut self.doc.content) {
-                    self.doc.mark_modified();
+                if editor_visible {
+                    let tab = self.active_tab_mut();
+                    let doc = match &mut tab.content {
+                        crate::tab::TabContent::Loaded(d) => d,
+                        _ => unreachable!(),
+                    };
+                    if tab.editor.undo(ctx, &mut doc.content) {
+                        doc.mark_modified();
+                        modified = true;
+                    }
                 }
             }
             EditAction::Redo => {
-                if editor_visible && self.editor.redo(ctx, &mut self.doc.content) {
-                    self.doc.mark_modified();
+                if editor_visible {
+                    let tab = self.active_tab_mut();
+                    let doc = match &mut tab.content {
+                        crate::tab::TabContent::Loaded(d) => d,
+                        _ => unreachable!(),
+                    };
+                    if tab.editor.redo(ctx, &mut doc.content) {
+                        doc.mark_modified();
+                        modified = true;
+                    }
                 }
             }
             EditAction::Cut => {
-                if editor_visible && self.editor.cut_selection(ctx, &mut self.doc.content) {
-                    self.doc.mark_modified();
+                if editor_visible {
+                    let tab = self.active_tab_mut();
+                    let doc = match &mut tab.content {
+                        crate::tab::TabContent::Loaded(d) => d,
+                        _ => unreachable!(),
+                    };
+                    if tab.editor.cut_selection(ctx, &mut doc.content) {
+                        doc.mark_modified();
+                        modified = true;
+                    }
                 }
             }
             EditAction::Copy => {
-                if editor_visible && self.editor.copy_selection(ctx, &self.doc.content) {
+                let copied_editor = if editor_visible {
+                    let tab = self.active_tab();
+                    let doc = tab.doc().expect("hydrated");
+                    tab.editor.copy_selection(ctx, &doc.content)
+                } else {
+                    false
+                };
+                if copied_editor {
                     return;
                 }
-                if let Some(sel) = self.cached_preview_selection.clone() {
+                if let Some(sel) = self.active_tab().cached_preview_selection.clone() {
                     ctx.copy_text(sel);
                     let msg = self.i18n.t("toast.copied_selection").to_owned();
                     self.push_toast(msg, ToastLevel::Success);
@@ -666,17 +1187,29 @@ impl MyMdApp {
             }
             EditAction::Paste => {
                 if editor_visible {
-                    self.editor.request_paste(ctx, &self.doc.content);
+                    let tab = self.active_tab_mut();
+                    let content = &tab.content.doc().expect("hydrated").content;
+                    tab.editor.request_paste(ctx, content);
                 }
             }
             EditAction::Delete => {
-                if editor_visible && self.editor.delete_selection(ctx, &mut self.doc.content) {
-                    self.doc.mark_modified();
+                if editor_visible {
+                    let tab = self.active_tab_mut();
+                    let doc = match &mut tab.content {
+                        crate::tab::TabContent::Loaded(d) => d,
+                        _ => unreachable!(),
+                    };
+                    if tab.editor.delete_selection(ctx, &mut doc.content) {
+                        doc.mark_modified();
+                        modified = true;
+                    }
                 }
             }
             EditAction::SelectAll => {
                 if editor_visible {
-                    self.editor.select_all(ctx, &self.doc.content);
+                    let tab = self.active_tab_mut();
+                    let content = &tab.content.doc().expect("hydrated").content;
+                    tab.editor.select_all(ctx, content);
                 }
             }
             EditAction::Find => self.open_find(ctx, FindField::Query),
@@ -696,41 +1229,56 @@ impl MyMdApp {
                     _ => CodeCommand::Duplicate,
                 };
                 if editor_visible {
-                    let content = &mut self.doc.content;
-                    if self.editor.run_code_command(ctx, content, file_type, cmd) {
-                        self.doc.mark_modified();
+                    let tab = self.active_tab_mut();
+                    let doc = match &mut tab.content {
+                        crate::tab::TabContent::Loaded(d) => d,
+                        _ => unreachable!(),
+                    };
+                    if tab.editor.run_code_command(ctx, &mut doc.content, file_type, cmd) {
+                        doc.mark_modified();
+                        modified = true;
                     }
-                    self.editor.focus();
+                    tab.editor.focus();
                 }
             }
             EditAction::GoToLine => self.open_goto_line(ctx),
             EditAction::GoToBracket => {
                 if editor_visible {
-                    self.editor.go_to_bracket(ctx, &self.doc.content);
+                    let tab = self.active_tab_mut();
+                    let content = &tab.content.doc().expect("hydrated").content;
+                    tab.editor.go_to_bracket(ctx, content);
                 }
             }
             EditAction::SelectToBracket => {
                 if editor_visible {
-                    self.editor.select_to_bracket(ctx, &self.doc.content);
+                    let tab = self.active_tab_mut();
+                    let content = &tab.content.doc().expect("hydrated").content;
+                    tab.editor.select_to_bracket(ctx, content);
                 }
             }
             EditAction::ToggleAutoClose => {
                 self.config.auto_close_brackets = !self.config.auto_close_brackets;
-                self.editor.auto_close = self.config.auto_close_brackets;
+                for tab in &mut self.tabs {
+                    tab.editor.auto_close = self.config.auto_close_brackets;
+                }
             }
             EditAction::TriggerCompletions => {
                 if editor_visible && file_type == FileType::Markdown {
-                    self.editor.trigger_completions();
+                    self.active_tab_mut().editor.trigger_completions();
                 }
             }
             EditAction::RevealInPreview => {
                 self.reveal_cursor_in_preview(ctx);
             }
         }
+        if modified {
+            self.enforce_undo_budget();
+        }
     }
 
     fn ensure_editor_visible(&mut self) {
-        if self.doc.file_type().supports_preview() && self.config.view_mode == ViewMode::PreviewOnly
+        if self.active_doc().file_type().supports_preview()
+            && self.config.view_mode == ViewMode::PreviewOnly
         {
             self.config.view_mode = ViewMode::Split;
         }
@@ -738,15 +1286,17 @@ impl MyMdApp {
 
     fn open_goto_line(&mut self, ctx: &egui::Context) {
         self.ensure_editor_visible();
-        self.editor.open_goto_line();
+        self.active_tab_mut().editor.open_goto_line();
         ctx.request_repaint();
     }
 
     fn open_find(&mut self, ctx: &egui::Context, field: FindField) {
         // Hits are shown in the editor, so make sure it is on screen.
         self.ensure_editor_visible();
-        self.editor.close_goto_line();
-        self.editor.open_find(&self.doc.content, field);
+        let tab = self.active_tab_mut();
+        let content = &tab.content.doc().expect("hydrated").content;
+        tab.editor.close_goto_line();
+        tab.editor.open_find(content, field);
         ctx.request_repaint();
     }
 
@@ -762,7 +1312,7 @@ impl MyMdApp {
         // Shift+F3 must precede F3.
         let prev = pressed(Modifiers::SHIFT, Key::F3);
         let next = pressed(Modifiers::NONE, Key::F3);
-        let editor_visible = !self.doc.file_type().supports_preview()
+        let editor_visible = !self.active_doc().file_type().supports_preview()
             || self.config.view_mode != ViewMode::PreviewOnly;
 
         if goto_line {
@@ -772,23 +1322,25 @@ impl MyMdApp {
         } else if replace {
             self.open_find(ctx, FindField::Replacement);
         } else if prev || next {
-            if self.editor.is_find_open() && editor_visible {
-                self.editor.find_step(&self.doc.content, next && !prev);
+            if self.active_tab().editor.is_find_open() && editor_visible {
+                let tab = self.active_tab_mut();
+                let content = &tab.content.doc().expect("hydrated").content;
+                tab.editor.find_step(content, next && !prev);
                 ctx.request_repaint();
             } else {
                 self.open_find(ctx, FindField::Query);
             }
         }
 
-        if editor_visible && self.editor.is_goto_line_open() {
+        if editor_visible && self.active_tab().editor.is_goto_line_open() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.editor.close_goto_line();
+                self.active_tab_mut().editor.close_goto_line();
             }
         } else if editor_visible
-            && self.editor.find_wants_escape(ctx)
+            && self.active_tab().editor.find_wants_escape(ctx)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
-            self.editor.close_find();
+            self.active_tab_mut().editor.close_find();
         }
     }
 
@@ -852,8 +1404,8 @@ impl MyMdApp {
     }
 
     fn update_window_title(&mut self, ctx: &egui::Context) {
-        let dirty_mark = if self.doc.is_dirty() { "*" } else { "" };
-        let doc_title = self.doc.display_title();
+        let dirty_mark = if self.active_doc().is_dirty() { "*" } else { "" };
+        let doc_title = self.active_doc().display_title();
         let title = self.i18n.tf(
             "app.window_title_doc",
             &[("title", &doc_title), ("dirty", dirty_mark)],
@@ -866,6 +1418,7 @@ impl MyMdApp {
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         if self.pending_dirty_action.is_some()
+            || self.pending_large_file.is_some()
             || self.show_about_modal
             || self.show_mermaid_style_modal
             || self.updater.show_notes_modal()
@@ -876,6 +1429,80 @@ impl MyMdApp {
         // Keep global egui scale at 1.0 since MyMD handles content zoom via ZoomState.
         if (ctx.zoom_factor() - 1.0).abs() > 1e-4 {
             ctx.set_zoom_factor(1.0);
+        }
+
+        // Tab navigation & management shortcuts (intercepted before editor focus lock captures Tab).
+        let close_tab = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::W)));
+        if close_tab {
+            self.request_close_tab_at(self.active_tab);
+            return;
+        }
+
+        let reopen_closed = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::T,
+            ))
+        });
+        if reopen_closed {
+            self.reopen_last_closed();
+            return;
+        }
+
+        let prev_tab = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::Tab,
+            )) || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::PageUp))
+        });
+        if prev_tab && self.tabs.len() > 1 {
+            let prev = if self.active_tab == 0 {
+                self.tabs.len() - 1
+            } else {
+                self.active_tab - 1
+            };
+            self.select_tab(prev);
+            ctx.request_repaint();
+            return;
+        }
+
+        let next_tab = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Tab))
+                || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::PageDown))
+        });
+        if next_tab && self.tabs.len() > 1 {
+            let next = (self.active_tab + 1) % self.tabs.len();
+            self.select_tab(next);
+            ctx.request_repaint();
+            return;
+        }
+
+        let num_keys = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ];
+        for (idx, key) in num_keys.into_iter().enumerate() {
+            let hit = ctx.input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key))
+            });
+            if hit && !self.tabs.is_empty() {
+                let target = if idx == 8 {
+                    self.tabs.len() - 1
+                } else {
+                    idx.min(self.tabs.len() - 1)
+                };
+                self.select_tab(target);
+                ctx.request_repaint();
+                return;
+            }
         }
 
         // Ctrl+Shift+S must precede Ctrl+S.
@@ -911,7 +1538,8 @@ impl MyMdApp {
             return;
         }
 
-        let is_markdown = self.doc.file_type() == FileType::Markdown;
+        let file_type = self.active_doc().file_type();
+        let is_markdown = file_type == FileType::Markdown;
 
         let bold = ctx
             .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B)));
@@ -937,7 +1565,7 @@ impl MyMdApp {
                 Key::R,
             ))
         });
-        if reveal_in_preview && self.doc.file_type().supports_preview() {
+        if reveal_in_preview && file_type.supports_preview() {
             self.reveal_cursor_in_preview(ctx);
         }
 
@@ -947,7 +1575,7 @@ impl MyMdApp {
                 Key::F,
             ))
         });
-        if format_structured && matches!(self.doc.file_type(), FileType::Json | FileType::Xml) {
+        if format_structured && matches!(file_type, FileType::Json | FileType::Xml) {
             self.handle_data_tool_action(ctx, DataToolAction::PrettyPrint);
         }
 
@@ -1077,28 +1705,52 @@ impl MyMdApp {
     }
 
     fn apply_format(&mut self, _ctx: &egui::Context, action: FormatAction) {
-        if self.editor.apply_format_action(&mut self.doc.content, action) {
-            self.doc.mark_modified();
+        let mut modified = false;
+        {
+            let tab = self.active_tab_mut();
+            let doc = match &mut tab.content {
+                crate::tab::TabContent::Loaded(d) => d,
+                _ => unreachable!(),
+            };
+            if tab.editor.apply_format_action(&mut doc.content, action) {
+                doc.mark_modified();
+                modified = true;
+            }
+        }
+        if modified {
+            self.enforce_undo_budget();
         }
     }
 
     fn handle_data_tool_action(&mut self, ctx: &egui::Context, action: DataToolAction) {
+        let file_type = self.active_doc().file_type();
         match action {
             DataToolAction::PrettyPrint | DataToolAction::Minify => {
                 let pretty = matches!(action, DataToolAction::PrettyPrint);
-                let result = match self.doc.file_type() {
-                    FileType::Json => crate::structured::json::format_json(&self.doc.content, pretty),
-                    FileType::Xml => crate::structured::xml::format_xml(&self.doc.content, pretty),
+                let result = match file_type {
+                    FileType::Json => crate::structured::json::format_json(&self.active_doc().content, pretty),
+                    FileType::Xml => crate::structured::xml::format_xml(&self.active_doc().content, pretty),
                     _ => return,
                 };
                 match result {
                     Ok(formatted) => {
-                        let ft_name = self.doc.file_type().localized_name(&self.i18n).to_owned();
-                        if formatted != self.doc.content {
-                            let old = self.doc.content.clone();
-                            self.doc.set_content(formatted);
-                            self.editor
-                                .record_external_diff(ctx, &old, &self.doc.content);
+                        let ft_name = file_type.localized_name(&self.i18n).to_owned();
+                        let mut changed = false;
+                        {
+                            let tab = self.active_tab_mut();
+                            let doc = match &mut tab.content {
+                                crate::tab::TabContent::Loaded(d) => d,
+                                _ => unreachable!(),
+                            };
+                            if formatted != doc.content {
+                                let old = doc.content.clone();
+                                doc.set_content(formatted);
+                                tab.editor.record_external_diff(ctx, &old, &doc.content);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.enforce_undo_budget();
                         }
                         let key = if pretty {
                             "toast.formatted_doc"
@@ -1120,20 +1772,24 @@ impl MyMdApp {
                             ],
                         );
                         self.push_toast(msg, ToastLevel::Error);
-                        self.editor.jump_to_byte(&self.doc.content, diag.byte_offset);
+                        let tab = self.active_tab_mut();
+                        let content = &tab.content.doc().expect("hydrated").content;
+                        tab.editor.jump_to_byte(content, diag.byte_offset);
                     }
                 }
             }
             DataToolAction::Validate => {
-                let result = match self.doc.file_type() {
-                    FileType::Json => crate::structured::json::validate_json(&self.doc.content),
-                    FileType::Xml => crate::structured::xml::validate_xml(&self.doc.content),
+                let csv_delim = self.active_tab().csv_delimiter;
+                let csv_header = self.active_tab().csv_has_header;
+                let result = match file_type {
+                    FileType::Json => crate::structured::json::validate_json(&self.active_doc().content),
+                    FileType::Xml => crate::structured::xml::validate_xml(&self.active_doc().content),
                     FileType::Csv => crate::structured::csv::validate_csv(
-                        &self.doc.content,
-                        self.csv_delimiter,
-                        self.csv_has_header,
+                        &self.active_doc().content,
+                        csv_delim,
+                        csv_header,
                     ),
-                    FileType::Mermaid => validate_mermaid(&self.doc.content),
+                    FileType::Mermaid => validate_mermaid(&self.active_doc().content),
                     _ => return,
                 };
                 match result {
@@ -1152,7 +1808,9 @@ impl MyMdApp {
                             ],
                         );
                         self.push_toast(msg, ToastLevel::Error);
-                        self.editor.jump_to_byte(&self.doc.content, diag.byte_offset);
+                        let tab = self.active_tab_mut();
+                        let content = &tab.content.doc().expect("hydrated").content;
+                        tab.editor.jump_to_byte(content, diag.byte_offset);
                     }
                 }
             }
@@ -1160,45 +1818,32 @@ impl MyMdApp {
     }
 
     fn request_new_file(&mut self) {
-        if self.doc.is_dirty() {
-            self.pending_dirty_action = Some(PendingAction::NewFile);
-        } else {
-            self.execute_pending_action(PendingAction::NewFile);
-        }
+        self.new_tab();
     }
 
     fn request_new_file_with_type(&mut self, file_type: FileType) {
-        if self.doc.is_dirty() {
-            self.pending_dirty_action = Some(PendingAction::NewFileWithType(file_type));
-        } else {
-            self.execute_pending_action(PendingAction::NewFileWithType(file_type));
-        }
+        self.new_tab_with_type(file_type);
     }
 
     fn request_open_dialog(&mut self) {
-        if self.doc.is_dirty() {
-            self.pending_dirty_action = Some(PendingAction::OpenDialog);
-        } else {
-            self.execute_pending_action(PendingAction::OpenDialog);
-        }
+        self.execute_pending_action(PendingAction::OpenDialog);
     }
 
     fn request_open_file(&mut self, path: PathBuf) {
-        if self.doc.is_dirty() {
-            self.pending_dirty_action = Some(PendingAction::OpenPath(path));
-        } else {
-            self.execute_pending_action(PendingAction::OpenPath(path));
-        }
+        self.open_path_checked(path);
     }
 
     fn save_current_or_prompt(&mut self) -> bool {
-        if self.doc.path.is_some() {
-            match self.doc.save() {
+        if self.active_doc().path.is_some() {
+            match self.active_doc_mut().save() {
                 Ok(()) => {
-                    let title = self.doc.display_title();
-                    if let Some(path) = self.doc.path.clone() {
+                    let title = self.active_doc().display_title();
+                    if let Some(path) = self.active_doc().path.clone() {
                         config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
                     }
+                    let idx = self.active_tab;
+                    self.delete_tab_backup(idx);
+                    self.tabs[idx].disk_conflict_warning = false;
                     let msg = self.i18n.tf("toast.saved", &[("title", &title)]);
                     self.push_toast(msg, ToastLevel::Success);
                     self.knowledge.invalidate();
@@ -1247,7 +1892,7 @@ impl MyMdApp {
                 &["txt"],
             ),
         ];
-        let active_ft = self.doc.file_type();
+        let active_ft = self.active_doc().file_type();
         let mut dialog = rfd::FileDialog::new();
         if let FileType::Code(lang) = active_ft {
             dialog = dialog.add_filter(lang.display_name(), lang.extensions());
@@ -1264,8 +1909,8 @@ impl MyMdApp {
         }
         dialog = dialog
             .add_filter(self.i18n.t("dialog.filter_all"), &["*"])
-            .set_file_name(self.doc.display_title());
-        if let Some(dir) = self.doc.base_dir() {
+            .set_file_name(self.active_doc().display_title());
+        if let Some(dir) = self.active_doc().base_dir() {
             dialog = dialog.set_directory(dir);
         }
 
@@ -1273,12 +1918,17 @@ impl MyMdApp {
             return false;
         };
 
-        match self.doc.save_as(path.clone()) {
+        match self.active_doc_mut().save_as(path.clone()) {
             Ok(()) => {
-                let title = self.doc.display_title();
+                let title = self.active_doc().display_title();
                 config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
+                let idx = self.active_tab;
+                self.delete_tab_backup(idx);
+                self.tabs[idx].disk_conflict_warning = false;
+                self.tabs[idx].is_welcome = false;
                 let msg = self.i18n.tf("toast.saved_as", &[("title", &title)]);
                 self.push_toast(msg, ToastLevel::Success);
+                self.knowledge.invalidate();
                 true
             }
             Err(err) => {
@@ -1291,23 +1941,10 @@ impl MyMdApp {
     fn execute_pending_action(&mut self, action: PendingAction) {
         match action {
             PendingAction::NewFile => {
-                self.doc = Document::new_empty();
-                self.reset_document_view_state();
-                let msg = self.i18n.t("toast.created_new").to_owned();
-                self.push_toast(msg, ToastLevel::Info);
+                self.new_tab();
             }
             PendingAction::NewFileWithType(ft) => {
-                self.doc = if ft == FileType::Mermaid {
-                    Document::new_starter_with_type(ft, INITIAL_MERMAID_EXAMPLE.to_owned())
-                } else {
-                    Document::new_empty_with_type(ft)
-                };
-                self.reset_document_view_state();
-                let msg = self.i18n.tf(
-                    "toast.created_new_type",
-                    &[("file_type", ft.localized_name(&self.i18n))],
-                );
-                self.push_toast(msg, ToastLevel::Info);
+                self.new_tab_with_type(ft);
             }
             PendingAction::OpenDialog => {
                 let code_exts: Vec<&str> = CodeLang::ALL
@@ -1338,21 +1975,49 @@ impl MyMdApp {
                     .add_filter(self.i18n.t("dialog.filter_csv"), &["csv", "tsv"])
                     .add_filter(self.i18n.t("dialog.filter_code"), &code_exts)
                     .add_filter(self.i18n.t("dialog.filter_all"), &["*"]);
-                if let Some(dir) = self.doc.base_dir() {
+                if let Some(dir) = self.active_doc().base_dir() {
                     dialog = dialog.set_directory(dir);
                 }
-                if let Some(path) = dialog.pick_file() {
-                    self.open_path_now(path);
+                if let Some(paths) = dialog.pick_files() {
+                    for path in paths {
+                        self.open_path_checked(path);
+                    }
                 }
             }
             PendingAction::OpenPath(path) => {
-                self.open_path_now(path);
+                self.open_path_checked(path);
+            }
+            PendingAction::CloseTab(id) => {
+                if let Some(idx) = self.find_tab_index(id) {
+                    self.close_tab_immediately(idx);
+                }
+            }
+            PendingAction::CloseTabs(mut ids) => {
+                if let Some(first) = ids.first().copied() {
+                    ids.remove(0);
+                    if let Some(idx) = self.find_tab_index(first) {
+                        self.close_tab_immediately(idx);
+                    }
+                }
+                // Continue prompting for any remaining dirty tabs in the batch.
+                self.request_close_tabs(ids);
             }
             PendingAction::Exit => {
-                self.allow_close = true;
+                // When restore_session is off and multiple tabs are dirty, prompt for the next one.
+                if let Some(idx) = self.first_dirty_tab_index() {
+                    self.select_tab(idx);
+                    self.pending_dirty_action = Some(PendingAction::Exit);
+                } else {
+                    self.allow_close = true;
+                }
             }
             PendingAction::InstallUpdate(msi_path) => {
-                self.install_downloaded_update(&msi_path);
+                if let Some(idx) = self.first_dirty_tab_index() {
+                    self.select_tab(idx);
+                    self.pending_dirty_action = Some(PendingAction::InstallUpdate(msi_path));
+                } else {
+                    self.install_downloaded_update(&msi_path);
+                }
             }
         }
     }
@@ -1425,7 +2090,14 @@ impl MyMdApp {
                 self.trigger_manual_update_check(ctx);
             }
             UpdateToastAction::Install(msi_path) => {
-                if self.doc.is_dirty() {
+                if self.config.restore_session && self.persist_session {
+                    self.sync_hot_exit_backups(true);
+                    self.persist_session_if_changed(true);
+                    if self.install_downloaded_update(&msi_path) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                } else if let Some(dirty_idx) = self.first_dirty_tab_index() {
+                    self.select_tab(dirty_idx);
                     self.pending_dirty_action = Some(PendingAction::InstallUpdate(msi_path));
                 } else if self.install_downloaded_update(&msi_path) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1451,14 +2123,10 @@ impl MyMdApp {
                 FileTreeAction::CompareWithCurrent(path) => self.start_compare_with_file(path),
                 FileTreeAction::Renamed { old, new } => {
                     let rebase = |p: &Path| crate::file_tree::ops::rebase_path(p, &old, &new);
-                    if let Some(moved) = self.doc.path.as_deref().and_then(rebase) {
-                        let type_before = self.doc.file_type();
-                        self.doc.path = Some(moved);
-                        if self.doc.file_type() != type_before {
-                            // A new extension means a new language or preview; start fresh views.
-                            self.preview = PreviewCache::new();
-                            self.structured_preview = StructuredPreviewCache::new();
-                            self.mermaid_preview.reset();
+                    let applied = self.fonts.applied().clone();
+                    for tab in &mut self.tabs {
+                        if tab.rebase_path(&old, &new) {
+                            tab.reset_view_caches(&applied);
                         }
                     }
                     for recent in &mut self.config.recent_files {
@@ -1466,13 +2134,21 @@ impl MyMdApp {
                             *recent = moved;
                         }
                     }
+                    for closed in &mut self.recently_closed {
+                        if let Some(moved) = rebase(closed) {
+                            *closed = moved;
+                        }
+                    }
                 }
                 FileTreeAction::Deleted(path) => {
-                    let was_open = self.doc.path.as_deref().is_some_and(|p| p.starts_with(&path));
-                    if was_open {
-                        self.doc.detach_from_disk();
+                    let mut was_open = false;
+                    for tab in &mut self.tabs {
+                        if tab.detach_if_deleted(&path) {
+                            was_open = true;
+                        }
                     }
                     self.config.recent_files.retain(|p| !p.starts_with(&path));
+                    self.recently_closed.retain(|p| !p.starts_with(&path));
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -1499,11 +2175,22 @@ impl MyMdApp {
     }
 
     fn open_path_now(&mut self, path: PathBuf) {
+        if let Some(existing) = find_tab_by_path(&self.tabs, &path) {
+            self.select_tab(existing);
+            return;
+        }
         match Document::open(path.clone()) {
             Ok(doc) => {
                 let title = doc.display_title();
-                self.doc = doc;
-                self.reset_document_view_state();
+                let applied = self.fonts.applied().clone();
+                let new_tab = Tab::from_document(doc, false, &applied);
+                if self.tabs.len() == 1 && self.tabs[0].is_replaceable_initial() {
+                    self.tabs[0] = new_tab;
+                    self.select_tab(0);
+                } else {
+                    self.tabs.push(new_tab);
+                    self.select_tab(self.tabs.len() - 1);
+                }
                 config::push_recent_file(&mut self.config, path, MAX_RECENT_FILES);
                 let msg = self.i18n.tf("toast.opened", &[("title", &title)]);
                 self.push_toast(msg, ToastLevel::Success);
@@ -1520,23 +2207,20 @@ impl MyMdApp {
                 ToolbarAction::NewFile => self.request_new_file(),
                 ToolbarAction::NewFileWithType(ft) => self.request_new_file_with_type(ft),
                 ToolbarAction::SetFileType(ft) => {
-                    self.doc.set_file_type_override(ft);
-                    if ft == FileType::Markdown {
-                        self.structured_preview = StructuredPreviewCache::new();
-                        self.mermaid_preview.reset();
-                    } else if ft == FileType::Mermaid {
-                        self.preview = PreviewCache::new();
-                        self.structured_preview = StructuredPreviewCache::new();
-                        self.mermaid_preview.reset();
-                        if self.doc.content.trim().is_empty() {
-                            let old = self.doc.content.clone();
-                            self.doc.set_content(INITIAL_MERMAID_EXAMPLE.to_owned());
-                            self.editor
-                                .record_external_diff(ctx, &old, &self.doc.content);
+                    let applied = self.fonts.applied().clone();
+                    {
+                        let tab = self.active_tab_mut();
+                        let doc = match &mut tab.content {
+                            crate::tab::TabContent::Loaded(d) => d,
+                            _ => unreachable!(),
+                        };
+                        doc.set_file_type_override(ft);
+                        if ft == FileType::Mermaid && doc.content.trim().is_empty() {
+                            let old = doc.content.clone();
+                            doc.set_content(INITIAL_MERMAID_EXAMPLE.to_owned());
+                            tab.editor.record_external_diff(ctx, &old, &doc.content);
                         }
-                    } else {
-                        self.preview = PreviewCache::new();
-                        self.mermaid_preview.reset();
+                        tab.reset_view_caches(&applied);
                     }
                     let msg = self.i18n.tf(
                         "toast.switched_mode",
@@ -1616,13 +2300,15 @@ impl MyMdApp {
                 ToolbarAction::CompareWithSaved => self.start_compare_with_saved(),
                 ToolbarAction::CompareWithClipboard => self.request_compare_with_clipboard(ctx),
                 ToolbarAction::SetStructuredViewMode(mode) => {
-                    self.set_active_structured_mode(self.doc.file_type(), mode);
+                    let ft = self.active_doc().file_type();
+                    self.set_active_structured_mode(ft, mode);
                 }
                 ToolbarAction::ToggleCsvHeader => {
-                    self.csv_has_header = !self.csv_has_header;
+                    let tab = self.active_tab_mut();
+                    tab.csv_has_header = !tab.csv_has_header;
                 }
                 ToolbarAction::SetCsvDelimiter(delim) => {
-                    self.csv_delimiter = delim;
+                    self.active_tab_mut().csv_delimiter = delim;
                 }
                 ToolbarAction::SetViewMode(mode) => {
                     self.config.view_mode = mode;
@@ -1710,6 +2396,10 @@ impl MyMdApp {
                     self.config.auto_check_updates = !self.config.auto_check_updates;
                     self.persist_config_if_changed(true);
                 }
+                ToolbarAction::ToggleRestoreSession => {
+                    self.config.restore_session = !self.config.restore_session;
+                    self.persist_config_if_changed(true);
+                }
                 ToolbarAction::ToggleUpdateStatus => {
                     self.updater.handle_status_click();
                 }
@@ -1728,7 +2418,7 @@ impl MyMdApp {
 
     fn open_compare_file_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new();
-        if let Some(dir) = self.doc.path.as_deref().and_then(Path::parent) {
+        if let Some(dir) = self.active_doc().path.as_deref().and_then(Path::parent) {
             dialog = dialog.set_directory(dir);
         }
         if let Some(path) = dialog.pick_file() {
@@ -1826,11 +2516,22 @@ impl MyMdApp {
                     self.request_compare_with_clipboard(ctx);
                 }
                 CompareAction::ApplyHunkToCurrent { new_content } => {
-                    if new_content != self.doc.content {
-                        let old = self.doc.content.clone();
-                        self.doc.set_content(new_content);
-                        self.editor
-                            .record_external_diff(ctx, &old, &self.doc.content);
+                    let mut changed = false;
+                    {
+                        let tab = self.active_tab_mut();
+                        let doc = match &mut tab.content {
+                            crate::tab::TabContent::Loaded(d) => d,
+                            _ => unreachable!(),
+                        };
+                        if new_content != doc.content {
+                            let old = doc.content.clone();
+                            doc.set_content(new_content);
+                            tab.editor.record_external_diff(ctx, &old, &doc.content);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.enforce_undo_budget();
                         self.push_toast(
                             self.i18n.t("toast.compare_hunk_applied").to_owned(),
                             ToastLevel::Success,
@@ -1938,28 +2639,40 @@ impl MyMdApp {
     }
 
     fn jump_to_heading(&mut self, slug: &str, byte_offset: usize) {
-        self.editor.jump_to_byte(&self.doc.content, byte_offset);
-        if let Some(y) = self.preview.heading_offset(slug) {
-            self.pending_preview_scroll_y = Some(y);
+        let applied = self.fonts.applied().clone();
+        let tab = self.active_tab_mut();
+        let caches = tab.caches.get_or_insert_with(|| crate::tab::TabRenderCaches::new(&applied));
+        let content = &tab.content.doc().expect("hydrated").content;
+        tab.editor.jump_to_byte(content, byte_offset);
+        if let Some(y) = caches.preview.heading_offset(slug) {
+            tab.pending_preview_scroll_y = Some(y);
         }
-        self.suppress_sync_for_jump = true;
+        tab.suppress_sync_for_jump = true;
     }
 
     fn jump_to_footnote(&mut self, label: &str, byte_offset: usize, ctx: &egui::Context) {
-        self.editor.jump_to_byte(&self.doc.content, byte_offset);
-        if let Some(y) = self.preview.reveal_footnote(label) {
-            self.pending_preview_scroll_y = Some(y);
+        let applied = self.fonts.applied().clone();
+        let tab = self.active_tab_mut();
+        let caches = tab.caches.get_or_insert_with(|| crate::tab::TabRenderCaches::new(&applied));
+        let content = &tab.content.doc().expect("hydrated").content;
+        tab.editor.jump_to_byte(content, byte_offset);
+        if let Some(y) = caches.preview.reveal_footnote(label) {
+            tab.pending_preview_scroll_y = Some(y);
         }
-        self.suppress_sync_for_jump = true;
+        tab.suppress_sync_for_jump = true;
         ctx.request_repaint();
     }
 
     fn jump_to_preview_block(&mut self, block_idx: usize, byte_offset: usize, ctx: &egui::Context) {
-        self.editor.jump_to_byte(&self.doc.content, byte_offset);
-        if let Some(y) = self.preview.reveal_block_index(block_idx) {
-            self.pending_preview_scroll_y = Some(y);
+        let applied = self.fonts.applied().clone();
+        let tab = self.active_tab_mut();
+        let caches = tab.caches.get_or_insert_with(|| crate::tab::TabRenderCaches::new(&applied));
+        let content = &tab.content.doc().expect("hydrated").content;
+        tab.editor.jump_to_byte(content, byte_offset);
+        if let Some(y) = caches.preview.reveal_block_index(block_idx) {
+            tab.pending_preview_scroll_y = Some(y);
         }
-        self.suppress_sync_for_jump = true;
+        tab.suppress_sync_for_jump = true;
         ctx.request_repaint();
     }
 
@@ -2036,11 +2749,20 @@ impl MyMdApp {
     }
 
     fn load_mermaid_source(&mut self, ctx: &egui::Context, source: &str, name: &str) {
-        let old = self.doc.content.clone();
-        self.doc.set_content(source.to_owned());
-        self.editor
-            .record_external_diff(ctx, &old, &self.doc.content);
-        self.mermaid_preview.reset();
+        {
+            let tab = self.active_tab_mut();
+            let doc = match &mut tab.content {
+                crate::tab::TabContent::Loaded(d) => d,
+                _ => unreachable!(),
+            };
+            let old = doc.content.clone();
+            doc.set_content(source.to_owned());
+            tab.editor.record_external_diff(ctx, &old, &doc.content);
+            if let Some(caches) = tab.caches.as_mut() {
+                caches.mermaid_preview.reset();
+            }
+        }
+        self.enforce_undo_budget();
         let msg = self
             .i18n
             .tf("toast.mermaid_template_loaded", &[("name", name)]);
@@ -2053,12 +2775,23 @@ impl MyMdApp {
             .config
             .mermaid_style
             .to_init_directive(&self.active_palette);
-        let updated = upsert_mermaid_init_directive(&self.doc.content, &directive);
-        if updated != self.doc.content {
-            let old = self.doc.content.clone();
-            self.doc.set_content(updated);
-            self.editor
-                .record_external_diff(ctx, &old, &self.doc.content);
+        let mut changed = false;
+        {
+            let tab = self.active_tab_mut();
+            let doc = match &mut tab.content {
+                crate::tab::TabContent::Loaded(d) => d,
+                _ => unreachable!(),
+            };
+            let updated = upsert_mermaid_init_directive(&doc.content, &directive);
+            if updated != doc.content {
+                let old = doc.content.clone();
+                doc.set_content(updated);
+                tab.editor.record_external_diff(ctx, &old, &doc.content);
+                changed = true;
+            }
+        }
+        if changed {
+            self.enforce_undo_budget();
         }
         let msg = self.i18n.t("toast.mermaid_init_embedded").to_owned();
         self.push_toast(msg, ToastLevel::Success);
@@ -2067,20 +2800,26 @@ impl MyMdApp {
 
     fn export_current_mermaid_svg(&mut self) {
         let stem = self
-            .doc
+            .active_doc()
             .path
             .as_ref()
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
-            .unwrap_or("diagram");
+            .unwrap_or("diagram")
+            .to_owned();
         let suggested = format!("{stem}.svg");
-        if let Some((svg, _)) = self.mermaid_preview.current_svg() {
-            let svg = svg.to_owned();
+        if let Some(svg) = self
+            .active_tab()
+            .caches
+            .as_ref()
+            .and_then(|c| c.mermaid_preview.current_svg())
+            .map(|(svg, _)| svg.to_owned())
+        {
             self.export_mermaid_svg_dialog(&svg, &suggested);
             return;
         }
         match compile_mermaid_with_style(
-            &self.doc.content,
+            &self.active_doc().content,
             &self.active_palette,
             Some(&self.config.mermaid_style),
         ) {
@@ -2098,7 +2837,7 @@ impl MyMdApp {
         let mut dialog = rfd::FileDialog::new()
             .add_filter(self.i18n.t("dialog.filter_svg"), &["svg"])
             .set_file_name(suggested_name);
-        if let Some(dir) = self.doc.base_dir() {
+        if let Some(dir) = self.active_doc().base_dir() {
             dialog = dialog.set_directory(dir);
         }
         let Some(path) = dialog.save_file() else {
@@ -2131,19 +2870,20 @@ impl MyMdApp {
             return;
         }
         let stem = self
-            .doc
+            .active_doc()
             .path
             .as_deref()
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Untitled");
+            .unwrap_or("Untitled")
+            .to_owned();
         let suggested = format!("{stem}.pdf");
 
         let mut dialog = rfd::FileDialog::new()
             .add_filter(self.i18n.t("dialog.filter_pdf"), &["pdf"])
             .set_file_name(&suggested);
-        if let Some(dir) = self.doc.base_dir() {
+        if let Some(dir) = self.active_doc().base_dir() {
             dialog = dialog.set_directory(dir);
         }
         let Some(mut path) = dialog.save_file() else {
@@ -2158,15 +2898,17 @@ impl MyMdApp {
             .unwrap_or(&suggested)
             .to_owned();
 
+        let tab = self.active_tab();
+        let doc = tab.doc().expect("hydrated");
         let req = crate::preview::pdf::PdfExportRequest {
-            title: stem.to_owned(),
-            content: self.doc.content.clone(),
-            file_type: self.doc.file_type(),
-            base_dir: self.doc.base_dir().map(Path::to_path_buf),
+            title: stem,
+            content: doc.content.clone(),
+            file_type: doc.file_type(),
+            base_dir: doc.base_dir().map(Path::to_path_buf),
             palette: self.active_palette.clone(),
             mermaid_style: self.config.mermaid_style.clone(),
-            csv_delimiter: self.csv_delimiter,
-            csv_has_header: self.csv_has_header,
+            csv_delimiter: tab.csv_delimiter,
+            csv_has_header: tab.csv_has_header,
             callout_labels: crate::preview::pdf::CalloutLabels::from_i18n(&self.i18n),
         };
 
@@ -2225,8 +2967,10 @@ impl MyMdApp {
                     if self.config.view_mode == ViewMode::PreviewOnly {
                         self.config.view_mode = ViewMode::Split;
                     }
-                    self.editor.jump_to_byte(&self.doc.content, off);
-                    self.suppress_sync_for_jump = true;
+                    let tab = self.active_tab_mut();
+                    let content = &tab.content.doc().expect("hydrated").content;
+                    tab.editor.jump_to_byte(content, off);
+                    tab.suppress_sync_for_jump = true;
                     ctx.request_repaint();
                 }
                 StandaloneMermaidAction::CopyText { label, text } => {
@@ -2264,10 +3008,21 @@ impl MyMdApp {
         for action in actions {
             match action {
                 PreviewAction::ToggleTask { byte_offset } => {
-                    let old = self.doc.content.clone();
-                    if self.doc.toggle_task_at_byte(byte_offset) {
-                        self.editor
-                            .record_external_diff(ctx, &old, &self.doc.content);
+                    let mut changed = false;
+                    {
+                        let tab = self.active_tab_mut();
+                        let doc = match &mut tab.content {
+                            crate::tab::TabContent::Loaded(d) => d,
+                            _ => unreachable!(),
+                        };
+                        let old = doc.content.clone();
+                        if doc.toggle_task_at_byte(byte_offset) {
+                            tab.editor.record_external_diff(ctx, &old, &doc.content);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.enforce_undo_budget();
                     }
                 }
                 PreviewAction::JumpToHeading { slug, byte_offset } => {
@@ -2286,19 +3041,23 @@ impl MyMdApp {
                     if self.config.view_mode == ViewMode::PreviewOnly {
                         self.config.view_mode = ViewMode::Split;
                     }
-                    self.editor.jump_to_byte(&self.doc.content, byte_offset);
-                    self.suppress_sync_for_jump = true;
+                    let tab = self.active_tab_mut();
+                    let content = &tab.content.doc().expect("hydrated").content;
+                    tab.editor.jump_to_byte(content, byte_offset);
+                    tab.suppress_sync_for_jump = true;
                     ctx.request_repaint();
                 }
                 PreviewAction::OpenUrl(url)
                     if url.starts_with(crate::preview::ast::WIKILINK_SCHEME) =>
                 {
                     let raw = &url[crate::preview::ast::WIKILINK_SCHEME.len()..];
-                    self.knowledge.follow_wikilink(self.doc.path.as_deref(), raw);
+                    let doc_path = self.active_doc().path.clone();
+                    self.knowledge.follow_wikilink(doc_path.as_deref(), raw);
                     ctx.request_repaint();
                 }
                 PreviewAction::OpenUrl(url) => {
-                    match resolve_link_target(&url, self.doc.base_dir()) {
+                    let base_dir = self.active_doc().base_dir().map(Path::to_path_buf);
+                    match resolve_link_target(&url, base_dir.as_deref()) {
                         ResolvedLink::ExternalUrl(target) => {
                             if shell_integration::open_external_url(&target).is_err() {
                                 let msg = self
@@ -2367,8 +3126,10 @@ impl MyMdApp {
                     if self.config.view_mode == ViewMode::PreviewOnly {
                         self.config.view_mode = ViewMode::Split;
                     }
-                    self.editor.jump_to_byte(&self.doc.content, off);
-                    self.suppress_sync_for_jump = true;
+                    let tab = self.active_tab_mut();
+                    let content = &tab.content.doc().expect("hydrated").content;
+                    tab.editor.jump_to_byte(content, off);
+                    tab.suppress_sync_for_jump = true;
                     ctx.request_repaint();
                 }
                 StructuredPreviewAction::CopyText { label, text } => {
@@ -2377,16 +3138,18 @@ impl MyMdApp {
                     self.push_toast(msg, ToastLevel::Success);
                 }
                 StructuredPreviewAction::SetStructuredViewMode(mode) => {
-                    self.set_active_structured_mode(self.doc.file_type(), mode);
+                    let ft = self.active_doc().file_type();
+                    self.set_active_structured_mode(ft, mode);
                 }
                 StructuredPreviewAction::DataTool(dt) => {
                     self.handle_data_tool_action(ctx, dt);
                 }
                 StructuredPreviewAction::ToggleCsvHeader => {
-                    self.csv_has_header = !self.csv_has_header;
+                    let tab = self.active_tab_mut();
+                    tab.csv_has_header = !tab.csv_has_header;
                 }
                 StructuredPreviewAction::SetCsvDelimiter(delim) => {
-                    self.csv_delimiter = delim;
+                    self.active_tab_mut().csv_delimiter = delim;
                 }
                 StructuredPreviewAction::SetViewMode(mode) => {
                     self.config.view_mode = mode;
@@ -2444,17 +3207,28 @@ impl MyMdApp {
         }
 
         for path in dropped_paths {
-            match dnd::classify_dropped_path(&path, self.doc.base_dir()) {
+            let base_dir = self.active_doc().base_dir().map(Path::to_path_buf);
+            match dnd::classify_dropped_path(&path, base_dir.as_deref()) {
                 DropAction::OpenMarkdown(md_path) => {
                     self.request_open_file(md_path);
                 }
                 DropAction::InsertImage { path: img_path, markdown } => {
-                    if self.doc.file_type() == FileType::Markdown {
-                        if self
-                            .editor
-                            .insert_text_at_cursor(&mut self.doc.content, &markdown)
-                        {
-                            self.doc.mark_modified();
+                    if self.active_doc().file_type() == FileType::Markdown {
+                        let inserted = {
+                            let tab = self.active_tab_mut();
+                            let doc = match &mut tab.content {
+                                crate::tab::TabContent::Loaded(d) => d,
+                                _ => unreachable!(),
+                            };
+                            if tab.editor.insert_text_at_cursor(&mut doc.content, &markdown) {
+                                doc.mark_modified();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if inserted {
+                            self.enforce_undo_budget();
                             let name = img_path
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -2476,9 +3250,17 @@ impl MyMdApp {
 
     fn handle_close_guard(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.doc.is_dirty() && !self.allow_close {
+            if self.config.restore_session && self.persist_session {
+                // Hot Exit: flush unsaved backups + session manifest and exit without prompting.
+                self.sync_hot_exit_backups(true);
+                self.persist_session_if_changed(true);
+                self.persist_config_if_changed(true);
+            } else if self.any_tab_dirty() && !self.allow_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if self.pending_dirty_action.is_none() {
+                    if let Some(dirty_idx) = self.first_dirty_tab_index() {
+                        self.select_tab(dirty_idx);
+                    }
                     self.pending_dirty_action = Some(PendingAction::Exit);
                 }
             } else {
@@ -2495,20 +3277,28 @@ impl MyMdApp {
             self.active_palette.preview.bg.to_color32(),
         );
 
-        let file_type = self.doc.file_type();
+        let file_type = self.active_doc().file_type();
+        let applied = self.fonts.applied().clone();
         if file_type == FileType::Mermaid {
+            let view_mode = self.config.view_mode;
+            let palette = &self.active_palette;
+            let mermaid_style = &self.config.mermaid_style;
+            let i18n = &self.i18n;
+            let tab = &mut self.tabs[self.active_tab];
+            let doc = tab.content.doc().expect("hydrated");
+            let caches = tab.caches.get_or_insert_with(|| crate::tab::TabRenderCaches::new(&applied));
             let mermaid_actions = Frame::new()
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
-                    self.mermaid_preview.render(
+                    caches.mermaid_preview.render(
                         ui,
-                        &self.doc.content,
-                        self.doc.revision,
-                        self.config.view_mode,
-                        &self.active_palette,
-                        &self.config.mermaid_style,
+                        &doc.content,
+                        doc.revision,
+                        view_mode,
+                        palette,
+                        mermaid_style,
                         zoom,
-                        &self.i18n,
+                        i18n,
                     )
                 })
                 .inner;
@@ -2524,28 +3314,36 @@ impl MyMdApp {
         }
 
         let preview_diff = self.current_preview_diff();
-        let preview_family = self.fonts.applied().preview_family.clone();
+        let preview_family = applied.preview_family.clone();
         if file_type != FileType::Markdown {
             let structured_actions = if file_type.supports_preview() {
                 let mode = self.active_structured_mode(file_type);
+                let view_mode = self.config.view_mode;
+                let palette = &self.active_palette;
+                let i18n = &self.i18n;
+                let tab = &mut self.tabs[self.active_tab];
+                let csv_delimiter = tab.csv_delimiter;
+                let csv_has_header = tab.csv_has_header;
+                let doc = tab.content.doc().expect("hydrated");
+                let caches = tab.caches.get_or_insert_with(|| crate::tab::TabRenderCaches::new(&applied));
                 ui.scope(|ui| {
                     apply_preview_font_to_style(ui.style_mut(), &preview_family);
                     Frame::new()
                         .inner_margin(Margin::symmetric(14, 12))
                         .show(ui, |ui| {
-                            self.structured_preview.render(
+                            caches.structured_preview.render(
                                 ui,
-                                &self.doc.content,
-                                self.doc.revision,
+                                &doc.content,
+                                doc.revision,
                                 file_type,
                                 mode,
-                                self.config.view_mode,
-                                self.csv_delimiter,
-                                self.csv_has_header,
+                                view_mode,
+                                csv_delimiter,
+                                csv_has_header,
                                 preview_diff.as_deref(),
-                                &self.active_palette,
+                                palette,
                                 zoom,
-                                &self.i18n,
+                                i18n,
                             )
                         })
                         .inner
@@ -2570,12 +3368,21 @@ impl MyMdApp {
             self.image_loaders_installed = true;
         }
 
+        let menu_ctx = PreviewMenuContext {
+            view_mode: self.config.view_mode,
+            show_outline: self.config.show_outline,
+            scroll_sync: self.config.scroll_sync,
+        };
+        let palette = &self.active_palette;
+        let i18n = &self.i18n;
+        let tab = &mut self.tabs[self.active_tab];
+        let tab_id = tab.id.0;
         let mut scroll_area = ScrollArea::vertical()
-            .id_salt("mymd_preview_scroll")
+            .id_salt(("mymd_preview_scroll", tab_id))
             .wheel_scroll_multiplier(vec2(1.0, 1.6))
             .auto_shrink([false, false]);
 
-        let applied_pending = if let Some(y) = self.pending_preview_scroll_y.take() {
+        let applied_pending = if let Some(y) = tab.pending_preview_scroll_y.take() {
             scroll_area = scroll_area.vertical_scroll_offset(y.max(0.0));
             true
         } else {
@@ -2583,10 +3390,10 @@ impl MyMdApp {
         };
 
         let mut pane_actions = Vec::new();
-        let menu_ctx = PreviewMenuContext {
-            view_mode: self.config.view_mode,
-            show_outline: self.config.show_outline,
-            scroll_sync: self.config.scroll_sync,
+        let caches = tab.caches.get_or_insert_with(|| crate::tab::TabRenderCaches::new(&applied));
+        let doc = match &tab.content {
+            crate::tab::TabContent::Loaded(d) => d,
+            _ => unreachable!(),
         };
 
         let pane_scope = ui.scope(|ui| {
@@ -2595,15 +3402,15 @@ impl MyMdApp {
                 Frame::new()
                     .inner_margin(Margin::symmetric(24, 18))
                     .show(ui, |ui| {
-                        self.preview.render(
+                        caches.preview.render(
                             ui,
-                            &self.doc.content,
-                            self.doc.revision,
-                            self.doc.base_dir(),
+                            &doc.content,
+                            doc.revision,
+                            doc.base_dir(),
                             preview_diff.as_deref(),
-                            &self.active_palette,
+                            palette,
                             zoom,
-                            &self.i18n,
+                            i18n,
                         )
                     })
                     .inner
@@ -2614,19 +3421,19 @@ impl MyMdApp {
         let scroll_output = pane_scope.inner;
         pane_actions.extend(scroll_output.inner);
 
-        if let Some(revealed_y) = self.preview.take_revealed_scroll_y() {
-            self.pending_preview_scroll_y = Some(revealed_y);
-            self.suppress_sync_for_jump = true;
+        if let Some(revealed_y) = caches.preview.take_revealed_scroll_y() {
+            tab.pending_preview_scroll_y = Some(revealed_y);
+            tab.suppress_sync_for_jump = true;
             ui.ctx().request_repaint();
         }
 
-        self.preview.show_context_menu(
+        caches.preview.show_context_menu(
             &pane_scope.response,
             menu_ctx,
-            self.doc.base_dir(),
-            &self.doc.content,
-            self.cached_preview_selection.as_deref(),
-            &self.i18n,
+            doc.base_dir(),
+            &doc.content,
+            tab.cached_preview_selection.as_deref(),
+            i18n,
             &mut pane_actions,
         );
 
@@ -2649,11 +3456,13 @@ impl MyMdApp {
 impl eframe::App for MyMdApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.editor.auto_close = self.config.auto_close_brackets;
+        self.poll_forwarded_launches(&ctx);
+        self.ensure_active_hydrated();
+        self.active_tab_mut().editor.auto_close = self.config.auto_close_brackets;
 
-        if self.pending_clear_undo {
-            self.pending_clear_undo = false;
-            self.editor.clear_undo_history(&ctx);
+        if self.active_tab().pending_clear_undo {
+            self.active_tab_mut().pending_clear_undo = false;
+            self.active_tab_mut().editor.clear_undo_history(&ctx);
         }
 
         self.sync_fonts(&ctx);
@@ -2663,6 +3472,7 @@ impl eframe::App for MyMdApp {
         self.poll_pending_compare_clipboard(&ctx);
         self.handle_compare_shortcuts(&ctx);
         self.handle_global_shortcuts(&ctx);
+        self.ensure_active_hydrated();
 
         // Non-blocking auto-updater: deferred startup check, timer expiry, and instant try_recv poll.
         self.updater.maybe_schedule_startup_check(&ctx, &self.config);
@@ -2671,8 +3481,9 @@ impl eframe::App for MyMdApp {
         self.handle_update_notices(update_notices);
         self.poll_pdf_export();
         self.tick_knowledge(&ctx);
+        self.ensure_active_hydrated();
 
-        let file_type = self.doc.file_type();
+        let file_type = self.active_doc().file_type();
         let structured_mode = self.active_structured_mode(file_type);
         let pre_effective_view_mode = if file_type.supports_preview() {
             self.config.view_mode
@@ -2681,8 +3492,17 @@ impl eframe::App for MyMdApp {
         };
         let edit_caps = self.compute_edit_capabilities(&ctx, file_type, pre_effective_view_mode);
         let mut toolbar_actions = Vec::new();
+        let mut tab_bar_actions = Vec::new();
 
         // 1. Top Toolbar
+        let detected_csv_delim = self
+            .active_tab()
+            .caches
+            .as_ref()
+            .and_then(|c| c.structured_preview.detected_csv_delimiter());
+        let active_is_dirty = self.active_doc().is_dirty();
+        let active_csv_delim = self.active_tab().csv_delimiter;
+        let active_csv_header = self.active_tab().csv_has_header;
         egui::Panel::top("mymd_top_toolbar")
             .frame(
                 Frame::new()
@@ -2702,27 +3522,53 @@ impl eframe::App for MyMdApp {
                     &mut self.font_picker_state,
                     &self.active_palette,
                     &self.i18n,
-                    self.doc.is_dirty(),
+                    active_is_dirty,
                     self.file_assoc_registered,
                     self.updater.state(),
                     edit_caps,
                     structured_mode,
-                    self.csv_delimiter,
-                    self.structured_preview.detected_csv_delimiter(),
-                    self.csv_has_header,
+                    active_csv_delim,
+                    detected_csv_delim,
+                    active_csv_header,
                 ));
+            });
+
+        // 1b. Multi-File Tab Bar
+        egui::Panel::top("mymd_tab_bar")
+            .frame(Frame::new().fill(self.active_palette.ui.bg_panel.to_color32()))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                tab_bar_actions = render_tab_bar(
+                    ui,
+                    &self.tabs,
+                    self.active_tab,
+                    !self.recently_closed.is_empty(),
+                    &mut self.tab_bar_state,
+                    &self.active_palette,
+                    &self.i18n,
+                );
             });
 
         // 2. Bottom Status Bar
         let indent = self.current_indent();
         let structured_status = if file_type == FileType::Mermaid {
-            self.mermaid_preview
-                .status_summary()
-                .map(|s| (s, self.mermaid_preview.has_error()))
+            self.active_tab()
+                .caches
+                .as_ref()
+                .and_then(|c| {
+                    c.mermaid_preview
+                        .status_summary()
+                        .map(|s| (s, c.mermaid_preview.has_error()))
+                })
         } else if file_type.supports_preview() && file_type != FileType::Markdown {
-            self.structured_preview
-                .status_summary()
-                .map(|s| (s, self.structured_preview.has_error()))
+            self.active_tab()
+                .caches
+                .as_ref()
+                .and_then(|c| {
+                    c.structured_preview
+                        .status_summary()
+                        .map(|s| (s, c.structured_preview.has_error()))
+                })
         } else {
             None
         };
@@ -2736,8 +3582,8 @@ impl eframe::App for MyMdApp {
             .show(ui, |ui| {
                 toolbar_actions.extend(render_status_bar(
                     ui,
-                    &self.doc,
-                    self.line_col,
+                    self.active_doc(),
+                    self.active_tab().line_col,
                     &self.active_palette,
                     self.config.zoom,
                     structured_status,
@@ -2760,7 +3606,8 @@ impl eframe::App for MyMdApp {
             self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Files;
         self.file_tree.set_active(&ctx, files_visible);
         if files_visible {
-            self.file_tree.follow_document(&ctx, self.doc.path.as_deref());
+            let active_path = self.active_doc().path.clone();
+            self.file_tree.follow_document(&ctx, active_path.as_deref());
             self.file_tree.poll(&ctx);
         }
         let mut tree_actions = Vec::new();
@@ -2836,6 +3683,7 @@ impl eframe::App for MyMdApp {
                     );
                     ui.add_space(2.0);
                     ui.separator();
+                    let active_doc = self.active_doc();
                     match self.config.side_panel_tab {
                         SidePanelTab::Files => {
                             tree_actions =
@@ -2844,7 +3692,7 @@ impl eframe::App for MyMdApp {
                         SidePanelTab::Outline if file_type.supports_outline() => {
                             if let Some(act) = render_outline_panel(
                                 ui,
-                                &self.doc.headings,
+                                &active_doc.headings,
                                 palette,
                                 &self.i18n,
                             ) {
@@ -2865,7 +3713,7 @@ impl eframe::App for MyMdApp {
                                 ui,
                                 &self.knowledge.backlinks,
                                 self.knowledge.annotations.as_ref(),
-                                file_type == FileType::Markdown && self.doc.path.is_some(),
+                                file_type == FileType::Markdown && active_doc.path.is_some(),
                                 palette,
                                 &self.i18n,
                             );
@@ -2874,7 +3722,7 @@ impl eframe::App for MyMdApp {
                             related_click = render_related_panel(
                                 ui,
                                 &self.knowledge.related,
-                                file_type == FileType::Markdown && self.doc.path.is_some(),
+                                file_type == FileType::Markdown && active_doc.path.is_some(),
                                 palette,
                                 &self.i18n,
                             );
@@ -2903,12 +3751,16 @@ impl eframe::App for MyMdApp {
             }
         }
 
-        // Apply toolbar/outline/status actions before rendering central panes.
+        // Apply tab bar & toolbar/outline/status actions before rendering central panes.
+        self.handle_tab_bar_actions(&ctx, tab_bar_actions);
         self.handle_toolbar_actions(&ctx, toolbar_actions);
+        self.ensure_active_hydrated();
 
-        let file_type = self.doc.file_type();
+        let file_type = self.active_doc().file_type();
         let active_structured_mode = self.active_structured_mode(file_type);
-        self.editor.set_active_structured_mode(active_structured_mode);
+        self.active_tab_mut()
+            .editor
+            .set_active_structured_mode(active_structured_mode);
         let effective_view_mode = if file_type.supports_preview() {
             self.config.view_mode
         } else {
@@ -2919,11 +3771,28 @@ impl eframe::App for MyMdApp {
         let mut structured_actions = Vec::new();
         let mut mermaid_actions = Vec::new();
         let mut compare_actions = Vec::new();
+        let mut conflict_action = None;
+        let mut editor_modified_doc = false;
 
         // 4. Central Content Area
-        self.editor
-            .sync_diff_baseline(self.doc.saved_content(), self.doc.saved_generation());
+        {
+            let tab = self.active_tab_mut();
+            let doc = tab.content.doc().expect("hydrated");
+            tab.editor
+                .sync_diff_baseline(doc.saved_content(), doc.saved_generation());
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
+            // Optional Hot Exit external-disk-conflict banner above editor/preview.
+            if self.compare.is_none() && self.active_tab().disk_conflict_warning {
+                let title = self.active_doc().display_title();
+                conflict_action = render_disk_conflict_banner(
+                    ui,
+                    &title,
+                    &self.active_palette,
+                    &self.i18n,
+                );
+            }
+
             let avail = ui.available_rect_before_wrap();
             self.content_pane_rect = Some(avail);
             ui.painter().rect_filled(
@@ -2933,11 +3802,13 @@ impl eframe::App for MyMdApp {
             );
 
             if let Some(session) = self.compare.as_mut() {
-                let editor_font_family = self.editor.active_font_family();
+                let tab = &self.tabs[self.active_tab];
+                let doc = tab.doc().expect("hydrated");
+                let editor_font_family = tab.editor.active_font_family();
                 compare_actions = render_compare_view(
                     ui,
                     session,
-                    &self.doc,
+                    doc,
                     &self.active_palette,
                     self.config.zoom,
                     self.config.show_line_numbers,
@@ -2946,216 +3817,250 @@ impl eframe::App for MyMdApp {
                 );
             } else {
                 match effective_view_mode {
-                ViewMode::EditorOnly => {
-                    let base_dir = self.doc.path.as_deref().and_then(Path::parent);
-                    let ed_out = self.editor.show_for_file_type(
-                        ui,
-                        &mut self.doc.content,
-                        file_type,
-                        self.csv_delimiter,
-                        self.csv_has_header,
-                        base_dir,
-                        &self.doc.headings,
-                        &self.active_palette,
-                        self.config.zoom,
-                        self.config.show_line_numbers,
-                        &self.i18n,
-                    );
-                    if ed_out.changed {
-                        self.doc.mark_modified();
+                    ViewMode::EditorOnly => {
+                        let tab = &mut self.tabs[self.active_tab];
+                        let csv_delimiter = tab.csv_delimiter;
+                        let csv_has_header = tab.csv_has_header;
+                        let doc = match &mut tab.content {
+                            crate::tab::TabContent::Loaded(d) => d,
+                            _ => unreachable!(),
+                        };
+                        let base_dir = doc.path.as_deref().and_then(Path::parent);
+                        let ed_out = tab.editor.show_for_file_type(
+                            ui,
+                            &mut doc.content,
+                            file_type,
+                            csv_delimiter,
+                            csv_has_header,
+                            base_dir,
+                            &doc.headings,
+                            &self.active_palette,
+                            self.config.zoom,
+                            self.config.show_line_numbers,
+                            &self.i18n,
+                        );
+                        if ed_out.changed {
+                            doc.mark_modified();
+                            editor_modified_doc = true;
+                        }
+                        editor_context_actions = ed_out.context_actions;
+                        tab.line_col = ed_out.line_col;
+                        tab.last_editor_scroll_y = ed_out.scroll_offset_y;
+                        tab.applied_editor_sync = false;
+                        tab.suppress_sync_for_jump = false;
                     }
-                    editor_context_actions = ed_out.context_actions;
-                    self.line_col = ed_out.line_col;
-                    self.last_editor_scroll_y = ed_out.scroll_offset_y;
-                    self.applied_editor_sync = false;
-                    self.suppress_sync_for_jump = false;
-                }
-                ViewMode::PreviewOnly => {
-                    let pane = self.render_preview_pane(ui, self.config.zoom);
-                    preview_actions = pane.preview_actions;
-                    structured_actions = pane.structured_actions;
-                    mermaid_actions = pane.mermaid_actions;
-                    self.last_preview_scroll_y = pane.scroll_y;
-                    self.last_preview_content_h = pane.content_h;
-                    self.last_preview_viewport_h = pane.viewport_h;
-                    self.suppress_sync_for_jump = false;
-                }
-                ViewMode::Split => {
-                    let total_w = avail.width();
-                    let usable_w = (total_w - SPLITTER_WIDTH).max(2.0);
-                    self.config.split_ratio = self.config.split_ratio.clamp(0.2, 0.8);
-                    let left_w = usable_w * self.config.split_ratio;
+                    ViewMode::PreviewOnly => {
+                        let pane = self.render_preview_pane(ui, self.config.zoom);
+                        preview_actions = pane.preview_actions;
+                        structured_actions = pane.structured_actions;
+                        mermaid_actions = pane.mermaid_actions;
+                        let tab = self.active_tab_mut();
+                        tab.last_preview_scroll_y = pane.scroll_y;
+                        tab.last_preview_content_h = pane.content_h;
+                        tab.last_preview_viewport_h = pane.viewport_h;
+                        tab.suppress_sync_for_jump = false;
+                    }
+                    ViewMode::Split => {
+                        let total_w = avail.width();
+                        let usable_w = (total_w - SPLITTER_WIDTH).max(2.0);
+                        self.config.split_ratio = self.config.split_ratio.clamp(0.2, 0.8);
+                        let left_w = usable_w * self.config.split_ratio;
 
-                    let left_rect = Rect::from_min_max(
-                        avail.min,
-                        pos2((avail.left() + left_w).min(avail.right()), avail.bottom()),
-                    );
-                    let splitter_rect = Rect::from_min_max(
-                        pos2(left_rect.right(), avail.top()),
-                        pos2(
-                            (left_rect.right() + SPLITTER_WIDTH).min(avail.right()),
-                            avail.bottom(),
-                        ),
-                    );
-                    let right_rect = Rect::from_min_max(
-                        pos2(splitter_rect.right(), avail.top()),
-                        avail.max,
-                    );
+                        let left_rect = Rect::from_min_max(
+                            avail.min,
+                            pos2((avail.left() + left_w).min(avail.right()), avail.bottom()),
+                        );
+                        let splitter_rect = Rect::from_min_max(
+                            pos2(left_rect.right(), avail.top()),
+                            pos2(
+                                (left_rect.right() + SPLITTER_WIDTH).min(avail.right()),
+                                avail.bottom(),
+                            ),
+                        );
+                        let right_rect = Rect::from_min_max(
+                            pos2(splitter_rect.right(), avail.top()),
+                            avail.max,
+                        );
 
-                    // Left: Editor pane
-                    let base_dir = self.doc.path.as_deref().and_then(Path::parent);
-                    let ed_out = ui
-                        .scope_builder(
-                            UiBuilder::new()
-                                .id_salt("mymd_split_editor")
-                                .max_rect(left_rect),
-                            |ui| {
-                                ui.set_clip_rect(left_rect);
-                                self.editor.show_for_file_type(
-                                    ui,
-                                    &mut self.doc.content,
-                                    file_type,
-                                    self.csv_delimiter,
-                                    self.csv_has_header,
-                                    base_dir,
-                                    &self.doc.headings,
-                                    &self.active_palette,
-                                    self.config.zoom,
-                                    self.config.show_line_numbers,
-                                    &self.i18n,
+                        // Left: Editor pane
+                        let ed_out = {
+                            let tab = &mut self.tabs[self.active_tab];
+                            let csv_delimiter = tab.csv_delimiter;
+                            let csv_has_header = tab.csv_has_header;
+                            let doc = match &mut tab.content {
+                                crate::tab::TabContent::Loaded(d) => d,
+                                _ => unreachable!(),
+                            };
+                            let base_dir = doc.path.as_deref().and_then(Path::parent);
+                            let out = ui
+                                .scope_builder(
+                                    UiBuilder::new()
+                                        .id_salt("mymd_split_editor")
+                                        .max_rect(left_rect),
+                                    |ui| {
+                                        ui.set_clip_rect(left_rect);
+                                        tab.editor.show_for_file_type(
+                                            ui,
+                                            &mut doc.content,
+                                            file_type,
+                                            csv_delimiter,
+                                            csv_has_header,
+                                            base_dir,
+                                            &doc.headings,
+                                            &self.active_palette,
+                                            self.config.zoom,
+                                            self.config.show_line_numbers,
+                                            &self.i18n,
+                                        )
+                                    },
                                 )
-                            },
-                        )
-                        .inner;
-                    if ed_out.changed {
-                        self.doc.mark_modified();
-                    }
-                    editor_context_actions = ed_out.context_actions;
-                    self.line_col = ed_out.line_col;
+                                .inner;
+                            if out.changed {
+                                doc.mark_modified();
+                                editor_modified_doc = true;
+                            }
+                            tab.line_col = out.line_col;
+                            out
+                        };
+                        editor_context_actions = ed_out.context_actions;
 
-                    // Compute same-frame Editor -> Preview scroll sync BEFORE rendering preview.
-                    let scroll_sync_active =
-                        file_type.supports_scroll_sync() && self.config.scroll_sync;
-                    let applied_editor_sync = std::mem::take(&mut self.applied_editor_sync);
-                    let jumped = std::mem::take(&mut self.suppress_sync_for_jump) || ed_out.scroll_jumped;
-                    if ed_out.scroll_jumped {
-                        self.suppress_sync_for_jump = true;
-                    }
-                    let max_editor =
-                        (ed_out.content_height - ed_out.viewport_height).max(0.0);
-                    let editor_moved = !applied_editor_sync
-                        && (ed_out.scroll_offset_y - self.last_editor_scroll_y).abs() > 0.5;
-                    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-                    let pointer_in_preview = pointer_pos.is_some_and(|p| right_rect.contains(p));
-                    let mut editor_drove_sync = false;
+                        // Compute same-frame Editor -> Preview scroll sync BEFORE rendering preview.
+                        let scroll_sync_active =
+                            file_type.supports_scroll_sync() && self.config.scroll_sync;
+                        let max_editor =
+                            (ed_out.content_height - ed_out.viewport_height).max(0.0);
+                        let (jumped, editor_moved, editor_drove_sync) = {
+                            let tab = self.active_tab_mut();
+                            let applied_editor_sync = std::mem::take(&mut tab.applied_editor_sync);
+                            let jumped = std::mem::take(&mut tab.suppress_sync_for_jump)
+                                || ed_out.scroll_jumped;
+                            if ed_out.scroll_jumped {
+                                tab.suppress_sync_for_jump = true;
+                            }
+                            let editor_moved = !applied_editor_sync
+                                && (ed_out.scroll_offset_y - tab.last_editor_scroll_y).abs() > 0.5;
+                            let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                            let pointer_in_preview =
+                                pointer_pos.is_some_and(|p| right_rect.contains(p));
+                            let mut editor_drove_sync = false;
 
-                    if scroll_sync_active && !jumped && editor_moved && !pointer_in_preview {
-                        let max_preview_est =
-                            (self.last_preview_content_h - self.last_preview_viewport_h).max(0.0);
-                        if max_preview_est > 0.0 || ed_out.scroll_offset_y <= 0.5 {
-                            let ratio = if max_editor > 0.0 {
-                                (ed_out.scroll_offset_y / max_editor).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            self.pending_preview_scroll_y = Some(ratio * max_preview_est);
-                            self.scroll_sync_source = Some(ScrollSyncSource::Editor);
-                            editor_drove_sync = true;
+                            if scroll_sync_active && !jumped && editor_moved && !pointer_in_preview {
+                                let max_preview_est = (tab.last_preview_content_h
+                                    - tab.last_preview_viewport_h)
+                                    .max(0.0);
+                                if max_preview_est > 0.0 || ed_out.scroll_offset_y <= 0.5 {
+                                    let ratio = if max_editor > 0.0 {
+                                        (ed_out.scroll_offset_y / max_editor).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    tab.pending_preview_scroll_y = Some(ratio * max_preview_est);
+                                    tab.scroll_sync_source = Some(ScrollSyncSource::Editor);
+                                    editor_drove_sync = true;
+                                }
+                            }
+                            (jumped, editor_moved, editor_drove_sync)
+                        };
+
+                        // Center: Draggable 6px Splitter
+                        let splitter_resp = ui.interact(
+                            splitter_rect,
+                            ui.scope_id().with("mymd_split_divider"),
+                            Sense::drag(),
+                        );
+                        if splitter_resp.hovered() || splitter_resp.dragged() {
+                            ui.set_cursor_icon(CursorIcon::ResizeHorizontal);
                         }
-                    }
-
-                    // Center: Draggable 6px Splitter
-                    let splitter_resp = ui.interact(
-                        splitter_rect,
-                        ui.scope_id().with("mymd_split_divider"),
-                        Sense::drag(),
-                    );
-                    if splitter_resp.hovered() || splitter_resp.dragged() {
-                        ui.set_cursor_icon(CursorIcon::ResizeHorizontal);
-                    }
-                    if splitter_resp.dragged() {
-                        if let Some(pointer) = splitter_resp.interact_pointer_pos() {
-                            let new_ratio =
-                                ((pointer.x - avail.left()) / usable_w).clamp(0.2, 0.8);
-                            self.config.split_ratio = new_ratio;
+                        if splitter_resp.dragged() {
+                            if let Some(pointer) = splitter_resp.interact_pointer_pos() {
+                                let new_ratio =
+                                    ((pointer.x - avail.left()) / usable_w).clamp(0.2, 0.8);
+                                self.config.split_ratio = new_ratio;
+                            }
                         }
-                    }
 
-                    let active_splitter = splitter_resp.hovered() || splitter_resp.dragged();
-                    let splitter_bg = if active_splitter {
-                        self.active_palette.ui.accent.to_color32().gamma_multiply(0.35)
-                    } else {
-                        self.active_palette.ui.bg_toolbar.to_color32()
-                    };
-                    ui.painter()
-                        .rect_filled(splitter_rect, CornerRadius::ZERO, splitter_bg);
-                    let line_color = if active_splitter {
-                        self.active_palette.ui.accent.to_color32()
-                    } else {
-                        self.active_palette.ui.border.to_color32()
-                    };
-                    ui.painter().vline(
-                        splitter_rect.center().x,
-                        splitter_rect.top()..=splitter_rect.bottom(),
-                        Stroke::new(1.0, line_color),
-                    );
+                        let active_splitter = splitter_resp.hovered() || splitter_resp.dragged();
+                        let splitter_bg = if active_splitter {
+                            self.active_palette.ui.accent.to_color32().gamma_multiply(0.35)
+                        } else {
+                            self.active_palette.ui.bg_toolbar.to_color32()
+                        };
+                        ui.painter()
+                            .rect_filled(splitter_rect, CornerRadius::ZERO, splitter_bg);
+                        let line_color = if active_splitter {
+                            self.active_palette.ui.accent.to_color32()
+                        } else {
+                            self.active_palette.ui.border.to_color32()
+                        };
+                        ui.painter().vline(
+                            splitter_rect.center().x,
+                            splitter_rect.top()..=splitter_rect.bottom(),
+                            Stroke::new(1.0, line_color),
+                        );
 
-                    // Right: Preview pane
-                    let pane = ui
-                        .scope_builder(
-                            UiBuilder::new()
-                                .id_salt("mymd_split_preview")
-                                .max_rect(right_rect),
-                            |ui| {
-                                ui.set_clip_rect(right_rect);
-                                self.render_preview_pane(ui, self.config.zoom)
-                            },
-                        )
-                        .inner;
-                    preview_actions = pane.preview_actions;
-                    structured_actions = pane.structured_actions;
-                    mermaid_actions = pane.mermaid_actions;
-                    let preview_y = pane.scroll_y;
-                    let preview_content_h = pane.content_h;
-                    let preview_viewport_h = pane.viewport_h;
-                    let applied_preview_sync = pane.applied_pending;
+                        // Right: Preview pane
+                        let pane = ui
+                            .scope_builder(
+                                UiBuilder::new()
+                                    .id_salt("mymd_split_preview")
+                                    .max_rect(right_rect),
+                                |ui| {
+                                    ui.set_clip_rect(right_rect);
+                                    self.render_preview_pane(ui, self.config.zoom)
+                                },
+                            )
+                            .inner;
+                        preview_actions = pane.preview_actions;
+                        structured_actions = pane.structured_actions;
+                        mermaid_actions = pane.mermaid_actions;
+                        let preview_y = pane.scroll_y;
+                        let preview_content_h = pane.content_h;
+                        let preview_viewport_h = pane.viewport_h;
+                        let applied_preview_sync = pane.applied_pending;
 
-                    ui.advance_cursor_after_rect(avail);
+                        ui.advance_cursor_after_rect(avail);
 
-                    self.last_preview_content_h = preview_content_h;
-                    self.last_preview_viewport_h = preview_viewport_h;
-                    let max_preview = (preview_content_h - preview_viewport_h).max(0.0);
+                        let tab = self.active_tab_mut();
+                        tab.last_preview_content_h = preview_content_h;
+                        tab.last_preview_viewport_h = preview_viewport_h;
+                        let max_preview = (preview_content_h - preview_viewport_h).max(0.0);
 
-                    if scroll_sync_active && !jumped && !editor_drove_sync {
-                        let preview_moved = !applied_preview_sync
-                            && (preview_y - self.last_preview_scroll_y).abs() > 0.5;
-                        if preview_moved {
-                            let ratio = if max_preview > 0.0 {
-                                (preview_y / max_preview).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            self.editor.set_scroll_y(ratio * max_editor);
-                            self.applied_editor_sync = true;
-                            self.scroll_sync_source = Some(ScrollSyncSource::Preview);
-                        } else if editor_moved && max_preview > 0.0 {
-                            let ratio = if max_editor > 0.0 {
-                                (ed_out.scroll_offset_y / max_editor).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            self.pending_preview_scroll_y = Some(ratio * max_preview);
-                            self.scroll_sync_source = Some(ScrollSyncSource::Editor);
+                        if scroll_sync_active && !jumped && !editor_drove_sync {
+                            let preview_moved = !applied_preview_sync
+                                && (preview_y - tab.last_preview_scroll_y).abs() > 0.5;
+                            if preview_moved {
+                                let ratio = if max_preview > 0.0 {
+                                    (preview_y / max_preview).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                tab.editor.set_scroll_y(ratio * max_editor);
+                                tab.applied_editor_sync = true;
+                                tab.scroll_sync_source = Some(ScrollSyncSource::Preview);
+                            } else if editor_moved && max_preview > 0.0 {
+                                let ratio = if max_editor > 0.0 {
+                                    (ed_out.scroll_offset_y / max_editor).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                tab.pending_preview_scroll_y = Some(ratio * max_preview);
+                                tab.scroll_sync_source = Some(ScrollSyncSource::Editor);
+                            }
                         }
-                    }
 
-                    self.last_editor_scroll_y = ed_out.scroll_offset_y;
-                    self.last_preview_scroll_y = preview_y;
-                }
+                        tab.last_editor_scroll_y = ed_out.scroll_offset_y;
+                        tab.last_preview_scroll_y = preview_y;
+                    }
                 }
             }
         });
 
+        if editor_modified_doc {
+            self.enforce_undo_budget();
+        }
+        if let Some(act) = conflict_action {
+            self.handle_disk_conflict_action(&ctx, act);
+        }
         self.handle_compare_actions(&ctx, compare_actions);
         self.handle_editor_context_actions(&ctx, editor_context_actions);
         self.handle_preview_actions(&ctx, preview_actions);
@@ -3163,12 +4068,33 @@ impl eframe::App for MyMdApp {
         self.handle_mermaid_actions(&ctx, mermaid_actions);
         self.handle_drag_and_drop(&ctx);
 
+        // Large-file (>10 MB) confirmation modal
+        if let Some((path, size_bytes)) = self.pending_large_file.clone() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            if let Some(open_anyway) = render_large_file_modal(
+                &ctx,
+                &name,
+                size_bytes,
+                &self.active_palette,
+                &self.i18n,
+            ) {
+                self.pending_large_file = None;
+                if open_anyway {
+                    self.open_path_now(path);
+                }
+            }
+        }
+
         // Unsaved-changes modal
         if let Some(pending) = self.pending_dirty_action.clone() {
+            let active_title = self.active_doc().display_title();
             if let Some(choice) = render_dirty_modal(
                 &ctx,
                 &pending,
-                &self.doc.display_title(),
+                &active_title,
                 &self.active_palette,
                 &self.i18n,
             ) {
@@ -3192,6 +4118,11 @@ impl eframe::App for MyMdApp {
                             pending,
                             PendingAction::Exit | PendingAction::InstallUpdate(_)
                         );
+                        if closes_app {
+                            // Discard this dirty tab's changes so exit/update can advance to the next dirty tab (if any).
+                            let idx = self.active_tab;
+                            self.close_tab_immediately(idx);
+                        }
                         self.execute_pending_action(pending);
                         if closes_app && self.allow_close {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3327,6 +4258,7 @@ impl eframe::App for MyMdApp {
         // Floating interactive update toast card (anchored bottom-right above status bar)
         let mut toast_bottom_offset = 0.0_f32;
         let any_modal_open = self.pending_dirty_action.is_some()
+            || self.pending_large_file.is_some()
             || self.show_about_modal
             || self.updater.show_notes_modal()
             || self.show_mermaid_style_modal
@@ -3352,9 +4284,13 @@ impl eframe::App for MyMdApp {
         self.sync_native_window_theme(&ctx, frame);
         self.update_window_title(&ctx);
         self.persist_config_if_changed(false);
+        self.sync_hot_exit_backups(false);
+        self.persist_session_if_changed(false);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.sync_hot_exit_backups(true);
+        self.persist_session_if_changed(true);
         self.persist_config_if_changed(true);
     }
 }

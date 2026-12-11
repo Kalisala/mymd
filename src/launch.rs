@@ -14,13 +14,49 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchArgs {
+    /// First file argument (kept in sync with `files.first()` for compatibility).
+    #[serde(default)]
     pub file: Option<PathBuf>,
-    /// 1-based line to place the caret on.
+    /// All file arguments passed on the command line (in order).
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    /// 1-based line to place the caret on (applied to the last/target file).
+    #[serde(default)]
     pub line: Option<usize>,
     /// 1-based column (Unicode scalar values) on that line.
+    #[serde(default)]
     pub col: Option<usize>,
+    /// Open a separate window instead of forwarding tabs to an existing instance.
+    #[serde(default)]
+    pub new_window: bool,
+}
+
+impl LaunchArgs {
+    /// Resolve any relative file paths against the current working directory so they remain valid
+    /// if forwarded over IPC to an already-running MyMD process with a different working directory.
+    pub fn absolutize(&mut self) {
+        let Ok(cwd) = std::env::current_dir() else {
+            return;
+        };
+        for p in &mut self.files {
+            if p.is_relative() {
+                *p = cwd.join(&*p);
+            }
+        }
+        self.file = self.files.first().cloned();
+    }
+
+    pub fn all_files(&self) -> Vec<PathBuf> {
+        if !self.files.is_empty() {
+            self.files.clone()
+        } else {
+            self.file.iter().cloned().collect()
+        }
+    }
 }
 
 /// Parse process arguments (excluding the program name).
@@ -40,24 +76,25 @@ where
         match text.as_ref() {
             "--line" | "-l" => out.line = iter.next().and_then(|v| parse_pos(&v)),
             "--col" | "--column" => out.col = iter.next().and_then(|v| parse_pos(&v)),
+            "--new-window" | "-n" => out.new_window = true,
             _ if text.starts_with("--line=") => out.line = text[7..].parse().ok().filter(|n| *n > 0),
             _ if text.starts_with("--col=") => out.col = text[6..].parse().ok().filter(|n| *n > 0),
             _ if text.starts_with("--") => {}
-            _ if out.file.is_none() => {
+            _ => {
                 let path = PathBuf::from(&arg);
                 if exists(&path) {
-                    out.file = Some(path);
+                    out.files.push(path);
                 } else if let Some((file, line, col)) = split_position_suffix(&text) {
-                    out.file = Some(PathBuf::from(file));
+                    out.files.push(PathBuf::from(file));
                     out.line = out.line.or(Some(line));
                     out.col = out.col.or(col);
                 } else {
-                    out.file = Some(path);
+                    out.files.push(path);
                 }
             }
-            _ => {}
         }
     }
+    out.file = out.files.first().cloned();
     out
 }
 
@@ -142,5 +179,20 @@ mod tests {
         assert_eq!(byte_offset_of(t, 2, Some(3)), 5 + "中文".len());
         assert_eq!(byte_offset_of(t, 2, Some(99)), 5 + "中文 abc".len());
         assert_eq!(byte_offset_of(t, 9, None), t.len());
+    }
+
+    #[test]
+    fn parses_multiple_files_and_new_window_flag() {
+        let a = parse_with(
+            args(&["--new-window", r"C:\n\a.md", r"C:\n\b.md", "--line", "5"]),
+            |_| true,
+        );
+        assert!(a.new_window);
+        assert_eq!(
+            a.all_files(),
+            vec![PathBuf::from(r"C:\n\a.md"), PathBuf::from(r"C:\n\b.md")]
+        );
+        assert_eq!(a.file.as_deref(), Some(Path::new(r"C:\n\a.md")));
+        assert_eq!(a.line, Some(5));
     }
 }

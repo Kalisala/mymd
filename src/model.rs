@@ -971,6 +971,7 @@ pub struct AppConfig {
     pub skipped_update_version: Option<String>,
     pub update_feed_url: Option<String>,
     pub pending_update: Option<PendingUpdateRecord>,
+    pub restore_session: bool,
 }
 
 impl Default for AppConfig {
@@ -995,6 +996,7 @@ impl Default for AppConfig {
             skipped_update_version: None,
             update_feed_url: None,
             pending_update: None,
+            restore_session: true,
         }
     }
 }

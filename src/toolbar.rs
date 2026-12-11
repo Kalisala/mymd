@@ -575,6 +575,7 @@ pub enum ToolbarAction {
     ReloadLocales,
     CheckForUpdates,
     ToggleAutoCheckUpdates,
+    ToggleRestoreSession,
     ToggleUpdateStatus,
     ShowAbout,
     JumpToHeading { slug: String, byte_offset: usize },
@@ -590,6 +591,8 @@ pub enum PendingAction {
     NewFileWithType(FileType),
     OpenDialog,
     OpenPath(PathBuf),
+    CloseTab(crate::tab::TabId),
+    CloseTabs(Vec<crate::tab::TabId>),
     Exit,
     InstallUpdate(PathBuf),
 }
@@ -610,10 +613,20 @@ impl PendingAction {
                     .unwrap_or_else(|| i18n.t("modal.action_dropped_file_fallback"));
                 i18n.tf("modal.action_open_path", &[("name", name)])
             }
+            Self::CloseTab(_) => i18n.t("modal.action_close_tab").to_owned(),
+            Self::CloseTabs(_) => i18n.t("modal.action_close_tabs").to_owned(),
             Self::Exit => i18n.t("modal.action_exit").to_owned(),
             Self::InstallUpdate(_) => i18n.t("modal.action_install_update").to_owned(),
         }
     }
+}
+
+/// Action returned by the Hot Exit external-modification conflict banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskConflictAction {
+    CompareWithSaved,
+    ReloadFromDisk,
+    Dismiss,
 }
 
 /// Choice returned by the unsaved-changes confirmation modal.
@@ -1246,6 +1259,13 @@ fn render_file_menu(
             .changed()
         {
             actions.push(ToolbarAction::ToggleAutoCheckUpdates);
+        }
+        let mut restore_session = config.restore_session;
+        if ui
+            .checkbox(&mut restore_session, i18n.t("session.menu_restore"))
+            .changed()
+        {
+            actions.push(ToolbarAction::ToggleRestoreSession);
         }
 
         ui.separator();
@@ -3811,6 +3831,129 @@ pub fn render_dirty_modal(
     }
 
     choice
+}
+
+/// Render a confirmation modal before loading a file larger than the warning threshold.
+/// Returns `Some(true)` to open anyway, `Some(false)` to cancel.
+pub fn render_large_file_modal(
+    ctx: &egui::Context,
+    file_name: &str,
+    size_bytes: u64,
+    palette: &ThemePalette,
+    i18n: &I18n,
+) -> Option<bool> {
+    let mut choice: Option<bool> = None;
+    let size_mb = format!("{:.1} MB", size_bytes as f64 / (1024.0 * 1024.0));
+
+    let frame = Frame::new()
+        .fill(palette.ui.bg_elevated.to_color32())
+        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(18));
+
+    let modal_resp = Modal::new(Id::unique("mymd_large_file_modal"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_min_width(340.0);
+            ui.set_max_width(440.0);
+
+            ui.label(
+                RichText::new(i18n.t("modal.large_file_title"))
+                    .size(17.0)
+                    .strong()
+                    .color(palette.ui.text_primary.to_color32()),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(i18n.tf(
+                    "modal.large_file_body",
+                    &[("name", file_name), ("size", &size_mb)],
+                ))
+                .size(13.5)
+                .color(palette.ui.text_muted.to_color32()),
+            );
+            ui.add_space(16.0);
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                let open_btn = Button::new(
+                    RichText::new(i18n.t("modal.large_file_open"))
+                        .strong()
+                        .color(palette.ui.accent_text.to_color32()),
+                )
+                .min_size(vec2(96.0, 28.0))
+                .fill(palette.ui.accent.to_color32())
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4));
+                if ui.add(open_btn).clicked() {
+                    choice = Some(true);
+                }
+
+                let cancel_btn = Button::new(
+                    RichText::new(i18n.t("modal.cancel"))
+                        .color(palette.ui.text_primary.to_color32()),
+                )
+                .min_size(vec2(76.0, 28.0))
+                .fill(palette.ui.bg_panel.to_color32())
+                .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                .corner_radius(CornerRadius::same(4));
+                if ui.add(cancel_btn).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+
+    if choice.is_none() && modal_resp.should_close() {
+        choice = Some(false);
+    }
+
+    choice
+}
+
+/// Non-blocking banner shown when Hot Exit restored unsaved edits onto a file that also changed
+/// externally on disk.
+pub fn render_disk_conflict_banner(
+    ui: &mut Ui,
+    file_name: &str,
+    palette: &ThemePalette,
+    i18n: &I18n,
+) -> Option<DiskConflictAction> {
+    let mut action = None;
+    let warn = palette.ui.warning.to_color32();
+    let bg = palette.ui.bg_elevated.to_color32();
+    let text_primary = palette.ui.text_primary.to_color32();
+
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, warn.linear_multiply(0.6)))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("!")
+                        .strong()
+                        .size(13.0)
+                        .color(warn),
+                );
+                ui.label(
+                    RichText::new(i18n.tf("session.disk_conflict_banner", &[("name", file_name)]))
+                        .size(12.5)
+                        .color(text_primary),
+                );
+                if ui.small_button(i18n.t("session.conflict_compare")).clicked() {
+                    action = Some(DiskConflictAction::CompareWithSaved);
+                }
+                if ui.small_button(i18n.t("session.conflict_reload")).clicked() {
+                    action = Some(DiskConflictAction::ReloadFromDisk);
+                }
+                if ui.small_button(i18n.t("session.conflict_dismiss")).clicked() {
+                    action = Some(DiskConflictAction::Dismiss);
+                }
+            });
+        });
+    action
 }
 
 /// Render the centered About modal displaying author, MIT license, and Third-Party Notices.
