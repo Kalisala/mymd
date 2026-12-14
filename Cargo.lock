@@ -1304,11 +1304,12 @@ dependencies = [
 
 [[package]]
 name = "mymd"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "epaint_default_fonts",
  "image",
  "magni-proto",
  "mermaid-svg",

@@ -246,9 +246,155 @@ impl Default for AppliedFonts {
     }
 }
 
-/// Default inline-code multiplier when using the built-in preview font (`Ubuntu-Light`)
-/// alongside the built-in monospace code font (`Hack`).
+/// Default inline-code multiplier for the default preview and monospace fonts
+/// (`0.94 * REFERENCE_PREVIEW_VH / REFERENCE_MONO_VH`).
 pub const DEFAULT_INLINE_CODE_SCALE: f32 = 0.89;
+
+// MyMD no longer ships egui's bundled Hack and Ubuntu-Light (about 0.67 MB of the binary).
+// The default fonts come from the system instead, scaled and given the line metrics those
+// fonts had, so text sizes, row heights and inline-code sizing stay as they were.
+
+/// Visual Latin height (see `measure_visual_height_ratio`) of the former default prose font.
+const REFERENCE_PREVIEW_VH: f32 = 0.5874;
+const REFERENCE_PREVIEW_ASCENT: f32 = 0.932;
+/// Descent plus line gap of the former default prose font.
+const REFERENCE_PREVIEW_BELOW_BASELINE: f32 = 0.217;
+/// Visual Latin height of the former default monospace font.
+const REFERENCE_MONO_VH: f32 = 0.6197;
+const REFERENCE_MONO_ASCENT: f32 = 0.928;
+const REFERENCE_MONO_BELOW_BASELINE: f32 = 0.236;
+
+const DEFAULT_UI_DATA_KEY: &str = "mymd_default_ui";
+const DEFAULT_MONO_DATA_KEY: &str = "mymd_default_mono";
+const EGUI_ICONS_DATA_KEY: &str = "egui-icons";
+
+/// Default prose font files, best first.
+fn default_ui_font_candidates() -> Vec<PathBuf> {
+    font_candidates(
+        &["segoeui.ttf", "arial.ttf", "tahoma.ttf"],
+        &[
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ],
+    )
+}
+
+/// Default monospace font files, best first.
+fn default_mono_font_candidates() -> Vec<PathBuf> {
+    font_candidates(
+        &["consola.ttf", "cour.ttf", "lucon.ttf"],
+        &[
+            "/System/Library/Fonts/Menlo.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        ],
+    )
+}
+
+fn font_candidates(windows_files: &[&str], other_paths: &[&str]) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+        let fonts = PathBuf::from(windir).join("Fonts");
+        windows_files.iter().map(|f| fonts.join(f)).collect()
+    } else {
+        other_paths.iter().map(PathBuf::from).collect()
+    }
+}
+
+/// Load the first usable font among `candidates`, scaled so its visual height matches
+/// `reference_vh` and with its line metrics set to `ascent` / `below_baseline` (fractions
+/// of the scaled em).
+fn load_default_face(
+    candidates: &[PathBuf],
+    require_monospace: bool,
+    reference_vh: f32,
+    ascent: f32,
+    below_baseline: f32,
+) -> Option<Arc<FontData>> {
+    candidates.iter().find_map(|path| {
+        let mut raw = std::fs::read(path).ok()?;
+        strip_monochrome_bitmap_tables(&mut raw);
+        let face = inspect_sfnt_face(&raw, 0);
+        if !face.usable_text || (require_monospace && !face.strict_monospace) {
+            return None;
+        }
+        let scale = measure_visual_height_ratio(&raw, 0)
+            .filter(|&vh| vh > 0.05)
+            .map_or(1.0, |vh| (reference_vh / vh).clamp(0.8, 1.25));
+        normalize_sfnt_vertical_metrics(&mut raw, 0, ascent / scale, below_baseline / scale);
+        let mut data = FontData::from_blob(Arc::new(raw), 0);
+        if (scale - 1.0).abs() > 0.01 {
+            data = data.tweak(FontTweak {
+                scale,
+                ..Default::default()
+            });
+        }
+        Some(Arc::new(data))
+    })
+}
+
+/// The default prose and monospace faces, read from disk once per `FontManager`.
+struct DefaultFaces {
+    ui: Option<Arc<FontData>>,
+    mono: Option<Arc<FontData>>,
+}
+
+impl DefaultFaces {
+    fn load() -> Self {
+        Self {
+            ui: load_default_face(
+                &default_ui_font_candidates(),
+                false,
+                REFERENCE_PREVIEW_VH,
+                REFERENCE_PREVIEW_ASCENT,
+                REFERENCE_PREVIEW_BELOW_BASELINE,
+            ),
+            mono: load_default_face(
+                &default_mono_font_candidates(),
+                true,
+                REFERENCE_MONO_VH,
+                REFERENCE_MONO_ASCENT,
+                REFERENCE_MONO_BELOW_BASELINE,
+            ),
+        }
+    }
+
+    /// `FontDefinitions` with only the default faces and egui's icon glyphs. Characters they
+    /// lack (CJK, emoji, ...) come from eframe's system font fallback.
+    fn definitions(&self) -> FontDefinitions {
+        let mut defs = FontDefinitions::empty();
+        let mut mono_chain = Vec::new();
+        let mut prop_chain = Vec::new();
+        if let Some(mono) = &self.mono {
+            defs.font_data
+                .insert(DEFAULT_MONO_DATA_KEY.to_owned(), Arc::clone(mono));
+            mono_chain.push(DEFAULT_MONO_DATA_KEY.to_owned());
+        }
+        if let Some(ui) = &self.ui {
+            defs.font_data
+                .insert(DEFAULT_UI_DATA_KEY.to_owned(), Arc::clone(ui));
+            // Also the monospace fallback, for symbols such as `√`.
+            mono_chain.push(DEFAULT_UI_DATA_KEY.to_owned());
+            prop_chain.push(DEFAULT_UI_DATA_KEY.to_owned());
+        }
+        // The few `egui::special_emojis` icons, which no platform font has.
+        defs.font_data.insert(
+            EGUI_ICONS_DATA_KEY.to_owned(),
+            Arc::new(
+                FontData::from_static(epaint_default_fonts::EGUI_ICONS).tweak(FontTweak {
+                    scale: 0.90,
+                    ..Default::default()
+                }),
+            ),
+        );
+        mono_chain.push(EGUI_ICONS_DATA_KEY.to_owned());
+        prop_chain.push(EGUI_ICONS_DATA_KEY.to_owned());
+        defs.families.insert(FontFamily::Monospace, mono_chain);
+        defs.families.insert(FontFamily::Proportional, prop_chain);
+        defs
+    }
+}
 
 /// Target visual height of inline code relative to the surrounding preview prose.
 const INLINE_CODE_VISUAL_RATIO: f32 = 0.94;
@@ -268,6 +414,7 @@ pub struct FontManager {
     scanning: bool,
     rx: Option<mpsc::Receiver<SystemFontCatalog>>,
     blob_cache: HashMap<PathBuf, Arc<Vec<u8>>>,
+    default_faces: Option<DefaultFaces>,
     applied: AppliedFonts,
 }
 
@@ -284,6 +431,7 @@ impl FontManager {
             scanning: false,
             rx: None,
             blob_cache: HashMap::new(),
+            default_faces: None,
             applied: AppliedFonts::default(),
         }
     }
@@ -348,7 +496,10 @@ impl FontManager {
         editor_font: Option<&str>,
         preview_font: Option<&str>,
     ) -> AppliedFonts {
-        let mut defs = FontDefinitions::default();
+        let mut defs = self
+            .default_faces
+            .get_or_insert_with(DefaultFaces::load)
+            .definitions();
 
         let default_mono_chain = defs
             .families
@@ -379,8 +530,8 @@ impl FontManager {
         defs.families.insert(editor_font_family(), editor_chain);
 
         // 2. Preview area: any usable system text font (+ dedicated bold face when available).
-        let (ref_preview_vh, ref_mono_vh) = default_reference_visual_heights(&defs);
-        let ref_mono_below_baseline = default_mono_below_baseline_ratio(&defs);
+        let (ref_preview_vh, ref_mono_vh) = (REFERENCE_PREVIEW_VH, REFERENCE_MONO_VH);
+        let ref_mono_below_baseline = REFERENCE_MONO_BELOW_BASELINE;
         let mut preview_chain = default_prop_chain.clone();
         let mut preview_bold_chain = default_prop_chain;
         let mut preview_family = FontFamily::Proportional;
@@ -620,15 +771,6 @@ struct SfntTables<'a> {
     has_outlines: bool,
 }
 
-fn default_mono_below_baseline_ratio(defs: &FontDefinitions) -> f32 {
-    defs.font_data
-        .get("Hack")
-        .and_then(|d| read_sfnt_vertical_metrics(d.bytes(), d.index))
-        .map(|v| (v.descent_ratio + v.leading_ratio).max(0.0))
-        .filter(|&r| r > 0.05 && r < 1.0)
-        .unwrap_or(0.236)
-}
-
 fn build_normalized_preview_font_data(
     source: &FontData,
     preview_scale: f32,
@@ -798,20 +940,6 @@ pub(crate) fn normalize_sfnt_vertical_metrics(
         data[off + 74..off + 76].copy_from_slice(&win_asc.to_be_bytes());
         data[off + 76..off + 78].copy_from_slice(&win_desc.to_be_bytes());
     }
-}
-
-fn default_reference_visual_heights(defs: &FontDefinitions) -> (f32, f32) {
-    let preview_vh = defs
-        .font_data
-        .get("Ubuntu-Light")
-        .and_then(|d| measure_visual_height_ratio(d.bytes(), d.index))
-        .unwrap_or(0.587);
-    let mono_vh = defs
-        .font_data
-        .get("Hack")
-        .and_then(|d| measure_visual_height_ratio(d.bytes(), d.index))
-        .unwrap_or(0.620);
-    (preview_vh, mono_vh)
 }
 
 fn compute_preview_font_scale(font_vh: Option<f32>, reference_preview_vh: f32) -> f32 {
@@ -1264,38 +1392,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_egui_fonts_are_classified_accurately() {
-        let defs = FontDefinitions::default();
+    fn default_fonts_come_from_the_system_and_match_the_former_bundled_metrics() {
+        let defs = DefaultFaces::load().definitions();
+        for bundled in ["Hack", "Ubuntu-Light"] {
+            assert!(!defs.font_data.contains_key(bundled), "{bundled} must not be used");
+        }
 
-        let hack = defs.font_data.get("Hack").expect("Hack font bundled");
-        let hack_metrics = inspect_sfnt_face(hack.bytes(), hack.index);
+        let mono = defs
+            .font_data
+            .get(DEFAULT_MONO_DATA_KEY)
+            .expect("a system monospace font (Consolas on Windows)");
         assert_eq!(
-            hack_metrics,
+            inspect_sfnt_face(mono.bytes(), mono.index),
             SfntFaceMetrics {
                 usable_text: true,
                 strict_monospace: true,
             },
-            "Hack must be detected as a usable strictly equal-width font"
+            "the default editor font must be strictly equal-width"
         );
-
-        let ubuntu = defs
+        let ui = defs
             .font_data
-            .get("Ubuntu-Light")
-            .expect("Ubuntu-Light font bundled");
-        let ubuntu_metrics = inspect_sfnt_face(ubuntu.bytes(), ubuntu.index);
+            .get(DEFAULT_UI_DATA_KEY)
+            .expect("a system text font (Segoe UI on Windows)");
+        assert!(inspect_sfnt_face(ui.bytes(), ui.index).usable_text);
+
+        // Scaled to the former fonts' visual height and given their line metrics.
+        for (data, reference_vh, ascent, below) in [
+            (
+                mono,
+                REFERENCE_MONO_VH,
+                REFERENCE_MONO_ASCENT,
+                REFERENCE_MONO_BELOW_BASELINE,
+            ),
+            (
+                ui,
+                REFERENCE_PREVIEW_VH,
+                REFERENCE_PREVIEW_ASCENT,
+                REFERENCE_PREVIEW_BELOW_BASELINE,
+            ),
+        ] {
+            let scale = data.tweak.scale;
+            let vh = measure_visual_height_ratio(data.bytes(), data.index).unwrap() * scale;
+            assert!((vh - reference_vh).abs() < 0.01, "visual height {vh} vs {reference_vh}");
+            let metrics = read_sfnt_vertical_metrics(data.bytes(), data.index).unwrap();
+            assert!((metrics.ascent_ratio * scale - ascent).abs() < 0.01);
+            let actual_below = (metrics.descent_ratio + metrics.leading_ratio) * scale;
+            assert!((actual_below - below).abs() < 0.01);
+        }
+
         assert_eq!(
-            ubuntu_metrics,
-            SfntFaceMetrics {
-                usable_text: true,
-                strict_monospace: false,
-            },
-            "Ubuntu-Light must be usable text but NOT strictly equal-width"
+            defs.families[&FontFamily::Monospace],
+            [DEFAULT_MONO_DATA_KEY, DEFAULT_UI_DATA_KEY, EGUI_ICONS_DATA_KEY]
         );
-
-        let icons = defs
-            .font_data
-            .get("egui-icons")
-            .expect("egui-icons font bundled");
+        assert_eq!(
+            defs.families[&FontFamily::Proportional],
+            [DEFAULT_UI_DATA_KEY, EGUI_ICONS_DATA_KEY]
+        );
+        let icons = &defs.font_data[EGUI_ICONS_DATA_KEY];
         let icons_metrics = inspect_sfnt_face(icons.bytes(), icons.index);
         assert!(
             !icons_metrics.usable_text && !icons_metrics.strict_monospace,
@@ -1469,15 +1622,12 @@ mod tests {
 
     #[test]
     fn visual_height_metrics_normalize_small_metric_preview_fonts_and_inline_code() {
-        let defs = FontDefinitions::default();
-        let (ref_preview_vh, ref_mono_vh) = default_reference_visual_heights(&defs);
+        let (ref_preview_vh, ref_mono_vh) = (REFERENCE_PREVIEW_VH, REFERENCE_MONO_VH);
         assert!(
-            (0.45..=0.70).contains(&ref_preview_vh),
-            "Unexpected Ubuntu-Light visual height ratio: {ref_preview_vh}"
-        );
-        assert!(
-            (0.50..=0.75).contains(&ref_mono_vh),
-            "Unexpected Hack visual height ratio: {ref_mono_vh}"
+            (DEFAULT_INLINE_CODE_SCALE
+                - compute_inline_code_scale(ref_preview_vh, 1.0, ref_mono_vh))
+            .abs()
+                < 0.01
         );
 
         // Default preview font keeps a ~0.85..=0.94 inline-code scale.
