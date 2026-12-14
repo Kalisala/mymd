@@ -393,6 +393,8 @@ label_row_json = "la ligne (JSON)"
 label_cell = "la cellule"
 
 [toast]
+reopened_with_encoding = "Rouvert en {encoding}"
+converted_to_utf8 = "Converti de {encoding} en UTF-8 et enregistré"
 compare_open_failed = "Impossible d'ouvrir « {path} » pour comparaison : {error}"
 compare_hunk_applied = "Modification appliquée au document actuel"
 compare_patch_copied = "Diff unifié copié dans le presse-papiers"
@@ -665,3 +667,13 @@ conflict_compare = "Comparer avec la version enregistrée"
 conflict_reload = "Recharger depuis le disque"
 conflict_dismiss = "Conserver mes modifications"
 reloaded_from_disk = "Fichier rechargé depuis le disque"
+
+[encoding]
+reopen_with = "Rouvrir avec l’encodage"
+reopen_needs_save = "Enregistrez ou abandonnez vos modifications avant de rouvrir avec un autre encodage."
+reopen_needs_file = "Seuls les fichiers enregistrés sur disque peuvent être rouverts."
+save_as_utf8 = "Enregistrer en UTF-8"
+save_as_utf8_hint = "Convertir ce fichier en UTF-8 (sans BOM) et l’enregistrer."
+tooltip = "Encodage : {encoding}. Cliquez pour rouvrir avec un autre encodage ou convertir en UTF-8."
+cant_save_title = "Impossible d’enregistrer dans cet encodage"
+cant_save_body = "Ce fichier est en {encoding}, qui ne peut pas stocker le caractère \"{char}\". L’enregistrer en UTF-8 à la place ?\n\nChoisissez Non pour annuler l’enregistrement."

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.8.3-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.8.4-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
@@ -38,6 +38,7 @@
 - **Bracket Matching & Block Guides**: Matching-pair outlines, unmatched brackets in the danger color, and a block guide line plus gutter bar for the block around the caret (wrap-aware). Python and YAML use indentation blocks. `Ctrl+Shift+\` jumps to the matching bracket; `Ctrl+Shift+M` selects outward from bracket contents to whole pairs (and indentation blocks). Brackets in strings and comments are ignored.
 - **Find & Replace**: Incremental search (`Ctrl+F` / `Ctrl+H`) with case-sensitive, whole-word, replace, replace-all (single atomic undo), and high-contrast hit rows.
 - **Visual Line Diff & Atomic Undo**: Live gutter & background diff indicators against the last-saved baseline, diff-based memory-efficient undo/redo, and crash-safe saving that preserves UTF-8 BOM and `CRLF`/`LF` line endings.
+- **Text Encodings**: Opens UTF-8, UTF-16 (LE/BE, with or without BOM) and legacy Windows code pages (Big5, GBK, Shift-JIS, EUC-KR, Windows-125x) with automatic detection, and saves back in the same encoding byte-for-byte. The status bar shows the encoding, with **Reopen with Encoding** and **Save as UTF-8**; if an edit adds characters the encoding can't store, saving offers UTF-8 instead. Conversion uses Windows' own code-page tables, so no encoding tables are bundled.
 - **File & Text Compare**: Side-by-Side and Unified diff views comparing the active document against another file, its saved version, or the clipboard (also reachable from the File Tree context menu), with intraline word highlighting, `Changes Only` context folding, `Ignore Whitespace`, overview minimap, hunk navigation (`F7` / `Shift+F7`), per-hunk Apply to Current (atomic undo), and unified `.patch` copy.
 - **IntelliSense & Drag-and-Drop**: Trigger completions with `Ctrl+Space` or `/`, `[`, `#`, `:`, `` ``` `` (headings, relative file paths, emojis, code languages, Markdown snippets). Drop `.md`/text files to open them or drop images (`.png`, `.jpg`, `.svg`, `.webp`) to insert relative Markdown image links.
 

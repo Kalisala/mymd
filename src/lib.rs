@@ -20,6 +20,7 @@ pub mod single_instance;
 pub mod structured;
 pub mod tab;
 pub mod tab_bar;
+pub mod text_encoding;
 pub mod theme;
 pub mod toolbar;
 pub mod updater;

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::{slugify_heading, DocumentStats, FileType, HeadingAnchor};
+use crate::text_encoding::{self, Decoded, TextEncoding};
 
 static NEXT_SAVED_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -21,6 +22,8 @@ fn hash_content(text: &str) -> u64 {
 /// On-disk details that the LF-normalized editor buffer does not carry.
 #[derive(Debug, Clone, Default)]
 struct DiskFormat {
+    /// Character encoding the file is stored in; saving writes it back the same way.
+    encoding: TextEncoding,
     has_bom: bool,
     /// Line ending used for new or edited lines: the file's dominant one.
     crlf: bool,
@@ -29,16 +32,28 @@ struct DiskFormat {
 }
 
 impl DiskFormat {
-    fn decode(raw: &str) -> (String, Self) {
-        let body = raw.strip_prefix('\u{feff}');
-        let has_bom = body.is_some();
-        let body = body.unwrap_or(raw);
+    /// Detects the encoding of a file's bytes and decodes them.
+    fn from_bytes(bytes: &[u8]) -> (String, Self) {
+        Self::from_decoded(text_encoding::detect_and_decode(bytes))
+    }
+
+    fn from_decoded(decoded: Decoded) -> (String, Self) {
+        let Decoded {
+            text,
+            encoding,
+            bom,
+        } = decoded;
+        Self::decode_text(&text, encoding, bom)
+    }
+
+    fn decode_text(body: &str, encoding: TextEncoding, has_bom: bool) -> (String, Self) {
         let endings: Vec<bool> = body
             .match_indices('\n')
             .map(|(i, _)| i > 0 && body.as_bytes()[i - 1] == b'\r')
             .collect();
         let crlf_count = endings.iter().filter(|&&is_crlf| is_crlf).count();
         let format = Self {
+            encoding,
             has_bom,
             crlf: crlf_count * 2 > endings.len(),
             endings,
@@ -46,9 +61,10 @@ impl DiskFormat {
         (body.replace("\r\n", "\n"), format)
     }
 
-    /// Serialize `content`, keeping the stored ending of every line before and after the
-    /// edited region. Returns the bytes and the ending written for each newline.
-    fn encode(&self, saved: &str, content: &str) -> (Vec<u8>, Vec<bool>) {
+    /// Serialize `content` in the file's encoding, keeping the stored ending of every line
+    /// before and after the edited region. Returns the bytes and the ending written for each
+    /// newline, or the first character the encoding can't store.
+    fn encode(&self, saved: &str, content: &str) -> Result<(Vec<u8>, Vec<bool>), char> {
         let old: Vec<&str> = saved.split('\n').collect();
         let new: Vec<&str> = content.split('\n').collect();
         let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -59,13 +75,10 @@ impl DiskFormat {
             .take_while(|(a, b)| a == b)
             .count();
 
-        let mut out = Vec::with_capacity(content.len() + new.len() + 3);
-        if self.has_bom {
-            out.extend_from_slice("\u{feff}".as_bytes());
-        }
+        let mut out = String::with_capacity(content.len() + new.len());
         let mut endings = Vec::with_capacity(new.len());
         for (i, line) in new.iter().enumerate() {
-            out.extend_from_slice(line.as_bytes());
+            out.push_str(line);
             if i + 1 == new.len() {
                 break;
             }
@@ -80,10 +93,11 @@ impl DiskFormat {
             let is_crlf = stored
                 .copied()
                 .unwrap_or(self.crlf && !line.ends_with('\r'));
-            out.extend_from_slice(if is_crlf { b"\r\n" } else { b"\n" });
+            out.push_str(if is_crlf { "\r\n" } else { "\n" });
             endings.push(is_crlf);
         }
-        (out, endings)
+        let bytes = text_encoding::encode(&out, self.encoding, self.has_bom)?;
+        Ok((bytes, endings))
     }
 }
 
@@ -194,11 +208,24 @@ impl Document {
     pub const LARGE_FILE_WARNING_BYTES: u64 = 10 * 1024 * 1024;
 
     pub fn open(path: PathBuf) -> Result<Self, String> {
+        Self::open_with_encoding(path, None)
+    }
+
+    /// Opens a file, detecting its encoding, or decoding it as `encoding` when given
+    /// ("Reopen with Encoding"). A forced encoding fails if the bytes are not valid in it.
+    pub fn open_with_encoding(
+        path: PathBuf,
+        encoding: Option<TextEncoding>,
+    ) -> Result<Self, String> {
         let bytes = std::fs::read(&path)
             .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
-        let raw = String::from_utf8(bytes)
-            .map_err(|err| format!("File '{}' is not valid UTF-8: {err}", path.display()))?;
-        let (content, disk_format) = DiskFormat::decode(&raw);
+        let (content, disk_format) = match encoding {
+            None => DiskFormat::from_bytes(&bytes),
+            Some(enc) => DiskFormat::from_decoded(
+                text_encoding::decode_with(&bytes, enc)
+                    .map_err(|err| format!("'{}': {err}", path.display()))?,
+            ),
+        };
         let headings = if FileType::from_path(Some(&path)) == FileType::Markdown {
             extract_headings(&content)
         } else {
@@ -233,7 +260,16 @@ impl Document {
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
-        let (bytes, endings) = self.disk_format.encode(&self.saved_content, &self.content);
+        let (bytes, endings) = self
+            .disk_format
+            .encode(&self.saved_content, &self.content)
+            .map_err(|ch| {
+                format!(
+                    "'{}' can't be saved as {}: it contains '{ch}', which that encoding can't store.",
+                    path.display(),
+                    self.disk_format.encoding.label()
+                )
+            })?;
         crate::safe_save::write(&path, &bytes)
             .map_err(|err| format!("Failed to write '{}': {err}", path.display()))?;
         self.disk_format.endings = endings;
@@ -264,12 +300,9 @@ impl Document {
         let mut disk_conflict = false;
         let (final_path, final_override, saved_content, saved_len, saved_hash, disk_format) =
             if let Some(p) = path {
-                match std::fs::read(&p)
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                {
+                match std::fs::read(&p).ok() {
                     Some(raw) => {
-                        let (decoded, fmt) = DiskFormat::decode(&raw);
+                        let (decoded, fmt) = DiskFormat::from_bytes(&raw);
                         let dh = hash_content(&decoded);
                         let dlen = decoded.len();
                         if let Some(expected) = expected_baseline_hash
@@ -321,6 +354,27 @@ impl Document {
 
     pub fn saved_content(&self) -> &str {
         &self.saved_content
+    }
+
+    /// The encoding the file is stored in (UTF-8 for new documents).
+    pub fn encoding(&self) -> TextEncoding {
+        self.disk_format.encoding
+    }
+
+    /// Whether the file starts with a byte-order mark.
+    pub fn has_bom(&self) -> bool {
+        self.disk_format.has_bom
+    }
+
+    /// Changes the encoding used by the next save (e.g. "Save as UTF-8").
+    pub fn set_encoding(&mut self, encoding: TextEncoding, bom: bool) {
+        self.disk_format.encoding = encoding;
+        self.disk_format.has_bom = bom && encoding.is_unicode();
+    }
+
+    /// The first character of the current text that the file's encoding can't store.
+    pub fn unrepresentable_char(&self) -> Option<char> {
+        text_encoding::first_unrepresentable(&self.content, self.disk_format.encoding)
     }
 
     pub fn saved_generation(&self) -> u64 {
@@ -825,14 +879,64 @@ mod tests {
     }
 
     #[test]
-    fn open_rejects_invalid_utf8_and_save_without_path_fails() {
+    fn missing_file_fails_and_save_without_path_fails() {
         let dir = tempdir().unwrap();
-        let bad_path = dir.path().join("bad.md");
-        std::fs::write(&bad_path, [0xff, 0xfe, 0x00, 0x61]).unwrap();
-        assert!(Document::open(bad_path).is_err());
+        assert!(Document::open(dir.path().join("missing.md")).is_err());
 
         let mut empty = Document::new_empty();
         assert!(empty.save().is_err());
+    }
+
+    #[test]
+    fn non_utf8_files_open_and_save_back_byte_for_byte() {
+        use crate::text_encoding::{encode, TextEncoding};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("data.csv");
+        let text = "id,name\r\n1,caf\u{e9}\r\n2,\u{20ac}5\r\n";
+        let cases = [
+            (encode(text, TextEncoding::Utf16Le, true).unwrap(), TextEncoding::Utf16Le, true),
+            (encode(text, TextEncoding::Utf16Be, false).unwrap(), TextEncoding::Utf16Be, false),
+            (
+                encode(text, TextEncoding::CodePage(1252), false).unwrap(),
+                TextEncoding::CodePage(1252),
+                false,
+            ),
+        ];
+        for (bytes, encoding, bom) in cases {
+            std::fs::write(&path, &bytes).unwrap();
+            // Windows-1252 bytes may also decode in the machine's own legacy code page, so
+            // force it there; UTF-16 must be detected on its own.
+            let forced = matches!(encoding, TextEncoding::CodePage(_)).then_some(encoding);
+            let mut doc = Document::open_with_encoding(path.clone(), forced).unwrap();
+            assert_eq!(doc.content, text.replace("\r\n", "\n"), "{encoding:?}");
+            assert_eq!((doc.encoding(), doc.has_bom()), (encoding, bom));
+            doc.save().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{encoding:?}");
+
+            doc.set_content(doc.content.replace("caf\u{e9}", "tea"));
+            doc.save().unwrap();
+            let expected = encode(&text.replace("caf\u{e9}", "tea"), encoding, bom).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected, "{encoding:?} after edit");
+        }
+    }
+
+    #[test]
+    fn unstorable_characters_block_a_legacy_save_until_converted_to_utf8() {
+        use crate::text_encoding::TextEncoding;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, b"caf\xe9\n").unwrap();
+        let mut doc =
+            Document::open_with_encoding(path.clone(), Some(TextEncoding::CodePage(1252))).unwrap();
+        doc.set_content("caf\u{e9} \u{4e2d}\n".to_owned());
+        assert_eq!(doc.unrepresentable_char(), Some('\u{4e2d}'));
+        assert!(doc.save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"caf\xe9\n", "file untouched");
+
+        doc.set_encoding(TextEncoding::Utf8, false);
+        assert_eq!(doc.unrepresentable_char(), None);
+        doc.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "caf\u{e9} \u{4e2d}\n");
     }
 
     #[test]

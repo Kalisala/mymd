@@ -10,6 +10,7 @@ use egui::{
 };
 
 use crate::document::Document;
+use crate::text_encoding::TextEncoding;
 use crate::editor::reveal_in_preview_label;
 use crate::fonts::SystemFontCatalog;
 use crate::i18n::{I18n, LocalePack, LocaleRegistry};
@@ -534,6 +535,10 @@ pub enum ToolbarAction {
     NewFile,
     NewFileWithType(FileType),
     SetFileType(FileType),
+    /// Re-read the active file from disk, decoding it as this encoding.
+    ReopenWithEncoding(TextEncoding),
+    /// Convert the active file to UTF-8 (no BOM) and save it.
+    SaveAsUtf8,
     OpenFile,
     OpenRecent(PathBuf),
     ClearRecent,
@@ -3567,6 +3572,9 @@ pub fn render_status_bar(
                     }
                 });
             });
+
+            status_sep(ui, ui_colors.border.to_color32());
+            render_encoding_menu(ui, doc, ui_colors.text_muted.to_color32(), prev_pad, i18n, &mut actions);
             ui.spacing_mut().button_padding = prev_pad;
 
             if let Some(status_action) =
@@ -3578,6 +3586,62 @@ pub fn render_status_bar(
     });
 
     actions
+}
+
+/// The status-bar encoding button ("UTF-8 ▾", "Big5 ▾") and its menu: Reopen with Encoding
+/// and Save as UTF-8.
+fn render_encoding_menu(
+    ui: &mut Ui,
+    doc: &Document,
+    color: Color32,
+    menu_padding: egui::Vec2,
+    i18n: &I18n,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    let current = doc.encoding();
+    let label = current.label_with_bom(doc.has_bom());
+    let button = Button::new(RichText::new(format!("{label} ▾")).size(12.5).color(color))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE);
+    let response = MenuButton::from_button(button).ui(ui, |ui| {
+        ui.spacing_mut().button_padding = menu_padding;
+        ui.set_min_width(180.0);
+
+        let has_path = doc.path.is_some();
+        let can_reopen = has_path && !doc.is_dirty();
+        let reopen = ui.add_enabled_ui(can_reopen, |ui| {
+            ui.menu_button(i18n.t("encoding.reopen_with"), |ui| {
+                ui.set_min_width(150.0);
+                for enc in TextEncoding::choices() {
+                    if ui.selectable_label(enc == current, enc.label()).clicked() {
+                        actions.push(ToolbarAction::ReopenWithEncoding(enc));
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if !can_reopen {
+            let why = if has_path {
+                i18n.t("encoding.reopen_needs_save")
+            } else {
+                i18n.t("encoding.reopen_needs_file")
+            };
+            reopen.response.on_disabled_hover_text(why);
+        }
+
+        let plain_utf8 = current == TextEncoding::Utf8 && !doc.has_bom();
+        if ui
+            .add_enabled(has_path && !plain_utf8, Button::new(i18n.t("encoding.save_as_utf8")))
+            .on_hover_text(i18n.t("encoding.save_as_utf8_hint"))
+            .clicked()
+        {
+            actions.push(ToolbarAction::SaveAsUtf8);
+            ui.close();
+        }
+    });
+    response
+        .0
+        .on_hover_text(i18n.tf("encoding.tooltip", &[("encoding", &label)]));
 }
 
 /// Scrollable language list; returns the clicked language.

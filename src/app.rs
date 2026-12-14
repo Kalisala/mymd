@@ -1833,7 +1833,74 @@ impl MyMdApp {
         self.open_path_checked(path);
     }
 
+    /// Before saving in a legacy code page, checks that the text fits. If it doesn't, asks
+    /// whether to save as UTF-8 instead; `false` means the user declined, so don't save.
+    fn confirm_encoding_before_save(&mut self) -> bool {
+        let Some(ch) = self.active_doc().unrepresentable_char() else {
+            return true;
+        };
+        let encoding = self.active_doc().encoding().label();
+        let ch = ch.to_string();
+        let answer = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(self.i18n.t("encoding.cant_save_title"))
+            .set_description(self.i18n.tf(
+                "encoding.cant_save_body",
+                &[("encoding", &encoding), ("char", &ch)],
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer == rfd::MessageDialogResult::Yes {
+            self.active_doc_mut()
+                .set_encoding(crate::text_encoding::TextEncoding::Utf8, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// "Reopen with Encoding": re-reads the active file from disk as `encoding`.
+    fn reopen_active_with_encoding(
+        &mut self,
+        ctx: &egui::Context,
+        encoding: crate::text_encoding::TextEncoding,
+    ) {
+        let Some(path) = self.active_doc().path.clone() else {
+            return;
+        };
+        if self.active_doc().is_dirty() {
+            let msg = self.i18n.t("encoding.reopen_needs_save").to_owned();
+            self.push_toast(msg, ToastLevel::Warning);
+            return;
+        }
+        match Document::open_with_encoding(path, Some(encoding)) {
+            Ok(mut reopened) => {
+                let applied = self.fonts.applied().clone();
+                {
+                    let tab = self.active_tab_mut();
+                    let doc = match &mut tab.content {
+                        crate::tab::TabContent::Loaded(d) => d,
+                        _ => unreachable!(),
+                    };
+                    reopened.file_type_override = doc.file_type_override;
+                    let old = std::mem::replace(doc, reopened);
+                    tab.editor.record_external_diff(ctx, &old.content, &doc.content);
+                    tab.reset_view_caches(&applied);
+                }
+                self.enforce_undo_budget();
+                let msg = self
+                    .i18n
+                    .tf("toast.reopened_with_encoding", &[("encoding", &encoding.label())]);
+                self.push_toast(msg, ToastLevel::Info);
+            }
+            Err(err) => self.push_toast(err, ToastLevel::Error),
+        }
+    }
+
     fn save_current_or_prompt(&mut self) -> bool {
+        if !self.confirm_encoding_before_save() {
+            return false;
+        }
         if self.active_doc().path.is_some() {
             match self.active_doc_mut().save() {
                 Ok(()) => {
@@ -1917,6 +1984,9 @@ impl MyMdApp {
         let Some(path) = dialog.save_file() else {
             return false;
         };
+        if !self.confirm_encoding_before_save() {
+            return false;
+        }
 
         match self.active_doc_mut().save_as(path.clone()) {
             Ok(()) => {
@@ -2227,6 +2297,20 @@ impl MyMdApp {
                         &[("file_type", ft.localized_name(&self.i18n))],
                     );
                     self.push_toast(msg, ToastLevel::Info);
+                }
+                ToolbarAction::ReopenWithEncoding(encoding) => {
+                    self.reopen_active_with_encoding(ctx, encoding);
+                }
+                ToolbarAction::SaveAsUtf8 => {
+                    let previous = self.active_doc().encoding().label();
+                    self.active_doc_mut()
+                        .set_encoding(crate::text_encoding::TextEncoding::Utf8, false);
+                    if self.save_current_or_prompt() {
+                        let msg = self
+                            .i18n
+                            .tf("toast.converted_to_utf8", &[("encoding", &previous)]);
+                        self.push_toast(msg, ToastLevel::Success);
+                    }
                 }
                 ToolbarAction::OpenFile => self.request_open_dialog(),
                 ToolbarAction::OpenRecent(path) => self.request_open_file(path),

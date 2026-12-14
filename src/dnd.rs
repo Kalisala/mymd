@@ -43,7 +43,8 @@ pub fn classify_dropped_path(path: &Path, active_doc_dir: Option<&Path>) -> Drop
         return DropAction::OpenMarkdown(path.to_path_buf());
     }
 
-    // Probe up to 4096 bytes for valid UTF-8 text with no NUL bytes.
+    // Probe up to 4096 bytes: text in any encoding MyMD reads (UTF-8, UTF-16, legacy code
+    // pages) opens; NUL-laden or control-heavy data is treated as binary.
     let mut buf = [0u8; 4096];
     let mut total_read = 0usize;
     while total_read < buf.len() {
@@ -60,24 +61,12 @@ pub fn classify_dropped_path(path: &Path, active_doc_dir: Option<&Path>) -> Drop
     }
 
     let probe = &buf[..total_read];
-    if probe.contains(&0u8) {
-        return DropAction::Unsupported {
-            path: path.to_path_buf(),
-            reason: "Binary file contains NUL bytes".to_owned(),
-        };
-    }
-
-    let is_utf8_text = match std::str::from_utf8(probe) {
-        Ok(_) => true,
-        Err(err) => err.error_len().is_none() && total_read == buf.len(),
-    };
-
-    if is_utf8_text {
+    if crate::text_encoding::looks_like_text(probe) {
         DropAction::OpenMarkdown(path.to_path_buf())
     } else {
         DropAction::Unsupported {
             path: path.to_path_buf(),
-            reason: "Unsupported binary or non-UTF-8 file".to_owned(),
+            reason: "Binary file".to_owned(),
         }
     }
 }
@@ -402,12 +391,26 @@ mod tests {
             DropAction::Unsupported { .. }
         ));
 
-        // Invalid UTF-8 -> Unsupported
-        let bad_utf8 = dir.path().join("corrupt.dat");
-        std::fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        // Control-byte-heavy data -> Unsupported
+        let bad = dir.path().join("corrupt.dat");
+        std::fs::write(&bad, [0x01, 0x02, 0x03, 0x04, 0xff, 0xfe]).unwrap();
         assert!(matches!(
-            classify_dropped_path(&bad_utf8, None),
+            classify_dropped_path(&bad, None),
             DropAction::Unsupported { .. }
+        ));
+
+        // Legacy code page text (Big5 "中文") and UTF-16 with a BOM -> open
+        let big5 = dir.path().join("legacy.dat");
+        std::fs::write(&big5, [b'a', b' ', 0xA4, 0xA4, 0xA4, 0xE5, b'\n']).unwrap();
+        assert!(matches!(
+            classify_dropped_path(&big5, None),
+            DropAction::OpenMarkdown(_)
+        ));
+        let utf16 = dir.path().join("wide.dat");
+        std::fs::write(&utf16, [0xFF, 0xFE, b'h', 0, b'i', 0]).unwrap();
+        assert!(matches!(
+            classify_dropped_path(&utf16, None),
+            DropAction::OpenMarkdown(_)
         ));
     }
 }

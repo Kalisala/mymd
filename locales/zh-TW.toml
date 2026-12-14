@@ -393,6 +393,8 @@ label_row_json = "列 (JSON)"
 label_cell = "儲存格"
 
 [toast]
+reopened_with_encoding = "已以 {encoding} 重新開啟"
+converted_to_utf8 = "已從 {encoding} 轉換為 UTF-8 並儲存"
 compare_open_failed = "無法開啟「{path}」進行比對：{error}"
 compare_hunk_applied = "已將變更套用至目前文件"
 compare_patch_copied = "已將統一差異 (Patch) 複製到剪貼簿"
@@ -665,3 +667,13 @@ conflict_compare = "與磁碟版本比較"
 conflict_reload = "從磁碟重新載入"
 conflict_dismiss = "保留我的編輯"
 reloaded_from_disk = "已從磁碟重新載入檔案"
+
+[encoding]
+reopen_with = "以編碼重新開啟"
+reopen_needs_save = "請先儲存或捨棄變更，再以其他編碼重新開啟。"
+reopen_needs_file = "只有已儲存在磁碟上的檔案才能重新開啟。"
+save_as_utf8 = "另存為 UTF-8"
+save_as_utf8_hint = "將此檔案轉換為 UTF-8（無 BOM）並儲存。"
+tooltip = "編碼：{encoding}。按一下可用其他編碼重新開啟，或轉換為 UTF-8。"
+cant_save_title = "無法以此編碼儲存"
+cant_save_body = "此檔案以 {encoding} 儲存，無法存放字元「{char}」。要改存為 UTF-8 嗎？\n\n選擇「否」會取消儲存。"

@@ -393,6 +393,8 @@ label_row_json = "fila (JSON)"
 label_cell = "celda"
 
 [toast]
+reopened_with_encoding = "Reabierto como {encoding}"
+converted_to_utf8 = "Convertido de {encoding} a UTF-8 y guardado"
 compare_open_failed = "No se pudo abrir \"{path}\" para comparar: {error}"
 compare_hunk_applied = "Cambio aplicado al documento actual"
 compare_patch_copied = "Diff unificado copiado al portapapeles"
@@ -665,3 +667,13 @@ conflict_compare = "Comparar con guardado"
 conflict_reload = "Recargar desde el disco"
 conflict_dismiss = "Conservar mis cambios"
 reloaded_from_disk = "Archivo recargado desde el disco"
+
+[encoding]
+reopen_with = "Reabrir con codificación"
+reopen_needs_save = "Guarda o descarta los cambios antes de reabrir con otra codificación."
+reopen_needs_file = "Solo se pueden reabrir archivos guardados en disco."
+save_as_utf8 = "Guardar como UTF-8"
+save_as_utf8_hint = "Convertir este archivo a UTF-8 (sin BOM) y guardarlo."
+tooltip = "Codificación: {encoding}. Haz clic para reabrir con otra codificación o convertir a UTF-8."
+cant_save_title = "No se puede guardar con esta codificación"
+cant_save_body = "Este archivo está en {encoding}, que no puede almacenar el carácter \"{char}\". ¿Guardarlo como UTF-8?\n\nElige No para cancelar el guardado."

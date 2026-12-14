@@ -393,6 +393,8 @@ label_row_json = "row (JSON)"
 label_cell = "cell"
 
 [toast]
+reopened_with_encoding = "Reopened as {encoding}"
+converted_to_utf8 = "Converted from {encoding} to UTF-8 and saved"
 compare_open_failed = "Failed to open \"{path}\" for comparison: {error}"
 compare_hunk_applied = "Applied change to current document"
 compare_patch_copied = "Copied unified diff to clipboard"
@@ -665,3 +667,13 @@ conflict_compare = "Compare with Saved"
 conflict_reload = "Reload from Disk"
 conflict_dismiss = "Keep My Edits"
 reloaded_from_disk = "Reloaded file from disk"
+
+[encoding]
+reopen_with = "Reopen with Encoding"
+reopen_needs_save = "Save or discard your changes before reopening with another encoding."
+reopen_needs_file = "Only files saved on disk can be reopened."
+save_as_utf8 = "Save as UTF-8"
+save_as_utf8_hint = "Convert this file to UTF-8 (without BOM) and save it."
+tooltip = "Encoding: {encoding}. Click to reopen with another encoding or convert to UTF-8."
+cant_save_title = "Can't save in this encoding"
+cant_save_body = "This file is stored as {encoding}, which can't store the character \"{char}\". Save it as UTF-8 instead?\n\nChoose No to cancel the save."

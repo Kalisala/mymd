@@ -393,6 +393,8 @@ label_row_json = "Zeile (JSON)"
 label_cell = "Zelle"
 
 [toast]
+reopened_with_encoding = "Als {encoding} erneut geöffnet"
+converted_to_utf8 = "Von {encoding} nach UTF-8 konvertiert und gespeichert"
 compare_open_failed = "„{path}“ konnte zum Vergleich nicht geöffnet werden: {error}"
 compare_hunk_applied = "Änderung auf das aktuelle Dokument angewendet"
 compare_patch_copied = "Unified-Diff in die Zwischenablage kopiert"
@@ -665,3 +667,13 @@ conflict_compare = "Mit gespeicherter Version vergleichen"
 conflict_reload = "Von Festplatte neu laden"
 conflict_dismiss = "Meine Änderungen behalten"
 reloaded_from_disk = "Datei von Festplatte neu geladen"
+
+[encoding]
+reopen_with = "Mit Kodierung erneut öffnen"
+reopen_needs_save = "Speichere oder verwirf deine Änderungen, bevor du mit einer anderen Kodierung neu öffnest."
+reopen_needs_file = "Nur gespeicherte Dateien können erneut geöffnet werden."
+save_as_utf8 = "Als UTF-8 speichern"
+save_as_utf8_hint = "Diese Datei nach UTF-8 (ohne BOM) konvertieren und speichern."
+tooltip = "Kodierung: {encoding}. Klicken, um mit einer anderen Kodierung neu zu öffnen oder nach UTF-8 zu konvertieren."
+cant_save_title = "Speichern in dieser Kodierung nicht möglich"
+cant_save_body = "Diese Datei ist als {encoding} gespeichert, das das Zeichen \"{char}\" nicht darstellen kann. Stattdessen als UTF-8 speichern?\n\nMit Nein wird das Speichern abgebrochen."
