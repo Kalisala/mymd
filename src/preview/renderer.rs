@@ -1757,12 +1757,8 @@ fn render_remote_image_placeholder(
             );
         })
         .response;
-    let sense = if link_url.is_some() {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let resp = ui.interact(resp.rect, resp.id.with("remote_image"), sense);
+    // Clicking any placeholder turns remote images on (the link, if any, opens once loaded).
+    let resp = ui.interact(resp.rect, resp.id.with("remote_image"), Sense::click());
     if ui.rect_contains_pointer(resp.rect) {
         *ctx.hovered_target = PreviewContextTarget::Image {
             url: image.url.clone(),
@@ -1770,7 +1766,7 @@ fn render_remote_image_placeholder(
             block_byte_offset: ctx.active_block_byte_offset,
         };
     }
-    if link_url.is_some() && resp.hovered() {
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let blocked = ctx.i18n.t("preview.remote_image_blocked");
@@ -1778,11 +1774,8 @@ fn render_remote_image_placeholder(
         Some(url) => format!("{blocked}\n{url}"),
         None => blocked.to_owned(),
     };
-    let resp = resp.on_hover_text(tip);
-    if let Some(url) = link_url
-        && resp.clicked()
-    {
-        emit_link_action(url, ctx);
+    if resp.on_hover_text(tip).clicked() {
+        ctx.actions.push(PreviewAction::EnableRemoteImages);
     }
 }
 
@@ -3302,6 +3295,148 @@ Markdown was created in 2004[^1].
             all_actions.is_empty(),
             "clicking undefined footnote should not emit jump action, got: {all_actions:?}"
         );
+    }
+
+    #[test]
+    fn clicking_a_centered_remote_image_placeholder_enables_remote_images() {
+        use crate::i18n::I18n;
+        use crate::model::{PreviewAction, ZoomState};
+        use crate::preview::ast::{Alignment, Block, HtmlImage, Inline};
+        use crate::preview::mermaid::MermaidRenderCache;
+        use crate::preview::renderer::{RenderContext, render_blocks};
+        use crate::preview::syntax::SyntaxHighlighter;
+        use crate::preview::PreviewContextTarget;
+        use crate::theme::ThemeRegistry;
+        use std::collections::HashMap;
+
+        let badge = |alt: &str| {
+            Inline::HtmlImage(HtmlImage {
+                url: format!("https://img.shields.io/badge/{alt}-x-blue"),
+                alt: alt.to_owned(),
+                title: String::new(),
+                width: None,
+                height: None,
+            })
+        };
+        let blocks = vec![Block::Aligned {
+            align: Alignment::Center,
+            blocks: vec![Block::Paragraph(vec![
+                badge("Version"),
+                Inline::Text(" ".to_owned()),
+                badge("License"),
+            ])],
+        }];
+        let ctx = egui::Context::default();
+        let i18n = I18n::default();
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("github_light");
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(760.0, 400.0));
+
+        let run_frame = |raw_input: egui::RawInput| {
+            let mut syntax = SyntaxHighlighter::default();
+            let mut mermaid = MermaidRenderCache::default();
+            let mut heading_offsets = HashMap::new();
+            let heading_byte_offsets = HashMap::new();
+            let footnote_defs = HashMap::new();
+            let footnote_ref_blocks = HashMap::new();
+            let mut last_clicked_footnote_ref = HashMap::new();
+            let mut footnote_offsets = HashMap::new();
+            let block_ranges = [0..12];
+            let mut actions = Vec::new();
+            let mut block_heights = vec![None];
+            let mut block_y_offsets = vec![None];
+            let mut block_jobs = HashMap::new();
+            let mut table_base_metrics = HashMap::new();
+            let mut hovered_target = PreviewContextTarget::General;
+
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let mut rctx = RenderContext {
+                    base_dir: None,
+                    palette,
+                    i18n: &i18n,
+                    zoom: ZoomState::default(),
+                    preview_font_family: &egui::FontFamily::Proportional,
+                    preview_bold_font_family: &egui::FontFamily::Proportional,
+                    inline_code_scale: crate::fonts::DEFAULT_INLINE_CODE_SCALE,
+                    syntax: &mut syntax,
+                    mermaid: &mut mermaid,
+                    heading_offsets: &mut heading_offsets,
+                    heading_byte_offsets: &heading_byte_offsets,
+                    footnote_defs: &footnote_defs,
+                    footnote_ref_blocks: &footnote_ref_blocks,
+                    last_clicked_footnote_ref: &mut last_clicked_footnote_ref,
+                    footnote_offsets: &mut footnote_offsets,
+                    block_ranges: &block_ranges,
+                    origin_top: ui.cursor().top(),
+                    actions: &mut actions,
+                    block_heights: &mut block_heights,
+                    block_y_offsets: &mut block_y_offsets,
+                    block_jobs: &mut block_jobs,
+                    table_base_metrics: &mut table_base_metrics,
+                    highlighted_block: None,
+                    force_measure_through: None,
+                    active_block_idx: None,
+                    active_block_byte_offset: None,
+                    hovered_target: &mut hovered_target,
+                    diff: None,
+                    load_remote_images: false,
+                };
+                render_blocks(ui, &blocks, &mut rctx);
+            });
+            out.textures_delta.clear();
+            (out, actions)
+        };
+
+        let find_label = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(ts) if ts.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(ts.pos, ts.galley.size()))
+                }
+                _ => None,
+            })
+        };
+
+        // Two frames: the first measures the row, the second centers it.
+        let mut last = None;
+        for t in [0.0, 0.05] {
+            let (out, _) = run_frame(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            });
+            last = Some(out);
+        }
+        let out = last.expect("frame");
+        let version = find_label(&out, "Version").expect("placeholder label 'Version'");
+        let license = find_label(&out, "License").expect("placeholder label 'License'");
+        let row_mid = (version.left() + license.right()) * 0.5;
+        assert!(
+            (row_mid - screen.center().x).abs() < 40.0,
+            "badge row should be centered, mid {row_mid} vs {}",
+            screen.center().x
+        );
+
+        let target = version.center();
+        let mut all_actions = Vec::new();
+        for (t, pressed) in [(1.0, None), (1.05, Some(true)), (1.1, Some(false))] {
+            let mut events = vec![egui::Event::PointerMoved(target)];
+            if let Some(p) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: p,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let (_, acts) = run_frame(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            });
+            all_actions.extend(acts);
+        }
+        assert_eq!(all_actions, vec![PreviewAction::EnableRemoteImages]);
     }
 
     #[test]

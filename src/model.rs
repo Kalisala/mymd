@@ -1126,6 +1126,8 @@ pub enum PreviewAction {
     ToggleOutline,
     ToggleScrollSync,
     ToggleRemoteImages,
+    /// Clicked a remote-image placeholder: turn remote images on.
+    EnableRemoteImages,
     ExportPdf,
     ZoomIn,
     ZoomOut,

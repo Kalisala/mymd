@@ -3108,6 +3108,9 @@ impl MyMdApp {
                 PreviewAction::ToggleRemoteImages => {
                     self.config.load_remote_images = !self.config.load_remote_images;
                 }
+                PreviewAction::EnableRemoteImages => {
+                    self.config.load_remote_images = true;
+                }
                 PreviewAction::ExportPdf => {
                     self.export_preview_pdf_dialog(ctx);
                 }
