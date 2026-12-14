@@ -5,6 +5,7 @@ use pulldown_cmark::{
     Options, Parser, Tag, TagEnd,
 };
 
+use super::html::{convert_html_block, fold_inline_html, HtmlBlockForm};
 use crate::model::slugify_heading;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,18 @@ pub struct ListItem {
     pub blocks: Vec<Block>,
 }
 
+/// An `<img>` from raw HTML: unlike a Markdown image it can carry a size and shows no caption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlImage {
+    pub url: String,
+    pub alt: String,
+    pub title: String,
+    /// CSS pixels from the `width` attribute.
+    pub width: Option<u32>,
+    /// CSS pixels from the `height` attribute.
+    pub height: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
     Text(String),
@@ -111,6 +124,7 @@ pub enum Inline {
     HardBreak,
     FootnoteRef(String),
     HtmlInline(String),
+    HtmlImage(HtmlImage),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,7 +160,14 @@ pub enum Block {
         label: String,
         blocks: Vec<Block>,
     },
+    /// Raw HTML outside the supported subset, shown as source.
     HtmlBlock(String),
+    /// Blocks converted from raw HTML (`<p align="center">`, `<div>` around Markdown, …).
+    /// `Alignment::None` only groups blocks that came from one HTML block.
+    Aligned {
+        align: Alignment,
+        blocks: Vec<Block>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +246,33 @@ pub(crate) fn parse_markdown_with_offsets(markdown: &str) -> ParsedDocument {
     }
 }
 
+/// A `<div align="center">` (or similar) on its own, waiting for its close tag so the Markdown
+/// blocks in between can be grouped under it.
+struct OpenHtmlWrapper {
+    tag: String,
+    align: Alignment,
+    first_block: usize,
+    first_range: usize,
+    start: usize,
+}
+
+/// One block for a run of blocks converted from HTML; `None` when there is nothing to show.
+fn group_html_blocks(align: Alignment, mut blocks: Vec<Block>) -> Option<Block> {
+    match align {
+        Alignment::Center | Alignment::Right if !blocks.is_empty() => {
+            Some(Block::Aligned { align, blocks })
+        }
+        _ => match blocks.len() {
+            0 => None,
+            1 => blocks.pop(),
+            _ => Some(Block::Aligned {
+                align: Alignment::None,
+                blocks,
+            }),
+        },
+    }
+}
+
 struct ParserState<'a> {
     markdown: &'a str,
     slug_counts: HashMap<String, usize>,
@@ -256,6 +304,7 @@ impl<'a> ParserState<'a> {
         let mut blocks = Vec::new();
         let mut loose_inlines = InlineBuilder::new(self.markdown);
         let mut loose_range: Option<std::ops::Range<usize>> = None;
+        let mut open_wrappers: Vec<OpenHtmlWrapper> = Vec::new();
 
         let flush_with_range = |inlines: &mut InlineBuilder<'a>,
                                 range: &mut Option<std::ops::Range<usize>>,
@@ -339,9 +388,47 @@ impl<'a> ParserState<'a> {
                 Event::Start(Tag::HtmlBlock) => {
                     flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let html = self.parse_html_block(iter);
-                    blocks.push(Block::HtmlBlock(html));
-                    if let Some(r_vec) = out_ranges.as_deref_mut() {
-                        r_vec.push(range);
+                    match self.convert_html(&html, range.start) {
+                        HtmlBlockForm::OpenWrapper { tag, align } => {
+                            open_wrappers.push(OpenHtmlWrapper {
+                                tag,
+                                align,
+                                first_block: blocks.len(),
+                                first_range: out_ranges.as_deref().map_or(0, Vec::len),
+                                start: range.start,
+                            });
+                        }
+                        HtmlBlockForm::CloseWrapper { tag } => {
+                            if let Some(pos) = open_wrappers.iter().rposition(|w| w.tag == tag) {
+                                let wrapper = open_wrappers.remove(pos);
+                                // Wrappers opened inside it and never closed end here too.
+                                open_wrappers.truncate(pos);
+                                let inner: Vec<Block> = blocks.drain(wrapper.first_block..).collect();
+                                if let Some(r_vec) = out_ranges.as_deref_mut() {
+                                    r_vec.truncate(wrapper.first_range);
+                                }
+                                if let Some(block) = group_html_blocks(wrapper.align, inner) {
+                                    blocks.push(block);
+                                    if let Some(r_vec) = out_ranges.as_deref_mut() {
+                                        r_vec.push(wrapper.start..range.end);
+                                    }
+                                }
+                            }
+                        }
+                        HtmlBlockForm::Blocks(converted) => {
+                            if let Some(block) = group_html_blocks(Alignment::None, converted) {
+                                blocks.push(block);
+                                if let Some(r_vec) = out_ranges.as_deref_mut() {
+                                    r_vec.push(range);
+                                }
+                            }
+                        }
+                        HtmlBlockForm::Raw => {
+                            blocks.push(Block::HtmlBlock(html));
+                            if let Some(r_vec) = out_ranges.as_deref_mut() {
+                                r_vec.push(range);
+                            }
+                        }
                     }
                 }
                 Event::Start(Tag::List(start)) => {
@@ -494,7 +581,14 @@ impl<'a> ParserState<'a> {
                 Event::Start(Tag::HtmlBlock) => {
                     loose_inlines.flush_into_blocks(&mut blocks);
                     let html = self.parse_html_block(iter);
-                    blocks.push(Block::HtmlBlock(html));
+                    match self.convert_html(&html, range.start) {
+                        HtmlBlockForm::Blocks(converted) => {
+                            blocks.extend(group_html_blocks(Alignment::None, converted));
+                        }
+                        // Wrappers around Markdown are only honoured at block level.
+                        HtmlBlockForm::OpenWrapper { .. } | HtmlBlockForm::CloseWrapper { .. } => {}
+                        HtmlBlockForm::Raw => blocks.push(Block::HtmlBlock(html)),
+                    }
                 }
                 Event::Start(Tag::List(start)) => {
                     loose_inlines.flush_into_blocks(&mut blocks);
@@ -570,6 +664,18 @@ impl<'a> ParserState<'a> {
             }
         }
         code
+    }
+
+    /// Converts a raw HTML block, registering a slug for each heading it contains.
+    fn convert_html(&mut self, html: &str, byte_offset: usize) -> HtmlBlockForm {
+        let mut slug_for = |inlines: &[Inline]| {
+            let slug = self.next_slug(slugify_heading(&collect_plain_text(inlines)));
+            self.heading_byte_offsets
+                .entry(slug.clone())
+                .or_insert(byte_offset);
+            slug
+        };
+        convert_html_block(html, &mut slug_for)
     }
 
     fn parse_html_block<'b, I>(&self, iter: &mut I) -> String
@@ -659,7 +765,7 @@ impl<'a> ParserState<'a> {
             }
             self.push_inline_event(event, range, iter, &mut inlines, task_info.as_deref_mut());
         }
-        inlines.finish()
+        fold_inline_html(inlines.finish())
     }
 
     fn push_inline_event<'b, I>(
@@ -829,7 +935,9 @@ impl<'a> InlineBuilder<'a> {
     fn flush_into_blocks(&mut self, blocks: &mut Vec<Block>) {
         self.flush_text();
         if !self.inlines.is_empty() {
-            blocks.push(Block::Paragraph(std::mem::take(&mut self.inlines)));
+            blocks.push(Block::Paragraph(fold_inline_html(std::mem::take(
+                &mut self.inlines,
+            ))));
         }
     }
 
@@ -1106,6 +1214,7 @@ pub(crate) fn collect_plain_text(inlines: &[Inline]) -> String {
                 inlines: children, ..
             } => out.push_str(&collect_plain_text(children)),
             Inline::Image { alt, .. } => out.push_str(alt),
+            Inline::HtmlImage(img) => out.push_str(&img.alt),
             Inline::SoftBreak | Inline::HardBreak => out.push(' '),
             Inline::FootnoteRef(label) => {
                 out.push('[');
@@ -1143,7 +1252,8 @@ pub(crate) fn collect_blocks_plain_text(blocks: &[Block]) -> String {
                 .join("\n"),
             Block::BlockQuote(inner)
             | Block::Callout { blocks: inner, .. }
-            | Block::FootnoteDefinition { blocks: inner, .. } => collect_blocks_plain_text(inner),
+            | Block::FootnoteDefinition { blocks: inner, .. }
+            | Block::Aligned { blocks: inner, .. } => collect_blocks_plain_text(inner),
             Block::CodeBlock { code, .. } => code.trim().to_owned(),
             Block::Table { headers, rows, .. } => {
                 let mut lines = Vec::new();
@@ -1194,7 +1304,9 @@ fn collect_footnote_defs(
                 collect_footnote_defs(inner, top_idx, byte_offsets, out);
             }
         }
-        Block::BlockQuote(inner) | Block::Callout { blocks: inner, .. } => {
+        Block::BlockQuote(inner)
+        | Block::Callout { blocks: inner, .. }
+        | Block::Aligned { blocks: inner, .. } => {
             for b in inner {
                 collect_footnote_defs(b, top_idx, byte_offsets, out);
             }
@@ -1242,7 +1354,9 @@ fn collect_footnote_refs_inner(
                 }
             }
         }
-        Block::BlockQuote(inner) | Block::Callout { blocks: inner, .. } => {
+        Block::BlockQuote(inner)
+        | Block::Callout { blocks: inner, .. }
+        | Block::Aligned { blocks: inner, .. } => {
             for b in inner {
                 collect_footnote_refs_inner(b, top_idx, top_byte_offset, skip_label, out);
             }
@@ -1301,6 +1415,7 @@ fn collect_footnote_refs_inlines(
             | Inline::InlineMath(_)
             | Inline::DisplayMath(_)
             | Inline::Image { .. }
+            | Inline::HtmlImage(_)
             | Inline::SoftBreak
             | Inline::HardBreak
             | Inline::HtmlInline(_) => {}
@@ -1375,7 +1490,8 @@ fn autolink_blocks(blocks: &mut [Block]) {
             }
             Block::BlockQuote(inner)
             | Block::Callout { blocks: inner, .. }
-            | Block::FootnoteDefinition { blocks: inner, .. } => {
+            | Block::FootnoteDefinition { blocks: inner, .. }
+            | Block::Aligned { blocks: inner, .. } => {
                 autolink_blocks(inner);
             }
             Block::Table { headers, rows, .. } => {
@@ -1971,5 +2087,54 @@ Markdown was created in 2004[^1]. See also[^Note] and[^missing].
 
         assert!(lookup_footnote(&parsed.footnote_defs, "missing").is_none());
         assert_eq!(lookup_footnote(&parsed.footnote_ref_blocks, "1"), Some(&(0, 0)));
+    }
+
+    #[test]
+    fn readme_html_header_becomes_aligned_blocks_with_one_range_each() {
+        let md = "<p align=\"center\">\n  <img src=\"assets/icon.svg\" width=\"72\" height=\"72\" alt=\"MyMD logo\">\n</p>\n\n<h1 align=\"center\">MyMD</h1>\n\n<!-- hidden -->\n\n## Highlights\n";
+        let parsed = parse_markdown_with_offsets(md);
+        assert_eq!(parsed.blocks.len(), 3, "{:#?}", parsed.blocks);
+        assert_eq!(parsed.block_ranges.len(), parsed.blocks.len());
+        assert!(matches!(
+            &parsed.blocks[0],
+            Block::Aligned { align: Alignment::Center, blocks }
+                if matches!(blocks.as_slice(), [Block::Paragraph(i)] if matches!(i.as_slice(), [Inline::HtmlImage(img)] if img.width == Some(72)))
+        ));
+        assert!(matches!(
+            &parsed.blocks[1],
+            Block::Aligned { blocks, .. }
+                if matches!(blocks.as_slice(), [Block::Heading { level: 1, slug, .. }] if slug == "mymd")
+        ));
+        assert_eq!(parsed.heading_byte_offsets.get("mymd"), Some(&md.find("<h1").unwrap()));
+        assert!(matches!(&parsed.blocks[2], Block::Heading { level: 2, .. }));
+    }
+
+    #[test]
+    fn div_wrapper_around_markdown_groups_the_blocks_between() {
+        let md = "Intro\n\n<div align=\"center\">\n\n![logo](logo.png)\n\n**Bold** text\n\n</div>\n\nAfter\n";
+        let parsed = parse_markdown_with_offsets(md);
+        assert_eq!(parsed.blocks.len(), 3, "{:#?}", parsed.blocks);
+        assert_eq!(parsed.block_ranges.len(), 3);
+        let Block::Aligned { align, blocks } = &parsed.blocks[1] else {
+            panic!("expected aligned wrapper: {:#?}", parsed.blocks[1]);
+        };
+        assert_eq!(*align, Alignment::Center);
+        assert_eq!(blocks.len(), 2);
+        let start = md.find("<div").unwrap();
+        let end = md.find("</div>").unwrap() + "</div>".len();
+        assert!(parsed.block_ranges[1].start == start && parsed.block_ranges[1].end >= end);
+        assert!(matches!(&parsed.blocks[2], Block::Paragraph(_)));
+    }
+
+    #[test]
+    fn inline_html_in_a_paragraph_folds_into_formatting() {
+        let blocks = parse_markdown("Press <kbd>Ctrl</kbd> + <b>K</b> <img src=\"k.png\" width=\"12\">\n");
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(inlines.iter().any(|i| matches!(i, Inline::Code(c) if c == "Ctrl")));
+        assert!(inlines.iter().any(|i| matches!(i, Inline::Strong(_))));
+        assert!(inlines.iter().any(|i| matches!(i, Inline::HtmlImage(img) if img.width == Some(12))));
+        assert!(!inlines.iter().any(|i| matches!(i, Inline::HtmlInline(_))));
     }
 }

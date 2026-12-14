@@ -5,6 +5,7 @@ pub mod mermaid_templates;
 pub mod pdf;
 pub mod renderer;
 pub(crate) mod code_lexer;
+pub(crate) mod html;
 pub mod syntax;
 
 use std::collections::HashMap;
@@ -79,6 +80,7 @@ pub struct PreviewMenuContext {
     pub view_mode: ViewMode,
     pub show_outline: bool,
     pub scroll_sync: bool,
+    pub load_remote_images: bool,
 }
 
 #[derive(Debug, Default)]
@@ -109,6 +111,7 @@ pub struct PreviewCache {
     preview_bold_font_family: FontFamily,
     preview_inline_code_scale: f32,
     font_generation: u64,
+    load_remote_images: bool,
 }
 
 impl PreviewCache {
@@ -116,6 +119,14 @@ impl PreviewCache {
         Self {
             preview_inline_code_scale: crate::fonts::DEFAULT_INLINE_CODE_SCALE,
             ..Self::default()
+        }
+    }
+
+    /// Turns fetching of `http(s)` images on or off; changing it re-measures the layout.
+    pub fn set_load_remote_images(&mut self, enabled: bool) {
+        if self.load_remote_images != enabled {
+            self.load_remote_images = enabled;
+            self.layout_key = None;
         }
     }
 
@@ -319,6 +330,7 @@ impl PreviewCache {
             active_block_byte_offset: None,
             hovered_target: &mut hovered_target,
             diff: diff.filter(|d| !d.is_empty()),
+            load_remote_images: self.load_remote_images,
         };
 
         render_blocks(ui, &self.blocks, &mut ctx);
@@ -542,6 +554,21 @@ impl PreviewCache {
             };
             if ui.button(sync_label).clicked() {
                 actions.push(PreviewAction::ToggleScrollSync);
+                ui.close();
+            }
+
+            let remote_text = i18n.t("preview.load_remote_images");
+            let remote_label = if menu_ctx.load_remote_images {
+                format!("✓ {remote_text}")
+            } else {
+                format!("   {remote_text}")
+            };
+            if ui
+                .button(remote_label)
+                .on_hover_text(i18n.t("preview.load_remote_images_hint"))
+                .clicked()
+            {
+                actions.push(PreviewAction::ToggleRemoteImages);
                 ui.close();
             }
         });

@@ -15,8 +15,8 @@ use crate::editor::diff::{
 use crate::i18n::I18n;
 use crate::model::{path_to_file_uri, FileType, PreviewAction, ThemeMode, ThemePalette, ZoomState};
 use crate::preview::ast::{
-    Alignment, Block, CalloutKind, FootnoteDef, Inline, ListItem, collect_blocks_plain_text,
-    lookup_footnote,
+    Alignment, Block, CalloutKind, FootnoteDef, HtmlImage, Inline, ListItem,
+    collect_blocks_plain_text, lookup_footnote,
 };
 use crate::preview::math::{
     is_math_lang, measure_inline_math_width, render_display_math_block, render_inline_math,
@@ -48,6 +48,7 @@ fn has_interactive_inlines(inlines: &[Inline]) -> bool {
     inlines.iter().any(|inline| match inline {
         Inline::Link { .. }
         | Inline::Image { .. }
+        | Inline::HtmlImage(_)
         | Inline::InlineMath(_)
         | Inline::DisplayMath(_)
         | Inline::FootnoteRef(_) => true,
@@ -288,6 +289,8 @@ pub(crate) struct RenderContext<'a> {
     pub active_block_byte_offset: Option<usize>,
     pub hovered_target: &'a mut PreviewContextTarget,
     pub diff: Option<&'a SourceDiffIndex>,
+    /// Whether `http(s)` images are fetched; when off they show as a placeholder.
+    pub load_remote_images: bool,
 }
 
 fn paint_preview_deletion_line(
@@ -553,9 +556,16 @@ fn render_block(
         }
         Block::Paragraph(inlines) => {
             // If a paragraph is solely a standalone image or display math block, render it directly cleanly.
-            if let [Inline::Image { url, alt, title }] = inlines.as_slice() {
-                render_image(ui, url, alt, title, ctx);
-                return;
+            match inlines.as_slice() {
+                [Inline::Image { url, alt, title }] => {
+                    render_image(ui, &ImageRun::markdown(url, alt, title), None, ctx);
+                    return;
+                }
+                [Inline::HtmlImage(img)] => {
+                    render_image(ui, &ImageRun::html(img), None, ctx);
+                    return;
+                }
+                _ => {}
             }
             if let [Inline::DisplayMath(latex)] = inlines.as_slice() {
                 render_display_math(ui, block_idx, latex, ctx);
@@ -679,6 +689,22 @@ fn render_block(
                         render_block(ui, inner, sub_id, ctx, depth + 1);
                     }
                 });
+            });
+        }
+        Block::Aligned { align, blocks } => {
+            let cross = match align {
+                Alignment::Center => Align::Center,
+                Alignment::Right => Align::Max,
+                Alignment::None | Alignment::Left => Align::Min,
+            };
+            ui.with_layout(egui::Layout::top_down(cross), |ui| {
+                for (i, inner) in blocks.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(ctx.zoom.scaled(8.0).round());
+                    }
+                    let sub_id = hash_value(&(0x414c_u64, block_idx, depth, i)) as usize;
+                    render_block(ui, inner, sub_id, ctx, depth + 1);
+                }
             });
         }
         Block::HtmlBlock(html) => {
@@ -1593,42 +1619,170 @@ fn render_table_row(
     row_bottom
 }
 
-fn render_image(
-    ui: &mut egui::Ui,
-    url: &str,
-    alt: &str,
-    title: &str,
-    ctx: &mut RenderContext<'_>,
-) {
-    let uri = resolve_image_uri(url, ctx.base_dir);
-    let max_w = ui.available_width().min(ctx.zoom.scaled(760.0)).max(40.0);
-    let mut img = egui::Image::new(uri)
-        .fit_to_original_size(ctx.zoom.factor)
-        .max_width(max_w)
-        .corner_radius(CornerRadius::same(ctx.zoom.scaled(4.0).round() as u8));
-    if !alt.is_empty() {
-        img = img.alt_text(alt);
-    }
-    let resp = ui.add(img);
-    if ui.rect_contains_pointer(resp.rect) {
-        *ctx.hovered_target = PreviewContextTarget::Image {
+/// An image to draw: a Markdown image (captioned with its alt text) or an HTML `<img>`
+/// (optionally sized, never captioned).
+#[derive(Debug, Clone)]
+struct ImageRun {
+    url: String,
+    alt: String,
+    title: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    caption: bool,
+}
+
+impl ImageRun {
+    fn markdown(url: &str, alt: &str, title: &str) -> Self {
+        Self {
             url: url.to_owned(),
             alt: alt.to_owned(),
-            block_byte_offset: ctx.active_block_byte_offset,
-        };
+            title: title.to_owned(),
+            width: None,
+            height: None,
+            caption: true,
+        }
     }
-    if !title.is_empty() {
-        resp.on_hover_text(title);
-    } else if !alt.is_empty() {
-        resp.on_hover_text(alt);
+
+    fn html(img: &HtmlImage) -> Self {
+        Self {
+            url: img.url.clone(),
+            alt: img.alt.clone(),
+            title: img.title.clone(),
+            width: img.width,
+            height: img.height,
+            caption: false,
+        }
     }
-    if !alt.is_empty() {
+}
+
+fn render_image(
+    ui: &mut egui::Ui,
+    image: &ImageRun,
+    link_url: Option<&str>,
+    ctx: &mut RenderContext<'_>,
+) {
+    let uri = resolve_image_uri(&image.url, ctx.base_dir);
+    if crate::remote_images::is_remote_uri(&uri) && !ctx.load_remote_images {
+        render_remote_image_placeholder(ui, image, link_url, ctx);
+        return;
+    }
+
+    let max_w = ui.available_width().min(ctx.zoom.scaled(760.0)).max(40.0);
+    let mut img = egui::Image::new(uri)
+        .corner_radius(CornerRadius::same(ctx.zoom.scaled(4.0).round() as u8));
+    img = if image.width.is_none() && image.height.is_none() {
+        img.fit_to_original_size(ctx.zoom.factor)
+    } else {
+        // `inf` on an axis lets the other one set the size, keeping the aspect ratio.
+        let points = |px: Option<u32>| px.map_or(f32::INFINITY, |px| ctx.zoom.scaled(px as f32));
+        img.fit_to_exact_size(Vec2::new(points(image.width), points(image.height)))
+    }
+    .max_width(max_w);
+    if !image.alt.is_empty() {
+        img = img.alt_text(&image.alt);
+    }
+    if link_url.is_some() {
+        img = img.sense(Sense::click());
+    }
+    let resp = ui.add(img);
+    finish_image_response(ui, resp, image, link_url, ctx);
+
+    if image.caption && !image.alt.is_empty() {
         ui.label(
-            egui::RichText::new(alt)
+            egui::RichText::new(&image.alt)
                 .size(scaled_font(ctx.zoom, 12.0))
                 .italics()
                 .color(ctx.palette.ui.text_muted.to_color32()),
         );
+    }
+}
+
+/// Hover target, tooltip and link click shared by loaded images and their placeholders.
+fn finish_image_response(
+    ui: &egui::Ui,
+    resp: egui::Response,
+    image: &ImageRun,
+    link_url: Option<&str>,
+    ctx: &mut RenderContext<'_>,
+) {
+    if ui.rect_contains_pointer(resp.rect) {
+        *ctx.hovered_target = PreviewContextTarget::Image {
+            url: image.url.clone(),
+            alt: image.alt.clone(),
+            block_byte_offset: ctx.active_block_byte_offset,
+        };
+    }
+    if link_url.is_some() && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let hover = [image.title.as_str(), image.alt.as_str(), link_url.unwrap_or("")]
+        .into_iter()
+        .find(|s| !s.is_empty());
+    let resp = match hover {
+        Some(text) => resp.on_hover_text(text),
+        None => resp,
+    };
+    if let Some(url) = link_url
+        && resp.clicked()
+    {
+        emit_link_action(url, ctx);
+    }
+}
+
+/// A remote image while remote loading is off: a small framed chip with the alt text.
+fn render_remote_image_placeholder(
+    ui: &mut egui::Ui,
+    image: &ImageRun,
+    link_url: Option<&str>,
+    ctx: &mut RenderContext<'_>,
+) {
+    let label = if image.alt.is_empty() {
+        ctx.i18n.t("preview.remote_image").to_owned()
+    } else {
+        image.alt.clone()
+    };
+    let muted = ctx.palette.ui.text_muted.to_color32();
+    let resp = egui::Frame::NONE
+        .stroke(Stroke::new(1.0, ctx.palette.preview.code_block_border.to_color32()))
+        .corner_radius(CornerRadius::same(ctx.zoom.scaled(3.0).round() as u8))
+        .inner_margin(Margin::symmetric(
+            ctx.zoom.scaled(5.0).round() as i8,
+            ctx.zoom.scaled(1.0).round() as i8,
+        ))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .size(scaled_font(ctx.zoom, 12.0))
+                    .color(muted),
+            );
+        })
+        .response;
+    let sense = if link_url.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let resp = ui.interact(resp.rect, resp.id.with("remote_image"), sense);
+    if ui.rect_contains_pointer(resp.rect) {
+        *ctx.hovered_target = PreviewContextTarget::Image {
+            url: image.url.clone(),
+            alt: image.alt.clone(),
+            block_byte_offset: ctx.active_block_byte_offset,
+        };
+    }
+    if link_url.is_some() && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let blocked = ctx.i18n.t("preview.remote_image_blocked");
+    let tip = match link_url {
+        Some(url) => format!("{blocked}\n{url}"),
+        None => blocked.to_owned(),
+    };
+    let resp = resp.on_hover_text(tip);
+    if let Some(url) = link_url
+        && resp.clicked()
+    {
+        emit_link_action(url, ctx);
     }
 }
 
@@ -1662,7 +1816,7 @@ struct InlineRun {
     link_url: Option<String>,
     link_title: String,
     hard_break: bool,
-    image: Option<(String, String, String)>,
+    image: Option<ImageRun>,
     math: Option<(String, bool)>,
     footnote_ref: Option<String>,
 }
@@ -1760,11 +1914,57 @@ fn render_inline_line_wrapped(
         return;
     }
 
+    // `horizontal_wrapped` always starts rows at the left edge. Inside centered or right-aligned
+    // HTML, indent the row by the slack measured on the previous frame. A row that wraps fills
+    // the width, so it gets no indent.
+    let halign = ui.layout().horizontal_placement();
+    let measure_id = (halign != Align::Min)
+        .then(|| ui.scope_id().with(("mymd_aligned_line", line_fingerprint(runs))));
+    let avail_w = ui.available_width();
+    let lead = measure_id
+        .and_then(|id| ui.ctx().data(|d| d.get_temp::<f32>(id)))
+        .map_or(0.0, |content_w| {
+            let slack = (avail_w - content_w).max(0.0);
+            if halign == Align::Center {
+                (slack * 0.5).floor()
+            } else {
+                slack.floor()
+            }
+        });
+
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(0.0, ctx.zoom.scaled(3.0));
+        if lead > 0.0 {
+            ui.add_space(lead);
+        }
+        render_inline_runs(ui, runs, ctx);
+        if let Some(id) = measure_id {
+            let content_w = ui.min_rect().width() - lead;
+            let prev = ui.ctx().data(|d| d.get_temp::<f32>(id));
+            if prev.is_none_or(|p| (p - content_w).abs() > 0.5) {
+                ui.ctx().data_mut(|d| d.insert_temp(id, content_w));
+                ui.ctx().request_repaint();
+            }
+        }
+    });
+}
+
+fn line_fingerprint(runs: &[InlineRun]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for run in runs {
+        run.text.hash(&mut hasher);
+        if let Some(image) = &run.image {
+            image.url.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn render_inline_runs(ui: &mut egui::Ui, runs: &[InlineRun], ctx: &mut RenderContext<'_>) {
+    {
         for run in runs {
-            if let Some((url, alt, title)) = &run.image {
-                render_image(ui, url, alt, title, ctx);
+            if let Some(image) = &run.image {
+                render_image(ui, image, run.link_url.as_deref(), ctx);
                 continue;
             }
             if let Some((latex, is_display)) = &run.math {
@@ -1811,7 +2011,7 @@ fn render_inline_line_wrapped(
                 }
             }
         }
-    });
+    }
 }
 
 fn render_footnote_ref(
@@ -1978,8 +2178,12 @@ fn append_tooltip_inlines(
             }
             continue;
         }
-        if let Some((_, alt, _)) = &run.image {
-            let label = if alt.is_empty() { "[image]" } else { alt.as_str() };
+        if let Some(image) = &run.image {
+            let label = if image.alt.is_empty() {
+                "[image]"
+            } else {
+                image.alt.as_str()
+            };
             let slice = take_chars_budget(label, budget, truncated);
             if !slice.is_empty() {
                 let mut img_style = run.style;
@@ -2068,6 +2272,11 @@ fn render_tooltip_blocks(
                         );
                     }
                 }
+            }
+            Block::Aligned { blocks: inner, .. } => {
+                render_tooltip_blocks(
+                    ui, inner, body_style, max_w, palette, zoom, budget, truncated,
+                );
             }
             Block::BlockQuote(inner) | Block::Callout { blocks: inner, .. } => {
                 let mut quote_style = body_style;
@@ -2304,10 +2513,22 @@ fn flatten_inlines(
                 out.push(InlineRun {
                     text: String::new(),
                     style,
-                    link_url: None,
-                    link_title: String::new(),
+                    link_url: link_url.map(str::to_owned),
+                    link_title: link_title.to_owned(),
                     hard_break: false,
-                    image: Some((url.clone(), alt.clone(), title.clone())),
+                    image: Some(ImageRun::markdown(url, alt, title)),
+                    math: None,
+                    footnote_ref: None,
+                });
+            }
+            Inline::HtmlImage(img) => {
+                out.push(InlineRun {
+                    text: String::new(),
+                    style,
+                    link_url: link_url.map(str::to_owned),
+                    link_title: link_title.to_owned(),
+                    hard_break: false,
+                    image: Some(ImageRun::html(img)),
                     math: None,
                     footnote_ref: None,
                 });
@@ -3009,6 +3230,7 @@ Markdown was created in 2004[^1].
                     active_block_byte_offset: None,
                     hovered_target: &mut hovered_target,
                     diff: None,
+                    load_remote_images: false,
                 };
                 render_blocks(ui, &blocks, &mut rctx);
             });

@@ -9,7 +9,9 @@ use image::ColorType;
 use resvg::{tiny_skia, usvg};
 
 use crate::model::{CsvDelimiter, FileType, MermaidStyleConfig, ThemeMode, ThemePalette};
-use crate::preview::ast::{Alignment, Block, CalloutKind, Inline, ListItem, parse_markdown};
+use crate::preview::ast::{
+    Alignment, Block, CalloutKind, HtmlImage, Inline, ListItem, parse_markdown,
+};
 use crate::preview::math::{
     AccentKind, DelimKind, LimitsMode, MathAtomKind, MathFontStyle, MathNode, MatrixAlign,
     is_math_lang, parse_math, transform_styled_text,
@@ -148,6 +150,8 @@ struct PdfLayouter<'a> {
     page_w: f32,
     page_h: f32,
     cursor_y: f32,
+    /// Text alignment for headings and paragraphs, set inside `Block::Aligned`.
+    block_align: Alignment,
 }
 
 impl<'a> PdfLayouter<'a> {
@@ -160,6 +164,7 @@ impl<'a> PdfLayouter<'a> {
             page_w,
             page_h,
             cursor_y: MARGIN_TOP,
+            block_align: Alignment::Left,
         };
         layouter.start_new_page();
         layouter
@@ -436,7 +441,7 @@ impl<'a> PdfLayouter<'a> {
                     bold: true,
                     ..PdfInlineStyle::default()
                 };
-                self.render_inlines(inlines, style, left, width, Alignment::Left);
+                self.render_inlines(inlines, style, left, width, self.block_align);
 
                 if *level <= 2 {
                     self.cursor_y += 3.0;
@@ -455,12 +460,24 @@ impl<'a> PdfLayouter<'a> {
                     self.render_image(url, alt, left, width);
                     return;
                 }
+                if let [Inline::HtmlImage(img)] = inlines.as_slice() {
+                    self.render_html_image(img, left, width);
+                    return;
+                }
                 if let [Inline::DisplayMath(latex)] = inlines.as_slice() {
                     self.render_display_math(latex, left, width);
                     return;
                 }
                 let style = self.body_style();
-                self.render_inlines(inlines, style, left, width, Alignment::Left);
+                self.render_inlines(inlines, style, left, width, self.block_align);
+            }
+            Block::Aligned { align, blocks } => {
+                let outer = self.block_align;
+                if matches!(align, Alignment::Center | Alignment::Right) {
+                    self.block_align = *align;
+                }
+                self.render_blocks(blocks, left, width, depth);
+                self.block_align = outer;
             }
             Block::List { start, items } => {
                 self.render_list(*start, items, left, width, depth);
@@ -958,6 +975,59 @@ impl<'a> PdfLayouter<'a> {
             self.push_svg(&frag);
         }
         self.cursor_y = y + draw_h + caption_h;
+    }
+
+    /// An HTML `<img>`: drawn at its `width`/`height` (CSS px, 0.75 pt each) when given,
+    /// placed by the current block alignment, and never captioned.
+    fn render_html_image(&mut self, img: &HtmlImage, left: f32, width: f32) {
+        let Some((source, nat_w, nat_h)) =
+            load_image_overlay(&img.url, self.req.base_dir.as_deref())
+        else {
+            let label = if img.alt.is_empty() { &img.url } else { &img.alt };
+            let style = PdfInlineStyle {
+                font_size: 9.8,
+                color: self.req.palette.ui.text_muted.to_color32(),
+                italic: true,
+                ..PdfInlineStyle::default()
+            };
+            self.render_inlines(
+                &[Inline::Text(format!("[Image: {label}]"))],
+                style,
+                left,
+                width,
+                self.block_align,
+            );
+            return;
+        };
+
+        let (nat_w, nat_h) = (nat_w.max(1.0), nat_h.max(1.0));
+        const PT_PER_PX: f32 = 0.75;
+        let (mut draw_w, mut draw_h) = match (img.width, img.height) {
+            (Some(w), Some(h)) => (w as f32 * PT_PER_PX, h as f32 * PT_PER_PX),
+            (Some(w), None) => {
+                let w = w as f32 * PT_PER_PX;
+                (w, w * nat_h / nat_w)
+            }
+            (None, Some(h)) => {
+                let h = h as f32 * PT_PER_PX;
+                (h * nat_w / nat_h, h)
+            }
+            (None, None) => (nat_w * PT_PER_PX, nat_h * PT_PER_PX),
+        };
+        let max_h = 420.0_f32.min(self.content_bottom() - MARGIN_TOP - 24.0);
+        let fit = (width / draw_w).min(max_h / draw_h).min(1.0);
+        draw_w = (draw_w * fit).max(4.0);
+        draw_h = (draw_h * fit).max(4.0);
+
+        self.ensure_space(draw_h + 4.0);
+        let y = self.cursor_y;
+        let x = match self.block_align {
+            Alignment::Center => left + ((width - draw_w) * 0.5).max(0.0),
+            Alignment::Right => left + (width - draw_w).max(0.0),
+            Alignment::None | Alignment::Left => left,
+        };
+        self.push_overlay(x, y, draw_w, draw_h, source);
+        self.cursor_y = y + draw_h;
     }
 
     fn render_table(
@@ -1520,6 +1590,10 @@ impl<'a> PdfLayouter<'a> {
                 }
                 Inline::Image { alt, url, .. } => {
                     let label = if alt.is_empty() { url } else { alt };
+                    push_tokenized_words(&format!("[{label}]"), style, link_url, out);
+                }
+                Inline::HtmlImage(img) => {
+                    let label = if img.alt.is_empty() { &img.url } else { &img.alt };
                     push_tokenized_words(&format!("[{label}]"), style, link_url, out);
                 }
                 Inline::SoftBreak => {

@@ -3105,6 +3105,9 @@ impl MyMdApp {
                 PreviewAction::ToggleScrollSync => {
                     self.config.scroll_sync = !self.config.scroll_sync;
                 }
+                PreviewAction::ToggleRemoteImages => {
+                    self.config.load_remote_images = !self.config.load_remote_images;
+                }
                 PreviewAction::ExportPdf => {
                     self.export_preview_pdf_dialog(ctx);
                 }
@@ -3365,6 +3368,7 @@ impl MyMdApp {
 
         if !self.image_loaders_installed {
             egui_extras::install_image_loaders(ui.ctx());
+            crate::remote_images::install(ui.ctx());
             self.image_loaders_installed = true;
         }
 
@@ -3372,6 +3376,7 @@ impl MyMdApp {
             view_mode: self.config.view_mode,
             show_outline: self.config.show_outline,
             scroll_sync: self.config.scroll_sync,
+            load_remote_images: self.config.load_remote_images,
         };
         let palette = &self.active_palette;
         let i18n = &self.i18n;
@@ -3402,6 +3407,7 @@ impl MyMdApp {
                 Frame::new()
                     .inner_margin(Margin::symmetric(24, 18))
                     .show(ui, |ui| {
+                        caches.preview.set_load_remote_images(menu_ctx.load_remote_images);
                         caches.preview.render(
                             ui,
                             &doc.content,

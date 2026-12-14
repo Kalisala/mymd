@@ -963,6 +963,9 @@ pub struct AppConfig {
     pub side_panel_tab: SidePanelTab,
     pub show_line_numbers: bool,
     pub auto_close_brackets: bool,
+    /// Fetch `http(s)` images in the preview (through the system `curl`). Off by default so
+    /// opening a file never makes network requests.
+    pub load_remote_images: bool,
     pub split_ratio: f32,
     pub recent_files: Vec<PathBuf>,
     pub mermaid_style: MermaidStyleConfig,
@@ -988,6 +991,7 @@ impl Default for AppConfig {
             side_panel_tab: SidePanelTab::Files,
             show_line_numbers: true,
             auto_close_brackets: true,
+            load_remote_images: false,
             split_ratio: 0.5,
             recent_files: Vec::new(),
             mermaid_style: MermaidStyleConfig::default(),
@@ -1121,6 +1125,7 @@ pub enum PreviewAction {
     SetViewMode(ViewMode),
     ToggleOutline,
     ToggleScrollSync,
+    ToggleRemoteImages,
     ExportPdf,
     ZoomIn,
     ZoomOut,

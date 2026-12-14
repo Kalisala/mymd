@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.8.1-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.8.2-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
@@ -22,6 +22,7 @@
 - **Multi-File Tabs, Hot Exit & Single-Instance Window**: Open multiple files in a reorderable tab strip with path deduplication, automatic parent-folder title disambiguation, middle-click/context-menu tab actions, and an overflow tab switcher. **Hot Exit** automatically backs up unsaved edits and untitled tabs (`session.json` + atomic `backups/*.bak`) with zero exit prompts and lazy restore on relaunch (plus external-edit conflict detection). Double-clicking files in Explorer or opening hits from MyMagni forwards them directly into the running window via named-pipe IPC (`--new-window` to opt out). Background tabs evict heavy layout/preview caches and share a 64 MB undo budget, with a confirmation guard for files over 10 MB.
 - **Flexible Layouts**: Switch seamlessly between **Editor**, **Split**, and **Preview** modes with synchronized scrolling and a resizable split pane.
 - **Rich Markdown Rendering**: Headings, collapsible **Outline** panel, interactive task-list checkboxes (clicking in Preview toggles `- [ ]` / `- [x]` directly in source), GitHub-style callouts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), interlaced tables, local & remote images, and syntax-highlighted fenced code blocks.
+- **Inline HTML**: The README-style HTML subset renders in Preview and PDF export: `<p>`/`<div>`/`<center>` and `<h1>`–`<h6>` with `align`, sized `<img>`, links, `<br>`, `<hr>`, and text tags such as `<b>`, `<code>` and `<kbd>` (also inside Markdown paragraphs). Unsupported tags still show as source. **Remote images** (e.g. shields.io badges) load through the system `curl` once **Load Remote Images** is turned on in the Preview context menu; it is off by default, so opening a file makes no network requests.
 - **Footnotes**: Clickable superscript footnote references with rich hover tooltip previews, jump-to-definition, and jump-back navigation.
 - **Pure-Rust LaTeX Math**: Inline (`$...$`) and display (`$$...$$`) math rendering without external runtimes or WebViews.
 - **Pure-Rust Export to PDF**: Direct PDF generation with vector text, repeating multi-page table headers, math, footnotes, and composited Mermaid diagrams and images.
