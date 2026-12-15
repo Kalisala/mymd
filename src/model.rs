@@ -962,6 +962,8 @@ pub struct AppConfig {
     #[serde(deserialize_with = "lenient_side_panel_tab")]
     pub side_panel_tab: SidePanelTab,
     pub show_line_numbers: bool,
+    /// Soft-wrap long lines in the editor. Off: lines run on and the editor scrolls sideways.
+    pub word_wrap: bool,
     pub auto_close_brackets: bool,
     /// Fetch `http(s)` images in the preview (through the system `curl`). Off by default so
     /// opening a file never makes network requests.
@@ -990,6 +992,7 @@ impl Default for AppConfig {
             show_outline: false,
             side_panel_tab: SidePanelTab::Files,
             show_line_numbers: true,
+            word_wrap: true,
             auto_close_brackets: true,
             load_remote_images: false,
             split_ratio: 0.5,

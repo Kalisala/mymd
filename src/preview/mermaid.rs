@@ -1314,12 +1314,11 @@ pub(crate) fn render_mermaid_block(
                         }
 
                         let plus_btn = ui.add(
-                            Button::new(
-                                RichText::new("+")
-                                    .size(btn_font)
-                                    .strong()
-                                    .color(ctx.palette.ui.text_primary.to_color32()),
-                            )
+                            Button::new(crate::ui_icons::atom(
+                                crate::ui_icons::UiIcon::Plus,
+                                btn_font.clamp(11.0, 15.0),
+                                ctx.palette.ui.text_primary.to_color32(),
+                            ))
                             .fill(ctx.palette.ui.bg_elevated.to_color32())
                             .stroke(Stroke::new(1.0, border)),
                         );
@@ -1335,12 +1334,11 @@ pub(crate) fn render_mermaid_block(
                         );
 
                         let minus_btn = ui.add(
-                            Button::new(
-                                RichText::new("−")
-                                    .size(btn_font)
-                                    .strong()
-                                    .color(ctx.palette.ui.text_primary.to_color32()),
-                            )
+                            Button::new(crate::ui_icons::atom(
+                                crate::ui_icons::UiIcon::Minus,
+                                btn_font.clamp(11.0, 15.0),
+                                ctx.palette.ui.text_primary.to_color32(),
+                            ))
                             .fill(ctx.palette.ui.bg_elevated.to_color32())
                             .stroke(Stroke::new(1.0, border)),
                         );
@@ -2509,7 +2507,14 @@ impl StandaloneMermaidPreview {
                     self.canvas.fit_to_rect(canvas_rect, nat_size, zoom.factor);
                 }
 
-                if ui.button(RichText::new("+").size(fs).strong()).clicked() {
+                if ui
+                    .button(crate::ui_icons::atom(
+                        crate::ui_icons::UiIcon::Plus,
+                        fs.clamp(11.0, 14.0),
+                        palette.ui.text_primary.to_color32(),
+                    ))
+                    .clicked()
+                {
                     self.canvas.canvas_zoom =
                         (self.canvas.canvas_zoom * 1.2).clamp(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
                 }
@@ -2527,7 +2532,14 @@ impl StandaloneMermaidPreview {
                     self.canvas.pan = Vec2::ZERO;
                 }
 
-                if ui.button(RichText::new("−").size(fs).strong()).clicked() {
+                if ui
+                    .button(crate::ui_icons::atom(
+                        crate::ui_icons::UiIcon::Minus,
+                        fs.clamp(11.0, 14.0),
+                        palette.ui.text_primary.to_color32(),
+                    ))
+                    .clicked()
+                {
                     self.canvas.canvas_zoom =
                         (self.canvas.canvas_zoom / 1.2).clamp(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
                 }
@@ -3021,7 +3033,14 @@ impl ExpandedMermaidModal {
                         if ui.button(i18n.t("diagram.btn_fit")).clicked() {
                             self.canvas.fit_to_rect(canvas_rect, nat_size, 1.0);
                         }
-                        if ui.button("+").clicked() {
+                        if ui
+                            .button(crate::ui_icons::atom(
+                                crate::ui_icons::UiIcon::Plus,
+                                12.5,
+                                palette.ui.text_primary.to_color32(),
+                            ))
+                            .clicked()
+                        {
                             self.canvas.canvas_zoom = (self.canvas.canvas_zoom * 1.2)
                                 .clamp(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
                         }
@@ -3035,7 +3054,14 @@ impl ExpandedMermaidModal {
                             self.canvas.canvas_zoom = 1.0;
                             self.canvas.pan = Vec2::ZERO;
                         }
-                        if ui.button("−").clicked() {
+                        if ui
+                            .button(crate::ui_icons::atom(
+                                crate::ui_icons::UiIcon::Minus,
+                                12.5,
+                                palette.ui.text_primary.to_color32(),
+                            ))
+                            .clicked()
+                        {
                             self.canvas.canvas_zoom = (self.canvas.canvas_zoom / 1.2)
                                 .clamp(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
                         }

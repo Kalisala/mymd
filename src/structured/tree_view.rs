@@ -339,11 +339,11 @@ impl TreeViewState {
                 if !self.search_query.is_empty() {
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new("×")
-                                    .size(font_sz)
-                                    .color(palette.ui.text_primary.to_color32()),
-                            )
+                            egui::Button::new(crate::ui_icons::atom(
+                                crate::ui_icons::UiIcon::Close,
+                                font_sz.clamp(11.0, 14.0),
+                                palette.ui.text_primary.to_color32(),
+                            ))
                             .fill(palette.ui.bg_elevated.to_color32())
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(CornerRadius::same(4)),

@@ -23,4 +23,5 @@ pub mod tab_bar;
 pub mod text_encoding;
 pub mod theme;
 pub mod toolbar;
+pub mod ui_icons;
 pub mod updater;

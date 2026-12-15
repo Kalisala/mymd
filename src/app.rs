@@ -1592,6 +1592,11 @@ impl MyMdApp {
             self.export_preview_pdf_dialog(ctx);
         }
 
+        // Alt+Z toggles word wrap, as in VS Code.
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::Z))) {
+            self.config.word_wrap = !self.config.word_wrap;
+        }
+
         // Content zoom keyboard shortcuts (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0)
         let zoom_reset = ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0))
@@ -2406,6 +2411,9 @@ impl MyMdApp {
                 }
                 ToolbarAction::ToggleLineNumbers => {
                     self.config.show_line_numbers = !self.config.show_line_numbers;
+                }
+                ToolbarAction::ToggleWordWrap => {
+                    self.config.word_wrap = !self.config.word_wrap;
                 }
                 ToolbarAction::SelectEditorFont(font) => {
                     // Enforce strictly equal-width fonts for the edit area.
@@ -3600,7 +3608,7 @@ impl eframe::App for MyMdApp {
             .frame(
                 Frame::new()
                     .fill(self.active_palette.ui.bg_toolbar.to_color32())
-                    .inner_margin(Margin::symmetric(12, 7)),
+                    .inner_margin(Margin::ZERO),
             )
             .show_separator_line(true)
             .show(ui, |ui| {
@@ -3919,6 +3927,7 @@ impl eframe::App for MyMdApp {
                             _ => unreachable!(),
                         };
                         let base_dir = doc.path.as_deref().and_then(Path::parent);
+                        tab.editor.set_word_wrap(self.config.word_wrap);
                         let ed_out = tab.editor.show_for_file_type(
                             ui,
                             &mut doc.content,
@@ -3985,6 +3994,7 @@ impl eframe::App for MyMdApp {
                                 _ => unreachable!(),
                             };
                             let base_dir = doc.path.as_deref().and_then(Path::parent);
+                            tab.editor.set_word_wrap(self.config.word_wrap);
                             let out = ui
                                 .scope_builder(
                                     UiBuilder::new()

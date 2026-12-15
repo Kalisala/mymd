@@ -3,14 +3,14 @@
 use std::path::PathBuf;
 
 use egui::{
-    Align, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, Order,
-    PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, pos2,
-    vec2,
+    Align, Button, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Order, PointerButton,
+    Rect, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2,
 };
 
 use crate::i18n::I18n;
 use crate::model::ThemePalette;
 use crate::tab::{Tab, disambiguated_titles};
+use crate::ui_icons::{self, UiIcon};
 
 const TAB_BAR_HEIGHT: f32 = 32.0;
 const TAB_MIN_WIDTH: f32 = 92.0;
@@ -230,7 +230,7 @@ pub fn render_tab_bar(
                                     } else {
                                         text_muted
                                     };
-                                    paint_close_x(ui.painter(), close_rect.center(), 3.8, c);
+                                    ui_icons::paint(ui, UiIcon::Close, close_rect.center(), 10.5, c);
                                 }
 
                                 // Cursor & Tooltip
@@ -341,11 +341,7 @@ pub fn render_tab_bar(
             ui.add_space(4.0);
 
             // `+` New Tab button
-            let add_btn = ui.add(
-                Button::new(RichText::new("+").size(15.0).color(text_muted))
-                    .frame(false)
-                    .min_size(vec2(24.0, 24.0)),
-            );
+            let add_btn = ui_icons::ghost_button(ui, UiIcon::Plus, 14.0, vec2(24.0, 24.0), palette);
             if add_btn
                 .on_hover_text(i18n.t("tabs.new_tab_tooltip"))
                 .clicked()
@@ -356,45 +352,35 @@ pub fn render_tab_bar(
             // `▾` Tab list overflow dropdown when multiple tabs are open
             if tabs.len() > 1 {
                 let menu_id = Id::unique("mymd_tab_overflow_menu");
-                let drop_btn = ui
-                    .add(
-                        Button::new(RichText::new("▾").size(12.5).color(text_muted))
-                            .frame(false)
-                            .min_size(vec2(24.0, 24.0)),
-                    )
-                    .on_hover_text(i18n.t("tabs.list_tooltip"));
-                if drop_btn.clicked() {
-                    egui::Popup::toggle_id(ui.ctx(), menu_id);
-                }
-                egui::Popup::from_toggle_button_response(&drop_btn)
+                let drop_btn =
+                    ui_icons::ghost_button(ui, UiIcon::ChevronDown, 13.0, vec2(24.0, 24.0), palette)
+                        .on_hover_text(i18n.t("tabs.list_tooltip"));
+                egui::Popup::menu(&drop_btn)
                     .id(menu_id)
+                    .align(egui::RectAlign::BOTTOM_END)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
-                        Frame::new()
-                            .inner_margin(Margin::same(4))
-                            .show(ui, |ui| {
-                                ui.set_min_width(220.0);
-                                ui.set_max_height(320.0);
-                                ScrollArea::vertical().show(ui, |ui| {
-                                    for (idx, tab) in tabs.iter().enumerate() {
-                                        let prefix = if tab.is_dirty() { "● " } else { "   " };
-                                        let label = format!("{prefix}{}", titles[idx]);
-                                        let mut rt = RichText::new(label).size(12.5);
-                                        if idx == active_idx {
-                                            rt = rt.strong().color(accent);
-                                        } else {
-                                            rt = rt.color(text_primary);
-                                        }
-                                        if ui
-                                            .selectable_label(idx == active_idx, rt)
-                                            .clicked()
-                                        {
-                                            actions.push(TabBarAction::Select(idx));
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                            });
+                        ui.set_min_width(220.0);
+                        ui.set_max_height(320.0);
+                        ScrollArea::vertical().show(ui, |ui| {
+                            for (idx, tab) in tabs.iter().enumerate() {
+                                let prefix = if tab.is_dirty() { "● " } else { "   " };
+                                let label = format!("{prefix}{}", titles[idx]);
+                                let mut rt = RichText::new(label).size(12.5);
+                                if idx == active_idx {
+                                    rt = rt.strong().color(accent);
+                                } else {
+                                    rt = rt.color(text_primary);
+                                }
+                                if ui
+                                    .selectable_label(idx == active_idx, rt)
+                                    .clicked()
+                                {
+                                    actions.push(TabBarAction::Select(idx));
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
             }
         },
@@ -463,20 +449,77 @@ fn compute_drop_index(rects: &[Rect], x: f32) -> usize {
     rects.len()
 }
 
-fn paint_close_x(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
-    let stroke = Stroke::new(1.35, color);
-    painter.line_segment(
-        [
-            center + Vec2::new(-radius, -radius),
-            center + Vec2::new(radius, radius),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            center + Vec2::new(radius, -radius),
-            center + Vec2::new(-radius, radius),
-        ],
-        stroke,
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Document;
+    use crate::fonts::AppliedFonts;
+    use crate::theme::ThemeRegistry;
+    use egui::{Frame, Margin};
+
+    #[test]
+    fn clicking_tab_overflow_dropdown_opens_popup() {
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("one-dark").clone();
+        let i18n = I18n::default();
+        let fonts = AppliedFonts::default();
+        let tabs = vec![
+            Tab::from_document(Document::new_empty(), false, &fonts),
+            Tab::from_document(Document::new_empty(), false, &fonts),
+        ];
+        let mut state = TabBarState::default();
+        let ctx = egui::Context::default();
+        let menu_id = Id::unique("mymd_tab_overflow_menu");
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        // Frame 1: render to lay out the tab bar.
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::top("test_tab_bar")
+                    .frame(Frame::new().inner_margin(Margin::ZERO))
+                    .show(ui, |ui| {
+                        render_tab_bar(ui, &tabs, 0, false, &mut state, &palette, &i18n);
+                    });
+            },
+        );
+        out1.textures_delta.clear();
+        assert!(!egui::Popup::is_id_open(&ctx, menu_id));
+
+        // The `▾` button sits at the far right of the 800px bar (x ≈ 776, y ≈ 16).
+        let click_pos = pos2(776.0, 16.0);
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::top("test_tab_bar")
+                        .frame(Frame::new().inner_margin(Margin::ZERO))
+                        .show(ui, |ui| {
+                            render_tab_bar(ui, &tabs, 0, false, &mut state, &palette, &i18n);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        assert!(
+            egui::Popup::is_id_open(&ctx, menu_id),
+            "clicking the tab overflow button should open the All Open Tabs popup"
+        );
+    }
 }

@@ -21,11 +21,29 @@ use crate::model::{
 };
 use crate::preview::mermaid_templates::{MERMAID_TEMPLATES, MermaidTemplateCategory};
 use crate::theme::ThemeRegistry;
+use crate::ui_icons::{self, UiIcon};
 use crate::updater::{CURRENT_VERSION, UpdateState, format_bytes};
 
 pub const TOAST_LIFETIME_SECS: f32 = 3.5;
 pub const TOAST_FADE_SECS: f32 = 0.6;
-const TOOLBAR_BTN_H: f32 = 32.0;
+const PRIMARY_BTN_H: f32 = 28.0;
+const DOC_BTN_H: f32 = 26.0;
+const TOOLBAR_PAD_X: f32 = 12.0;
+const PRIMARY_PAD_Y: f32 = 5.0;
+const DOC_PAD_Y: f32 = 4.0;
+const TIGHT_ITEM_GAP: f32 = 2.0;
+const NORMAL_ITEM_GAP: f32 = 4.0;
+const GROUP_GAP: f32 = 8.0;
+const SEP_W: f32 = 14.0;
+const ROW_GAP: f32 = 4.0;
+const MIN_CENTER_GAP: f32 = 16.0;
+const MENU_PAD_X: f32 = 8.0;
+const MENU_ATOM_GAP: f32 = 5.0;
+const SEG_TRACK_PAD: f32 = 2.0;
+const SEG_ITEM_GAP: f32 = 2.0;
+const SEG_PAD_X: f32 = 8.0;
+const SEG_ICON_GAP: f32 = 5.0;
+const SEG_COMPACT_W: f32 = 28.0;
 
 pub const APP_AUTHOR: &str = "Kai fong Chang";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -59,6 +77,7 @@ pub enum ToolbarIcon {
     Outline,
     Sync,
     LineNumbers,
+    WordWrap,
     Sun,
     Moon,
     ChevronDown,
@@ -99,6 +118,7 @@ pub enum ToolbarItem {
     OutlineToggle,
     ScrollSyncToggle,
     LineNumbersToggle,
+    WordWrapToggle,
     FontPicker,
     ThemePicker,
     ThemeModeToggle,
@@ -106,8 +126,20 @@ pub enum ToolbarItem {
     AboutButton,
 }
 
+/// Semantic band/zone placement for a `ToolbarGroup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarBand {
+    /// Primary top header bar, left-anchored (File/Edit menus, view & editor toggles).
+    PrimaryLeft,
+    /// Primary top header bar, right-anchored when fitting on one row (View mode, preferences).
+    PrimaryRight,
+    /// Contextual document-tools ribbon below the primary bar (hidden when empty).
+    Document,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ToolbarGroup {
+    pub band: ToolbarBand,
     pub items: &'static [ToolbarItem],
     pub tight_spacing: bool,
     pub separator_after: bool,
@@ -120,12 +152,51 @@ pub struct ToolbarProfile {
 }
 
 const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
+    // Primary Left: File/Edit + View & Editor toggles
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
         items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
+        items: &[ToolbarItem::OutlineToggle, ToolbarItem::ScrollSyncToggle],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
+        items: &[ToolbarItem::LineNumbersToggle, ToolbarItem::WordWrapToggle],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    // Primary Right: View mode segmented + Appearance & App controls
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[
+            ToolbarItem::FontPicker,
+            ToolbarItem::ThemePicker,
+            ToolbarItem::ThemeModeToggle,
+        ],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::LanguagePicker, ToolbarItem::AboutButton],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    // Contextual Document Bar: Markdown formatting clusters
+    ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::FormatButton {
                 icon: ToolbarIcon::Bold,
@@ -149,9 +220,10 @@ const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
             },
         ],
         tight_spacing: true,
-        separator_after: false,
+        separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::FormatButton {
                 icon: ToolbarIcon::Heading(1),
@@ -170,9 +242,10 @@ const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
             },
         ],
         tight_spacing: true,
-        separator_after: false,
+        separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::FormatButton {
                 icon: ToolbarIcon::Link,
@@ -186,9 +259,10 @@ const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
             },
         ],
         tight_spacing: true,
-        separator_after: false,
+        separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::FormatButton {
                 icon: ToolbarIcon::BulletList,
@@ -207,9 +281,10 @@ const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
             },
         ],
         tight_spacing: true,
-        separator_after: false,
+        separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::FormatButton {
                 icon: ToolbarIcon::Quote,
@@ -233,42 +308,47 @@ const MARKDOWN_GROUPS: &[ToolbarGroup] = &[
             },
         ],
         tight_spacing: true,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::ViewModeSegmented],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[
-            ToolbarItem::OutlineToggle,
-            ToolbarItem::ScrollSyncToggle,
-            ToolbarItem::LineNumbersToggle,
-        ],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[
-            ToolbarItem::FontPicker,
-            ToolbarItem::ThemePicker,
-            ToolbarItem::ThemeModeToggle,
-            ToolbarItem::LanguagePicker,
-            ToolbarItem::AboutButton,
-        ],
-        tight_spacing: false,
         separator_after: false,
     },
 ];
 
 const JSON_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
         items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
+        items: &[ToolbarItem::LineNumbersToggle, ToolbarItem::WordWrapToggle],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[
+            ToolbarItem::FontPicker,
+            ToolbarItem::ThemePicker,
+            ToolbarItem::ThemeModeToggle,
+        ],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::LanguagePicker, ToolbarItem::AboutButton],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::DataToolButton {
                 icon: ToolbarIcon::FormatPretty,
@@ -293,28 +373,8 @@ const JSON_GROUPS: &[ToolbarGroup] = &[
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[ToolbarItem::StructuredModeSegmented],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::ViewModeSegmented],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::LineNumbersToggle],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[
-            ToolbarItem::FontPicker,
-            ToolbarItem::ThemePicker,
-            ToolbarItem::ThemeModeToggle,
-            ToolbarItem::LanguagePicker,
-            ToolbarItem::AboutButton,
-        ],
         tight_spacing: false,
         separator_after: false,
     },
@@ -322,11 +382,41 @@ const JSON_GROUPS: &[ToolbarGroup] = &[
 
 const XML_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
         items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
+        items: &[ToolbarItem::LineNumbersToggle, ToolbarItem::WordWrapToggle],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[
+            ToolbarItem::FontPicker,
+            ToolbarItem::ThemePicker,
+            ToolbarItem::ThemeModeToggle,
+        ],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::LanguagePicker, ToolbarItem::AboutButton],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::DataToolButton {
                 icon: ToolbarIcon::FormatPretty,
@@ -351,28 +441,8 @@ const XML_GROUPS: &[ToolbarGroup] = &[
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[ToolbarItem::StructuredModeSegmented],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::ViewModeSegmented],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::LineNumbersToggle],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[
-            ToolbarItem::FontPicker,
-            ToolbarItem::ThemePicker,
-            ToolbarItem::ThemeModeToggle,
-            ToolbarItem::LanguagePicker,
-            ToolbarItem::AboutButton,
-        ],
         tight_spacing: false,
         separator_after: false,
     },
@@ -380,11 +450,41 @@ const XML_GROUPS: &[ToolbarGroup] = &[
 
 const CSV_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
         items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
+        items: &[ToolbarItem::LineNumbersToggle, ToolbarItem::WordWrapToggle],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[
+            ToolbarItem::FontPicker,
+            ToolbarItem::ThemePicker,
+            ToolbarItem::ThemeModeToggle,
+        ],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::LanguagePicker, ToolbarItem::AboutButton],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::CsvHeaderToggle,
             ToolbarItem::CsvDelimiterPicker,
@@ -399,28 +499,8 @@ const CSV_GROUPS: &[ToolbarGroup] = &[
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[ToolbarItem::StructuredModeSegmented],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::ViewModeSegmented],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::LineNumbersToggle],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[
-            ToolbarItem::FontPicker,
-            ToolbarItem::ThemePicker,
-            ToolbarItem::ThemeModeToggle,
-            ToolbarItem::LanguagePicker,
-            ToolbarItem::AboutButton,
-        ],
         tight_spacing: false,
         separator_after: false,
     },
@@ -428,11 +508,41 @@ const CSV_GROUPS: &[ToolbarGroup] = &[
 
 const MERMAID_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
         items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
+        items: &[ToolbarItem::LineNumbersToggle, ToolbarItem::WordWrapToggle],
+        tight_spacing: true,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::ViewModeSegmented],
+        tight_spacing: false,
+        separator_after: true,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[
+            ToolbarItem::FontPicker,
+            ToolbarItem::ThemePicker,
+            ToolbarItem::ThemeModeToggle,
+        ],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::LanguagePicker, ToolbarItem::AboutButton],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::MermaidTemplatePicker,
             ToolbarItem::MermaidThemePicker,
@@ -441,6 +551,7 @@ const MERMAID_GROUPS: &[ToolbarGroup] = &[
         separator_after: true,
     },
     ToolbarGroup {
+        band: ToolbarBand::Document,
         items: &[
             ToolbarItem::DataToolButton {
                 icon: ToolbarIcon::Validate,
@@ -451,50 +562,36 @@ const MERMAID_GROUPS: &[ToolbarGroup] = &[
             ToolbarItem::ExportMermaidSvgButton,
         ],
         tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::ViewModeSegmented],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[ToolbarItem::LineNumbersToggle],
-        tight_spacing: false,
-        separator_after: true,
-    },
-    ToolbarGroup {
-        items: &[
-            ToolbarItem::FontPicker,
-            ToolbarItem::ThemePicker,
-            ToolbarItem::ThemeModeToggle,
-            ToolbarItem::LanguagePicker,
-            ToolbarItem::AboutButton,
-        ],
-        tight_spacing: false,
         separator_after: false,
     },
 ];
 
 const PLAIN_TEXT_GROUPS: &[ToolbarGroup] = &[
     ToolbarGroup {
+        band: ToolbarBand::PrimaryLeft,
         items: &[ToolbarItem::FileMenu, ToolbarItem::EditMenu],
         tight_spacing: false,
         separator_after: true,
     },
     ToolbarGroup {
-        items: &[ToolbarItem::LineNumbersToggle],
-        tight_spacing: false,
-        separator_after: true,
+        band: ToolbarBand::PrimaryLeft,
+        items: &[ToolbarItem::LineNumbersToggle, ToolbarItem::WordWrapToggle],
+        tight_spacing: true,
+        separator_after: false,
     },
     ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
         items: &[
             ToolbarItem::FontPicker,
             ToolbarItem::ThemePicker,
             ToolbarItem::ThemeModeToggle,
-            ToolbarItem::LanguagePicker,
-            ToolbarItem::AboutButton,
         ],
+        tight_spacing: false,
+        separator_after: false,
+    },
+    ToolbarGroup {
+        band: ToolbarBand::PrimaryRight,
+        items: &[ToolbarItem::LanguagePicker, ToolbarItem::AboutButton],
         tight_spacing: false,
         separator_after: false,
     },
@@ -566,6 +663,7 @@ pub enum ToolbarAction {
     ToggleOutline,
     ToggleScrollSync,
     ToggleLineNumbers,
+    ToggleWordWrap,
     SelectEditorFont(Option<String>),
     SelectPreviewFont(Option<String>),
     ResetFonts,
@@ -730,6 +828,326 @@ impl ToastNotification {
 
 /// Render the top toolbar from the declarative `ToolbarProfile` for `file_type`.
 #[allow(clippy::too_many_arguments)]
+/// Responsive density tier for the primary toolbar row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarDensity {
+    /// Full labels on toggles, ViewMode segmented, Fonts, Theme, and Language.
+    Spacious,
+    /// Editor toggles (Sidebar/Sync/Lines/Wrap) become compact icon-only buttons;
+    /// ViewMode and pickers keep their labels.
+    Balanced,
+    /// ViewMode segmented becomes icon-only, and Fonts/Theme pickers become compact icon+chevron pills.
+    Compact,
+}
+
+impl ToolbarDensity {
+    fn toggle_icon_only(self) -> bool {
+        !matches!(self, Self::Spacious)
+    }
+
+    fn compact_pickers_and_view_mode(self) -> bool {
+        matches!(self, Self::Compact)
+    }
+}
+
+/// Linearly blend two sRGB `Color32` values by `t` in `[0.0, 1.0]`.
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let blend = |x: u8, y: u8| -> u8 {
+        ((x as f32) + ((y as f32) - (x as f32)) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        blend(a.r(), b.r()),
+        blend(a.g(), b.g()),
+        blend(a.b(), b.b()),
+        blend(a.a(), b.a()),
+    )
+}
+
+/// Pack atomic toolbar groups into visual rows without ever splitting a group
+/// or leaving an orphaned/dangling separator at the start or end of a row.
+///
+/// Each entry is `(width, separator_after)`. Returns group indices per visual row.
+fn pack_groups_into_rows(groups: &[(f32, bool)], max_width: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut cur_row: Vec<usize> = Vec::new();
+    let mut cur_w = 0.0_f32;
+
+    for (idx, &(w, _sep_after)) in groups.iter().enumerate() {
+        if cur_row.is_empty() {
+            cur_row.push(idx);
+            cur_w = w;
+        } else {
+            let prev_idx = *cur_row.last().unwrap();
+            let gap = if groups[prev_idx].1 { SEP_W } else { GROUP_GAP };
+            if cur_w + gap + w <= max_width + 0.5 {
+                cur_row.push(idx);
+                cur_w += gap + w;
+            } else {
+                rows.push(std::mem::take(&mut cur_row));
+                cur_row.push(idx);
+                cur_w = w;
+            }
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+    rows
+}
+
+/// Sum the total horizontal width of a contiguous slice of groups on a single row.
+fn measure_single_row_width(groups: &[(f32, bool)]) -> f32 {
+    let mut total = 0.0_f32;
+    for (idx, &(w, _)) in groups.iter().enumerate() {
+        if idx > 0 {
+            total += if groups[idx - 1].1 { SEP_W } else { GROUP_GAP };
+        }
+        total += w;
+    }
+    total
+}
+
+fn measure_text_width(ui: &mut Ui, text: &str, font_size: f32) -> f32 {
+    ui.fonts_mut(|f| {
+        f.layout_no_wrap(text.to_owned(), FontId::proportional(font_size), Color32::WHITE)
+            .size()
+            .x
+    })
+    .ceil()
+}
+
+fn measure_menu_button_width(
+    ui: &mut Ui,
+    leading_w: f32,
+    label: Option<(&str, f32)>,
+    chevron_w: f32,
+) -> f32 {
+    // Matches `Button::new(...)` with `button_padding.x = MENU_PAD_X` and `icon_spacing = MENU_ATOM_GAP`,
+    // plus a small 2px safety cushion so right-docked controls never clip.
+    match label {
+        Some((text, font_size)) => {
+            let text_w = measure_text_width(ui, text, font_size);
+            MENU_PAD_X * 2.0 + leading_w + MENU_ATOM_GAP + text_w + MENU_ATOM_GAP + chevron_w + 2.0
+        }
+        None => MENU_PAD_X * 2.0 + leading_w + MENU_ATOM_GAP + chevron_w + 2.0,
+    }
+}
+
+fn measure_pill_width(ui: &mut Ui, icon_size: f32, label: &str, font_size: f32) -> f32 {
+    let text_w = measure_text_width(ui, label, font_size);
+    (8.0 * 2.0 + icon_size + 5.0 + text_w).ceil()
+}
+
+fn measure_segmented_width(ui: &mut Ui, labels: &[&str], icon_only: bool) -> f32 {
+    if labels.is_empty() {
+        return 0.0;
+    }
+    let mut sum = SEG_TRACK_PAD * 2.0;
+    for (idx, &label) in labels.iter().enumerate() {
+        if idx > 0 {
+            sum += SEG_ITEM_GAP;
+        }
+        if icon_only {
+            sum += SEG_COMPACT_W;
+        } else {
+            let text_w = measure_text_width(ui, label, 12.0);
+            sum += (SEG_PAD_X * 2.0 + 13.5 + SEG_ICON_GAP + text_w).ceil();
+        }
+    }
+    sum
+}
+
+struct ToolbarMeasureCtx<'a> {
+    file_type: FileType,
+    config: &'a AppConfig,
+    active_palette: &'a ThemePalette,
+    i18n: &'a I18n,
+    is_dirty: bool,
+    csv_delimiter: CsvDelimiter,
+    detected_csv_delimiter: Option<u8>,
+}
+
+fn measure_item_width(
+    ui: &mut Ui,
+    item: ToolbarItem,
+    density: ToolbarDensity,
+    m: &ToolbarMeasureCtx<'_>,
+) -> f32 {
+    match item {
+        ToolbarItem::FileMenu => {
+            let label = if m.is_dirty {
+                m.i18n.t("toolbar.file_dirty")
+            } else {
+                m.i18n.t("toolbar.file")
+            };
+            measure_menu_button_width(ui, 14.0, Some((label, 12.5)), 10.0)
+        }
+        ToolbarItem::EditMenu => {
+            measure_menu_button_width(ui, 14.0, Some((m.i18n.t("toolbar.edit"), 12.5)), 10.0)
+        }
+        ToolbarItem::FormatButton { .. } => DOC_BTN_H,
+        ToolbarItem::DataToolButton { label_key, .. } => {
+            measure_pill_width(ui, 13.5, m.i18n.t(label_key), 12.0)
+        }
+        ToolbarItem::StructuredModeSegmented => {
+            let modes = m.file_type.structured_modes();
+            let labels: Vec<&str> = modes.iter().map(|mode| mode.localized_label(m.i18n)).collect();
+            measure_segmented_width(ui, &labels, false)
+        }
+        ToolbarItem::MermaidTemplatePicker => measure_menu_button_width(
+            ui,
+            13.5,
+            Some((m.i18n.t("toolbar.mermaid_templates"), 12.0)),
+            10.0,
+        ),
+        ToolbarItem::MermaidThemePicker => {
+            let base_name = m.i18n.t(m.config.mermaid_style.theme.label_key());
+            let label = if m.config.mermaid_style.custom_enabled {
+                format!("{base_name} *")
+            } else {
+                base_name.to_owned()
+            };
+            measure_menu_button_width(ui, 14.0, Some((&label, 12.0)), 10.0)
+        }
+        ToolbarItem::ExportMermaidSvgButton => {
+            measure_pill_width(ui, 13.5, m.i18n.t("mermaid.export_svg"), 12.0)
+        }
+        ToolbarItem::CsvHeaderToggle => {
+            measure_pill_width(ui, 13.5, m.i18n.t("toolbar.csv_header"), 12.0)
+        }
+        ToolbarItem::CsvDelimiterPicker => {
+            let short_val = m
+                .csv_delimiter
+                .localized_short_label(m.detected_csv_delimiter, m.i18n);
+            let label = m
+                .i18n
+                .tf("toolbar.csv_delim_prefix", &[("value", &short_val)]);
+            measure_menu_button_width(ui, 13.5, Some((&label, 12.0)), 10.0)
+        }
+        ToolbarItem::ViewModeSegmented => {
+            let labels = [
+                m.i18n.t("view_mode.editor"),
+                m.i18n.t("view_mode.split"),
+                m.i18n.t("view_mode.preview"),
+            ];
+            measure_segmented_width(ui, &labels, density.compact_pickers_and_view_mode())
+        }
+        ToolbarItem::OutlineToggle => {
+            if density.toggle_icon_only() {
+                PRIMARY_BTN_H
+            } else {
+                measure_pill_width(ui, 14.0, m.i18n.t("toolbar.outline"), 12.0)
+            }
+        }
+        ToolbarItem::ScrollSyncToggle => {
+            if density.toggle_icon_only() {
+                PRIMARY_BTN_H
+            } else {
+                measure_pill_width(ui, 14.0, m.i18n.t("toolbar.sync"), 12.0)
+            }
+        }
+        ToolbarItem::LineNumbersToggle => {
+            if density.toggle_icon_only() {
+                PRIMARY_BTN_H
+            } else {
+                measure_pill_width(ui, 14.0, m.i18n.t("toolbar.lines"), 12.0)
+            }
+        }
+        ToolbarItem::WordWrapToggle => {
+            if density.toggle_icon_only() {
+                PRIMARY_BTN_H
+            } else {
+                measure_pill_width(ui, 14.0, m.i18n.t("toolbar.wrap"), 12.0)
+            }
+        }
+        ToolbarItem::FontPicker => {
+            let label = (!density.compact_pickers_and_view_mode())
+                .then(|| (m.i18n.t("toolbar.fonts"), 12.0));
+            measure_menu_button_width(ui, 14.0, label, 10.0)
+        }
+        ToolbarItem::ThemePicker => {
+            let label = (!density.compact_pickers_and_view_mode())
+                .then_some((m.active_palette.name.as_str(), 12.5));
+            measure_menu_button_width(ui, 14.0, label, 10.0)
+        }
+        ToolbarItem::ThemeModeToggle | ToolbarItem::AboutButton => PRIMARY_BTN_H,
+        ToolbarItem::LanguagePicker => {
+            let code = m.i18n.locale_id().to_ascii_uppercase();
+            if density.compact_pickers_and_view_mode() {
+                let text_w = measure_text_width(ui, &code, 11.5);
+                MENU_PAD_X * 2.0 + text_w + MENU_ATOM_GAP + 10.0 + 2.0
+            } else {
+                measure_menu_button_width(ui, 14.0, Some((&code, 11.5)), 10.0)
+            }
+        }
+    }
+}
+
+fn measure_group_width(
+    ui: &mut Ui,
+    group: &ToolbarGroup,
+    density: ToolbarDensity,
+    m: &ToolbarMeasureCtx<'_>,
+) -> f32 {
+    let gap = if group.tight_spacing {
+        TIGHT_ITEM_GAP
+    } else {
+        NORMAL_ITEM_GAP
+    };
+    let mut total = 0.0_f32;
+    for (idx, &item) in group.items.iter().enumerate() {
+        if idx > 0 {
+            total += gap;
+        }
+        total += measure_item_width(ui, item, density, m);
+    }
+    total
+}
+
+/// Choose the highest `ToolbarDensity` that lets `PrimaryLeft` and `PrimaryRight`
+/// share a single crisp row with at least `MIN_CENTER_GAP` breathing space.
+/// Returns `Some((density, right_width))` for single-row docked layout, or `None`
+/// when even `Compact` must wrap into atomic group-flow rows.
+fn choose_primary_layout(
+    ui: &mut Ui,
+    left_groups: &[&ToolbarGroup],
+    right_groups: &[&ToolbarGroup],
+    avail_w: f32,
+    m: &ToolbarMeasureCtx<'_>,
+) -> Option<(ToolbarDensity, f32)> {
+    for density in [
+        ToolbarDensity::Spacious,
+        ToolbarDensity::Balanced,
+        ToolbarDensity::Compact,
+    ] {
+        let left_specs: Vec<(f32, bool)> = left_groups
+            .iter()
+            .map(|g| (measure_group_width(ui, g, density, m), g.separator_after))
+            .collect();
+        let right_specs: Vec<(f32, bool)> = right_groups
+            .iter()
+            .map(|g| (measure_group_width(ui, g, density, m), g.separator_after))
+            .collect();
+        let left_w = measure_single_row_width(&left_specs);
+        let right_w = measure_single_row_width(&right_specs);
+        if left_w + MIN_CENTER_GAP + right_w <= avail_w + 0.5 {
+            return Some((density, right_w));
+        }
+    }
+    None
+}
+
+/// Render the top toolbar from the declarative `ToolbarProfile` for `file_type`.
+///
+/// Uses a two-band hierarchy:
+/// 1. **Primary Bar**: consistent across all file types (`File`/`Edit` + view toggles on the left;
+///    `ViewMode` + appearance/app controls docked on the right). Progressively adapts density
+///    (`Spacious` → `Balanced` → `Compact`) before ever wrapping, and falls back to atomic
+///    group-flow wrapping with zero split groups or orphaned separators on ultra-narrow windows.
+/// 2. **Contextual Document Bar**: a slimmer ribbon below a full-bleed hairline holding only the
+///    active file type's editing/data/diagram tools, hidden completely for Code and PlainText.
+#[allow(clippy::too_many_arguments)]
 pub fn render_top_toolbar(
     ui: &mut Ui,
     file_type: FileType,
@@ -754,274 +1172,564 @@ pub fn render_top_toolbar(
     let ui_colors = &active_palette.ui;
     let profile = toolbar_profile_for(file_type);
 
-    // Ensure every row inside `horizontal_wrapped` has exact TOOLBAR_BTN_H cross height.
-    ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
+    let left_groups: Vec<&ToolbarGroup> = profile
+        .groups
+        .iter()
+        .filter(|g| g.band == ToolbarBand::PrimaryLeft)
+        .collect();
+    let right_groups: Vec<&ToolbarGroup> = profile
+        .groups
+        .iter()
+        .filter(|g| g.band == ToolbarBand::PrimaryRight)
+        .collect();
+    let doc_groups: Vec<&ToolbarGroup> = profile
+        .groups
+        .iter()
+        .filter(|g| g.band == ToolbarBand::Document)
+        .collect();
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-        ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
-        ui.spacing_mut().button_padding = vec2(8.0, 0.0);
+    let measure_ctx = ToolbarMeasureCtx {
+        file_type,
+        config,
+        active_palette,
+        i18n,
+        is_dirty,
+        csv_delimiter,
+        detected_csv_delimiter,
+    };
 
-        let mut prev_had_separator = true;
-        for group in profile.groups {
-            if !prev_had_separator {
-                ui.add_space(4.0);
+    let render_group = |ui: &mut Ui,
+                        group: &ToolbarGroup,
+                        density: ToolbarDensity,
+                        btn_h: f32,
+                        font_picker_state: &mut FontPickerState,
+                        actions: &mut Vec<ToolbarAction>| {
+        let item_gap = if group.tight_spacing {
+            TIGHT_ITEM_GAP
+        } else {
+            NORMAL_ITEM_GAP
+        };
+        ui.horizontal(|ui| {
+            ui.set_min_height(btn_h);
+            ui.spacing_mut().item_spacing.x = item_gap;
+            for &item in group.items {
+                render_toolbar_item(
+                    ui,
+                    item,
+                    density,
+                    btn_h,
+                    file_type,
+                    config,
+                    themes,
+                    locales,
+                    font_catalog,
+                    fonts_scanning,
+                    font_picker_state,
+                    active_palette,
+                    i18n,
+                    is_dirty,
+                    file_assoc_registered,
+                    update_state,
+                    edit_caps,
+                    structured_mode,
+                    csv_delimiter,
+                    detected_csv_delimiter,
+                    csv_has_header,
+                    actions,
+                );
             }
-            ui.spacing_mut().item_spacing.x = if group.tight_spacing { 2.0 } else { 5.0 };
+        });
+    };
 
-            for item in group.items {
-                match *item {
-                    ToolbarItem::FileMenu => {
-                        render_file_menu(
-                            ui,
-                            config,
-                            is_dirty,
-                            file_assoc_registered,
-                            update_state,
-                            active_palette,
-                            i18n,
-                            &mut actions,
-                        );
-                    }
-                    ToolbarItem::EditMenu => {
-                        render_edit_menu(
-                            ui,
-                            file_type,
-                            structured_mode,
-                            edit_caps,
-                            active_palette,
-                            i18n,
-                            &mut actions,
-                        );
-                    }
-                    ToolbarItem::FormatButton {
-                        icon,
-                        tooltip_key,
-                        action,
-                    } => {
-                        if square_icon_button(
-                            ui,
-                            vec2(28.0, TOOLBAR_BTN_H),
-                            icon,
-                            16.0,
-                            i18n.t(tooltip_key),
-                            false,
-                            false,
-                            active_palette,
-                        )
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::Format(action));
-                        }
-                    }
-                    ToolbarItem::DataToolButton {
-                        icon,
-                        label_key,
-                        tooltip_key,
-                        action,
-                    } => {
-                        if render_icon_label_pill(
-                            ui,
-                            icon,
-                            14.5,
-                            i18n.t(label_key),
-                            12.5,
-                            active_palette.ui.bg_elevated.to_color32(),
-                            Stroke::new(1.0, active_palette.ui.border.to_color32()),
-                            active_palette.ui.text_primary.to_color32(),
-                            CornerRadius::same(6),
-                        )
-                        .on_hover_text(i18n.t(tooltip_key))
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::DataTool(action));
-                        }
-                    }
-                    ToolbarItem::StructuredModeSegmented => {
-                        render_structured_mode_segmented(
-                            ui,
-                            file_type,
-                            structured_mode,
-                            active_palette,
-                            i18n,
-                            &mut actions,
-                        );
-                    }
-                    ToolbarItem::MermaidTemplatePicker => {
-                        render_mermaid_template_picker(ui, active_palette, i18n, &mut actions);
-                    }
-                    ToolbarItem::MermaidThemePicker => {
-                        render_mermaid_theme_picker(
-                            ui,
-                            &config.mermaid_style,
-                            active_palette,
-                            i18n,
-                            &mut actions,
-                        );
-                    }
-                    ToolbarItem::ExportMermaidSvgButton => {
-                        if render_icon_label_pill(
-                            ui,
-                            ToolbarIcon::Diagram,
-                            14.5,
-                            i18n.t("mermaid.export_svg"),
-                            12.5,
-                            active_palette.ui.bg_elevated.to_color32(),
-                            Stroke::new(1.0, active_palette.ui.border.to_color32()),
-                            active_palette.ui.text_primary.to_color32(),
-                            CornerRadius::same(6),
-                        )
-                        .on_hover_text(i18n.t("toolbar.mermaid_export_svg_tooltip"))
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::ExportMermaidSvg);
-                        }
-                    }
-                    ToolbarItem::CsvHeaderToggle => {
-                        if toggle_chip(
-                            ui,
-                            ToolbarIcon::HeaderRow,
-                            i18n.t("toolbar.csv_header"),
-                            csv_has_header,
-                            i18n.t("toolbar.csv_header_tooltip"),
-                            active_palette,
-                        )
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::ToggleCsvHeader);
-                        }
-                    }
-                    ToolbarItem::CsvDelimiterPicker => {
-                        render_csv_delimiter_picker(
-                            ui,
-                            csv_delimiter,
-                            detected_csv_delimiter,
-                            active_palette,
-                            i18n,
-                            &mut actions,
-                        );
-                    }
-                    ToolbarItem::ViewModeSegmented => {
-                        render_view_mode_segmented(
-                            ui,
-                            config.view_mode,
-                            active_palette,
-                            i18n,
-                            &mut actions,
-                        );
-                    }
-                    ToolbarItem::OutlineToggle => {
-                        if toggle_chip(
-                            ui,
-                            ToolbarIcon::Outline,
-                            i18n.t("toolbar.outline"),
-                            config.show_outline,
-                            i18n.t("toolbar.outline_tooltip"),
-                            active_palette,
-                        )
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::ToggleOutline);
-                        }
-                    }
-                    ToolbarItem::ScrollSyncToggle => {
-                        if toggle_chip(
-                            ui,
-                            ToolbarIcon::Sync,
-                            i18n.t("toolbar.sync"),
-                            config.scroll_sync,
-                            i18n.t("toolbar.sync_tooltip"),
-                            active_palette,
-                        )
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::ToggleScrollSync);
-                        }
-                    }
-                    ToolbarItem::LineNumbersToggle => {
-                        if toggle_chip(
-                            ui,
-                            ToolbarIcon::LineNumbers,
-                            i18n.t("toolbar.lines"),
-                            config.show_line_numbers,
-                            i18n.t("toolbar.lines_tooltip"),
-                            active_palette,
-                        )
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::ToggleLineNumbers);
-                        }
-                    }
-                    ToolbarItem::FontPicker => {
-                        render_font_picker(
-                            ui,
-                            config,
-                            font_catalog,
-                            fonts_scanning,
-                            font_picker_state,
-                            active_palette,
-                            i18n,
-                            &mut actions,
-                        );
-                    }
-                    ToolbarItem::ThemePicker => {
-                        render_theme_picker(ui, themes, active_palette, i18n, &mut actions);
-                    }
-                    ToolbarItem::ThemeModeToggle => {
-                        let (mode_icon, mode_tooltip) = match active_palette.mode {
-                            ThemeMode::Dark => (ToolbarIcon::Sun, i18n.t("toolbar.switch_to_light")),
-                            ThemeMode::Light => {
-                                (ToolbarIcon::Moon, i18n.t("toolbar.switch_to_dark"))
+    // Keep vertical layout tight between Primary Bar, hairline, and Contextual Document Bar.
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+    // ── Band 1: Primary App Header Bar ──────────────────────────────────────────────
+    Frame::new()
+        .fill(ui_colors.bg_toolbar.to_color32())
+        .inner_margin(Margin::symmetric(TOOLBAR_PAD_X as i8, PRIMARY_PAD_Y as i8))
+        .show(ui, |ui| {
+            let avail_w = ui.available_width().max(120.0);
+            ui.set_min_width(avail_w);
+            ui.spacing_mut().interact_size.y = PRIMARY_BTN_H;
+
+            if let Some((density, right_w)) =
+                choose_primary_layout(ui, &left_groups, &right_groups, avail_w, &measure_ctx)
+            {
+                // Single crisp row: PrimaryLeft on left, PrimaryRight docked flush on right.
+                ui.horizontal(|ui| {
+                    ui.set_min_height(PRIMARY_BTN_H);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let row_right = ui.max_rect().left() + avail_w;
+
+                    for (idx, group) in left_groups.iter().enumerate() {
+                        if idx > 0 {
+                            if left_groups[idx - 1].separator_after {
+                                toolbar_separator(ui, ui_colors.border.to_color32(), PRIMARY_BTN_H);
+                            } else {
+                                ui.add_space(GROUP_GAP);
                             }
-                        };
-                        if square_icon_button(
-                            ui,
-                            vec2(TOOLBAR_BTN_H, TOOLBAR_BTN_H),
-                            mode_icon,
-                            16.0,
-                            mode_tooltip,
-                            false,
-                            true,
-                            active_palette,
-                        )
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::ToggleThemeMode);
                         }
-                    }
-                    ToolbarItem::LanguagePicker => {
-                        render_language_picker(ui, locales, active_palette, i18n, &mut actions);
-                    }
-                    ToolbarItem::AboutButton => {
-                        if square_icon_button(
+                        render_group(
                             ui,
-                            vec2(TOOLBAR_BTN_H, TOOLBAR_BTN_H),
-                            ToolbarIcon::Info,
-                            16.0,
-                            i18n.t("about.tooltip"),
-                            false,
-                            true,
-                            active_palette,
-                        )
-                        .clicked()
-                        {
-                            actions.push(ToolbarAction::ShowAbout);
-                        }
+                            group,
+                            density,
+                            PRIMARY_BTN_H,
+                            font_picker_state,
+                            &mut actions,
+                        );
                     }
-                }
-            }
 
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if group.separator_after {
-                toolbar_separator(ui, ui_colors.border.to_color32());
-                prev_had_separator = true;
+                    let spacer = (row_right - ui.cursor().left() - right_w).max(MIN_CENTER_GAP * 0.5);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(spacer);
+
+                    for (idx, group) in right_groups.iter().enumerate() {
+                        if idx > 0 {
+                            if right_groups[idx - 1].separator_after {
+                                toolbar_separator(ui, ui_colors.border.to_color32(), PRIMARY_BTN_H);
+                            } else {
+                                ui.add_space(GROUP_GAP);
+                            }
+                        }
+                        render_group(
+                            ui,
+                            group,
+                            density,
+                            PRIMARY_BTN_H,
+                            font_picker_state,
+                            &mut actions,
+                        );
+                    }
+                });
             } else {
-                prev_had_separator = false;
+                // Ultra-narrow fallback: atomic group-flow wrapping in Compact density.
+                let density = ToolbarDensity::Compact;
+                let mut combined: Vec<(&ToolbarGroup, bool)> = Vec::with_capacity(
+                    left_groups.len() + right_groups.len(),
+                );
+                for (i, &g) in left_groups.iter().enumerate() {
+                    let is_last_left = i + 1 == left_groups.len();
+                    combined.push((g, g.separator_after || (is_last_left && !right_groups.is_empty())));
+                }
+                for &g in &right_groups {
+                    combined.push((g, g.separator_after));
+                }
+
+                let specs: Vec<(f32, bool)> = combined
+                    .iter()
+                    .map(|&(g, sep)| (measure_group_width(ui, g, density, &measure_ctx), sep))
+                    .collect();
+                let rows = pack_groups_into_rows(&specs, avail_w);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, ROW_GAP);
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(PRIMARY_BTN_H);
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (pos, &group_idx) in row.iter().enumerate() {
+                                if pos > 0 {
+                                    let prev_idx = row[pos - 1];
+                                    if combined[prev_idx].1 {
+                                        toolbar_separator(
+                                            ui,
+                                            ui_colors.border.to_color32(),
+                                            PRIMARY_BTN_H,
+                                        );
+                                    } else {
+                                        ui.add_space(GROUP_GAP);
+                                    }
+                                }
+                                render_group(
+                                    ui,
+                                    combined[group_idx].0,
+                                    density,
+                                    PRIMARY_BTN_H,
+                                    font_picker_state,
+                                    &mut actions,
+                                );
+                            }
+                        });
+                    }
+                });
             }
-        }
-    });
+        });
+
+    // ── Band 2: Contextual Document Bar (only for file types with document tools) ───
+    if !doc_groups.is_empty() {
+        // Full-bleed subtle 1px hairline separating Primary Bar and Document Bar.
+        let hairline_w = ui.available_width().max(1.0);
+        let (hairline_rect, _) = ui.allocate_exact_size(vec2(hairline_w, 1.0), Sense::hover());
+        ui.painter().hline(
+            hairline_rect.x_range(),
+            hairline_rect.center().y,
+            Stroke::new(1.0, ui_colors.border.to_color32().gamma_multiply(0.55)),
+        );
+
+        let doc_bg = lerp_color(
+            ui_colors.bg_toolbar.to_color32(),
+            ui_colors.bg_panel.to_color32(),
+            0.45,
+        );
+        Frame::new()
+            .fill(doc_bg)
+            .inner_margin(Margin::symmetric(TOOLBAR_PAD_X as i8, DOC_PAD_Y as i8))
+            .show(ui, |ui| {
+                let avail_w = ui.available_width().max(120.0);
+                ui.set_min_width(avail_w);
+                ui.spacing_mut().interact_size.y = DOC_BTN_H;
+
+                let specs: Vec<(f32, bool)> = doc_groups
+                    .iter()
+                    .map(|g| {
+                        (
+                            measure_group_width(ui, g, ToolbarDensity::Spacious, &measure_ctx),
+                            g.separator_after,
+                        )
+                    })
+                    .collect();
+                let rows = pack_groups_into_rows(&specs, avail_w);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, ROW_GAP);
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(DOC_BTN_H);
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (pos, &group_idx) in row.iter().enumerate() {
+                                if pos > 0 {
+                                    let prev_idx = row[pos - 1];
+                                    if doc_groups[prev_idx].separator_after {
+                                        toolbar_separator(
+                                            ui,
+                                            ui_colors.border.to_color32(),
+                                            DOC_BTN_H,
+                                        );
+                                    } else {
+                                        ui.add_space(GROUP_GAP);
+                                    }
+                                }
+                                render_group(
+                                    ui,
+                                    doc_groups[group_idx],
+                                    ToolbarDensity::Spacious,
+                                    DOC_BTN_H,
+                                    font_picker_state,
+                                    &mut actions,
+                                );
+                            }
+                        });
+                    }
+                });
+            });
+    }
 
     actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_toolbar_item(
+    ui: &mut Ui,
+    item: ToolbarItem,
+    density: ToolbarDensity,
+    btn_h: f32,
+    file_type: FileType,
+    config: &AppConfig,
+    themes: &ThemeRegistry,
+    locales: &LocaleRegistry,
+    font_catalog: &SystemFontCatalog,
+    fonts_scanning: bool,
+    font_picker_state: &mut FontPickerState,
+    active_palette: &ThemePalette,
+    i18n: &I18n,
+    is_dirty: bool,
+    file_assoc_registered: bool,
+    update_state: &UpdateState,
+    edit_caps: EditCapabilities,
+    structured_mode: StructuredViewMode,
+    csv_delimiter: CsvDelimiter,
+    detected_csv_delimiter: Option<u8>,
+    csv_has_header: bool,
+    actions: &mut Vec<ToolbarAction>,
+) {
+    match item {
+        ToolbarItem::FileMenu => {
+            render_file_menu(
+                ui,
+                config,
+                is_dirty,
+                file_assoc_registered,
+                update_state,
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::EditMenu => {
+            render_edit_menu(
+                ui,
+                file_type,
+                structured_mode,
+                edit_caps,
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::FormatButton {
+            icon,
+            tooltip_key,
+            action,
+        } => {
+            if square_icon_button(
+                ui,
+                vec2(btn_h, btn_h),
+                icon,
+                15.0,
+                i18n.t(tooltip_key),
+                false,
+                false,
+                active_palette,
+            )
+            .clicked()
+            {
+                actions.push(ToolbarAction::Format(action));
+            }
+        }
+        ToolbarItem::DataToolButton {
+            icon,
+            label_key,
+            tooltip_key,
+            action,
+        } => {
+            if render_action_pill(
+                ui,
+                icon,
+                13.5,
+                i18n.t(label_key),
+                12.0,
+                btn_h,
+                active_palette,
+            )
+            .on_hover_text(i18n.t(tooltip_key))
+            .clicked()
+            {
+                actions.push(ToolbarAction::DataTool(action));
+            }
+        }
+        ToolbarItem::StructuredModeSegmented => {
+            render_structured_mode_segmented(
+                ui,
+                file_type,
+                structured_mode,
+                btn_h,
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::MermaidTemplatePicker => {
+            render_mermaid_template_picker(ui, btn_h, active_palette, i18n, actions);
+        }
+        ToolbarItem::MermaidThemePicker => {
+            render_mermaid_theme_picker(
+                ui,
+                &config.mermaid_style,
+                btn_h,
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::ExportMermaidSvgButton => {
+            if render_action_pill(
+                ui,
+                ToolbarIcon::Diagram,
+                13.5,
+                i18n.t("mermaid.export_svg"),
+                12.0,
+                btn_h,
+                active_palette,
+            )
+            .on_hover_text(i18n.t("toolbar.mermaid_export_svg_tooltip"))
+            .clicked()
+            {
+                actions.push(ToolbarAction::ExportMermaidSvg);
+            }
+        }
+        ToolbarItem::CsvHeaderToggle => {
+            if toggle_chip(
+                ui,
+                ToolbarIcon::HeaderRow,
+                i18n.t("toolbar.csv_header"),
+                csv_has_header,
+                i18n.t("toolbar.csv_header_tooltip"),
+                false,
+                btn_h,
+                active_palette,
+            )
+            .clicked()
+            {
+                actions.push(ToolbarAction::ToggleCsvHeader);
+            }
+        }
+        ToolbarItem::CsvDelimiterPicker => {
+            render_csv_delimiter_picker(
+                ui,
+                csv_delimiter,
+                detected_csv_delimiter,
+                btn_h,
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::ViewModeSegmented => {
+            render_view_mode_segmented(
+                ui,
+                config.view_mode,
+                density.compact_pickers_and_view_mode(),
+                btn_h,
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::OutlineToggle => {
+            if toggle_chip(
+                ui,
+                ToolbarIcon::Outline,
+                i18n.t("toolbar.outline"),
+                config.show_outline,
+                i18n.t("toolbar.outline_tooltip"),
+                density.toggle_icon_only(),
+                btn_h,
+                active_palette,
+            )
+            .clicked()
+            {
+                actions.push(ToolbarAction::ToggleOutline);
+            }
+        }
+        ToolbarItem::ScrollSyncToggle => {
+            if toggle_chip(
+                ui,
+                ToolbarIcon::Sync,
+                i18n.t("toolbar.sync"),
+                config.scroll_sync,
+                i18n.t("toolbar.sync_tooltip"),
+                density.toggle_icon_only(),
+                btn_h,
+                active_palette,
+            )
+            .clicked()
+            {
+                actions.push(ToolbarAction::ToggleScrollSync);
+            }
+        }
+        ToolbarItem::LineNumbersToggle => {
+            if toggle_chip(
+                ui,
+                ToolbarIcon::LineNumbers,
+                i18n.t("toolbar.lines"),
+                config.show_line_numbers,
+                i18n.t("toolbar.lines_tooltip"),
+                density.toggle_icon_only(),
+                btn_h,
+                active_palette,
+            )
+            .clicked()
+            {
+                actions.push(ToolbarAction::ToggleLineNumbers);
+            }
+        }
+        ToolbarItem::WordWrapToggle => {
+            if toggle_chip(
+                ui,
+                ToolbarIcon::WordWrap,
+                i18n.t("toolbar.wrap"),
+                config.word_wrap,
+                i18n.t("toolbar.wrap_tooltip"),
+                density.toggle_icon_only(),
+                btn_h,
+                active_palette,
+            )
+            .clicked()
+            {
+                actions.push(ToolbarAction::ToggleWordWrap);
+            }
+        }
+        ToolbarItem::FontPicker => {
+            render_font_picker(
+                ui,
+                config,
+                font_catalog,
+                fonts_scanning,
+                font_picker_state,
+                density.compact_pickers_and_view_mode(),
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::ThemePicker => {
+            render_theme_picker(
+                ui,
+                themes,
+                density.compact_pickers_and_view_mode(),
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::ThemeModeToggle => {
+            let (mode_icon, mode_tooltip) = match active_palette.mode {
+                ThemeMode::Dark => (ToolbarIcon::Sun, i18n.t("toolbar.switch_to_light")),
+                ThemeMode::Light => (ToolbarIcon::Moon, i18n.t("toolbar.switch_to_dark")),
+            };
+            if square_icon_button(
+                ui,
+                vec2(btn_h, btn_h),
+                mode_icon,
+                15.0,
+                mode_tooltip,
+                false,
+                false,
+                active_palette,
+            )
+            .clicked()
+            {
+                actions.push(ToolbarAction::ToggleThemeMode);
+            }
+        }
+        ToolbarItem::LanguagePicker => {
+            render_language_picker(
+                ui,
+                locales,
+                density.compact_pickers_and_view_mode(),
+                active_palette,
+                i18n,
+                actions,
+            );
+        }
+        ToolbarItem::AboutButton => {
+            if square_icon_button(
+                ui,
+                vec2(btn_h, btn_h),
+                ToolbarIcon::Info,
+                15.0,
+                i18n.t("about.tooltip"),
+                false,
+                false,
+                active_palette,
+            )
+            .clicked()
+            {
+                actions.push(ToolbarAction::ShowAbout);
+            }
+        }
+    }
 }
 
 fn render_file_menu(
@@ -1036,8 +1744,12 @@ fn render_file_menu(
 ) {
     let icon = icon_atom(
         ToolbarIcon::File,
-        15.0,
-        palette.ui.text_primary.to_color32(),
+        14.0,
+        if is_dirty {
+            palette.ui.warning.to_color32()
+        } else {
+            palette.ui.text_primary.to_color32()
+        },
     );
     let text = RichText::new(if is_dirty {
         i18n.t("toolbar.file_dirty")
@@ -1045,7 +1757,7 @@ fn render_file_menu(
         i18n.t("toolbar.file")
     })
     .strong()
-    .size(13.5)
+    .size(12.5)
     .color(if is_dirty {
         palette.ui.warning.to_color32()
     } else {
@@ -1053,20 +1765,22 @@ fn render_file_menu(
     });
     let chevron = icon_atom(
         ToolbarIcon::ChevronDown,
-        11.0,
+        10.0,
         palette.ui.text_muted.to_color32(),
     );
 
     let btn = Button::new((icon, text, chevron))
-        .min_size(vec2(0.0, TOOLBAR_BTN_H))
-        .fill(palette.ui.bg_elevated.to_color32())
-        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .min_size(vec2(0.0, PRIMARY_BTN_H))
+        .frame_when_inactive(false)
         .corner_radius(CornerRadius::same(6));
 
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    let prev_icon_gap = ui.spacing().icon_spacing;
+    ui.spacing_mut().button_padding = vec2(MENU_PAD_X, 0.0);
+    ui.spacing_mut().icon_spacing = MENU_ATOM_GAP;
     MenuButton::from_button(btn).ui(ui, |ui| {
         ui.spacing_mut().button_padding = prev_pad;
+        ui.spacing_mut().icon_spacing = prev_icon_gap;
         ui.set_min_width(220.0);
 
         if ui
@@ -1280,6 +1994,7 @@ fn render_file_menu(
         }
     });
     ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().icon_spacing = prev_icon_gap;
 }
 
 fn render_edit_menu(
@@ -1293,29 +2008,31 @@ fn render_edit_menu(
 ) {
     let icon = icon_atom(
         ToolbarIcon::Edit,
-        15.0,
+        14.0,
         palette.ui.text_primary.to_color32(),
     );
     let text = RichText::new(i18n.t("toolbar.edit"))
         .strong()
-        .size(13.5)
+        .size(12.5)
         .color(palette.ui.text_primary.to_color32());
     let chevron = icon_atom(
         ToolbarIcon::ChevronDown,
-        11.0,
+        10.0,
         palette.ui.text_muted.to_color32(),
     );
 
     let btn = Button::new((icon, text, chevron))
-        .min_size(vec2(0.0, TOOLBAR_BTN_H))
-        .fill(palette.ui.bg_elevated.to_color32())
-        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .min_size(vec2(0.0, PRIMARY_BTN_H))
+        .frame_when_inactive(false)
         .corner_radius(CornerRadius::same(6));
 
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    let prev_icon_gap = ui.spacing().icon_spacing;
+    ui.spacing_mut().button_padding = vec2(MENU_PAD_X, 0.0);
+    ui.spacing_mut().icon_spacing = MENU_ATOM_GAP;
     MenuButton::from_button(btn).ui(ui, |ui| {
         ui.spacing_mut().button_padding = prev_pad;
+        ui.spacing_mut().icon_spacing = prev_icon_gap;
         ui.set_min_width(220.0);
 
         if ui
@@ -1535,33 +2252,56 @@ fn render_edit_menu(
         }
     });
     ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().icon_spacing = prev_icon_gap;
 }
 
-fn render_icon_label_pill(
+fn render_action_pill(
     ui: &mut Ui,
     icon: ToolbarIcon,
     icon_size: f32,
     label: &str,
     font_size: f32,
-    fill: Color32,
-    stroke: Stroke,
-    text_color: Color32,
-    rounding: CornerRadius,
+    height: f32,
+    palette: &ThemePalette,
 ) -> egui::Response {
     let font = FontId::proportional(font_size);
+    let text_color = palette.ui.text_primary.to_color32();
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, text_color));
-    let pad_x = 10.0;
-    let gap = 6.0;
+    let pad_x = 8.0;
+    let gap = 5.0;
     let total_w = (pad_x * 2.0 + icon_size + gap + galley.size().x).ceil();
-    let (rect, response) = ui.allocate_exact_size(vec2(total_w, TOOLBAR_BTN_H), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(total_w, height), Sense::click());
 
     if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect(rect, rounding, fill, stroke, egui::StrokeKind::Inside);
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let fill = if pressed {
+            palette.ui.selection_bg.to_color32()
+        } else if hovered {
+            palette.ui.hover_bg.to_color32()
+        } else {
+            palette.ui.bg_elevated.to_color32()
+        };
+        let stroke_color = if pressed {
+            palette.ui.accent.to_color32()
+        } else if hovered {
+            palette.ui.accent.to_color32().gamma_multiply(0.75)
+        } else {
+            palette.ui.border.to_color32().gamma_multiply(0.75)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            fill,
+            Stroke::new(1.0, stroke_color),
+            egui::StrokeKind::Inside,
+        );
 
         let cy = rect.center().y;
-        let icon_rect =
-            egui::Rect::from_center_size(pos2(rect.left() + pad_x + icon_size * 0.5, cy), Vec2::splat(icon_size));
+        let icon_rect = egui::Rect::from_center_size(
+            pos2(rect.left() + pad_x + icon_size * 0.5, cy),
+            Vec2::splat(icon_size),
+        );
         paint_toolbar_icon(ui.painter(), icon_rect, icon, text_color);
 
         let text_x = rect.left() + pad_x + icon_size + gap;
@@ -1628,85 +2368,179 @@ fn square_icon_button(
     response.on_hover_text(tooltip)
 }
 
+struct SegmentSpec<'a> {
+    icon: ToolbarIcon,
+    label: &'a str,
+    tooltip: &'a str,
+    active: bool,
+}
+
+/// Render an atomic, unified segmented control inside a single recessed track.
+///
+/// Because the entire control allocates a single outer rectangle, it can never break across
+/// wrapped toolbar rows, and inner segments share clean spacing without doubled borders.
+fn render_segmented_track(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    segments: &[SegmentSpec<'_>],
+    icon_only: bool,
+    height: f32,
+    palette: &ThemePalette,
+) -> Option<usize> {
+    if segments.is_empty() {
+        return None;
+    }
+
+    let font = FontId::proportional(12.0);
+    let mut seg_widths: Vec<f32> = Vec::with_capacity(segments.len());
+    let mut total_w = SEG_TRACK_PAD * 2.0;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx > 0 {
+            total_w += SEG_ITEM_GAP;
+        }
+        let w = if icon_only {
+            SEG_COMPACT_W
+        } else {
+            let tw = ui
+                .fonts_mut(|f| {
+                    f.layout_no_wrap(seg.label.to_owned(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+                .ceil();
+            (SEG_PAD_X * 2.0 + 13.5 + SEG_ICON_GAP + tw).ceil()
+        };
+        seg_widths.push(w);
+        total_w += w;
+    }
+
+    let (track_rect, _) = ui.allocate_exact_size(vec2(total_w, height), Sense::hover());
+
+    if ui.is_rect_visible(track_rect) {
+        let track_fill = lerp_color(
+            palette.ui.bg_toolbar.to_color32(),
+            palette.ui.bg_app.to_color32(),
+            0.55,
+        );
+        ui.painter().rect(
+            track_rect,
+            CornerRadius::same(7),
+            track_fill,
+            Stroke::new(1.0, palette.ui.border.to_color32().gamma_multiply(0.75)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let base_id = ui.make_persistent_id(id_salt);
+    let inner_top = track_rect.top() + SEG_TRACK_PAD;
+    let inner_bottom = track_rect.bottom() - SEG_TRACK_PAD;
+    let mut x = track_rect.left() + SEG_TRACK_PAD;
+    let mut clicked = None;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let w = seg_widths[idx];
+        let seg_rect = Rect::from_min_max(pos2(x, inner_top), pos2(x + w, inner_bottom));
+        let resp = ui.interact(seg_rect, base_id.with(idx), Sense::click());
+
+        if ui.is_rect_visible(seg_rect) {
+            let hovered = resp.hovered();
+            let (fill, fg) = if seg.active {
+                (
+                    palette.ui.accent.to_color32(),
+                    palette.ui.accent_text.to_color32(),
+                )
+            } else if hovered {
+                (
+                    palette.ui.hover_bg.to_color32(),
+                    palette.ui.text_primary.to_color32(),
+                )
+            } else {
+                (Color32::TRANSPARENT, palette.ui.text_muted.to_color32())
+            };
+
+            if fill != Color32::TRANSPARENT {
+                ui.painter()
+                    .rect_filled(seg_rect, CornerRadius::same(5), fill);
+            }
+
+            let cy = seg_rect.center().y;
+            if icon_only {
+                let icon_rect = Rect::from_center_size(seg_rect.center(), Vec2::splat(14.0));
+                paint_toolbar_icon(ui.painter(), icon_rect, seg.icon, fg);
+            } else {
+                let icon_size = 13.5;
+                let icon_rect = Rect::from_center_size(
+                    pos2(seg_rect.left() + SEG_PAD_X + icon_size * 0.5, cy),
+                    Vec2::splat(icon_size),
+                );
+                paint_toolbar_icon(ui.painter(), icon_rect, seg.icon, fg);
+
+                let galley = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(seg.label.to_owned(), font.clone(), fg)
+                });
+                let text_x = seg_rect.left() + SEG_PAD_X + icon_size + SEG_ICON_GAP;
+                let text_y = cy - galley.size().y * 0.5;
+                ui.painter().galley(pos2(text_x, text_y), galley, fg);
+            }
+        }
+
+        let resp = if icon_only {
+            resp.on_hover_text(seg.tooltip)
+        } else {
+            resp
+        };
+        if resp.clicked() && !seg.active {
+            clicked = Some(idx);
+        }
+
+        x += w + SEG_ITEM_GAP;
+    }
+
+    clicked
+}
+
 fn render_view_mode_segmented(
     ui: &mut Ui,
     current: ViewMode,
+    icon_only: bool,
+    height: f32,
     palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
 ) {
     let modes = [
-        (
-            i18n.t("view_mode.editor"),
-            ToolbarIcon::ViewEditor,
-            ViewMode::EditorOnly,
-            CornerRadius {
-                nw: 6,
-                sw: 6,
-                ne: 0,
-                se: 0,
-            },
-        ),
-        (
-            i18n.t("view_mode.split"),
-            ToolbarIcon::ViewSplit,
-            ViewMode::Split,
-            CornerRadius::ZERO,
-        ),
-        (
-            i18n.t("view_mode.preview"),
-            ToolbarIcon::ViewPreview,
-            ViewMode::PreviewOnly,
-            CornerRadius {
-                nw: 0,
-                sw: 0,
-                ne: 6,
-                se: 6,
-            },
-        ),
+        (i18n.t("view_mode.editor"), ToolbarIcon::ViewEditor, ViewMode::EditorOnly),
+        (i18n.t("view_mode.split"), ToolbarIcon::ViewSplit, ViewMode::Split),
+        (i18n.t("view_mode.preview"), ToolbarIcon::ViewPreview, ViewMode::PreviewOnly),
     ];
-
-    // Render directly inside the parent horizontal_wrapped row with 0px intra-segment spacing.
-    let prev_spacing_x = ui.spacing().item_spacing.x;
-    ui.spacing_mut().item_spacing.x = 0.0;
-    for (label, icon, mode, rounding) in modes {
-        let active = current == mode;
-        let (fill, text_color, stroke_color) = if active {
-            (
-                palette.ui.accent.to_color32(),
-                palette.ui.accent_text.to_color32(),
-                palette.ui.accent.to_color32(),
-            )
-        } else {
-            (
-                palette.ui.bg_elevated.to_color32(),
-                palette.ui.text_primary.to_color32(),
-                palette.ui.border.to_color32(),
-            )
-        };
-
-        let resp = render_icon_label_pill(
-            ui,
+    let specs: Vec<SegmentSpec<'_>> = modes
+        .iter()
+        .map(|&(label, icon, mode)| SegmentSpec {
             icon,
-            14.5,
             label,
-            13.0,
-            fill,
-            Stroke::new(1.0, stroke_color),
-            text_color,
-            rounding,
-        );
-        if resp.clicked() && !active {
-            actions.push(ToolbarAction::SetViewMode(mode));
-        }
+            tooltip: label,
+            active: current == mode,
+        })
+        .collect();
+
+    if let Some(idx) = render_segmented_track(
+        ui,
+        "mymd_view_mode_seg",
+        &specs,
+        icon_only,
+        height,
+        palette,
+    ) {
+        actions.push(ToolbarAction::SetViewMode(modes[idx].2));
     }
-    ui.spacing_mut().item_spacing.x = prev_spacing_x;
 }
 
 fn render_structured_mode_segmented(
     ui: &mut Ui,
     file_type: FileType,
     current: StructuredViewMode,
+    height: f32,
     palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
@@ -1716,100 +2550,75 @@ fn render_structured_mode_segmented(
         return;
     }
 
-    let prev_spacing_x = ui.spacing().item_spacing.x;
-    ui.spacing_mut().item_spacing.x = 0.0;
-    let last_idx = modes.len() - 1;
-    for (idx, &mode) in modes.iter().enumerate() {
-        let icon = match mode {
-            StructuredViewMode::Tree => ToolbarIcon::Tree,
-            StructuredViewMode::Diagram => ToolbarIcon::Diagram,
-            StructuredViewMode::Table => ToolbarIcon::Table,
-        };
-        let rounding = if modes.len() == 1 {
-            CornerRadius::same(6)
-        } else if idx == 0 {
-            CornerRadius {
-                nw: 6,
-                sw: 6,
-                ne: 0,
-                se: 0,
+    let specs: Vec<SegmentSpec<'_>> = modes
+        .iter()
+        .map(|&mode| {
+            let icon = match mode {
+                StructuredViewMode::Tree => ToolbarIcon::Tree,
+                StructuredViewMode::Diagram => ToolbarIcon::Diagram,
+                StructuredViewMode::Table => ToolbarIcon::Table,
+            };
+            let label = mode.localized_label(i18n);
+            SegmentSpec {
+                icon,
+                label,
+                tooltip: label,
+                active: current == mode,
             }
-        } else if idx == last_idx {
-            CornerRadius {
-                nw: 0,
-                sw: 0,
-                ne: 6,
-                se: 6,
-            }
-        } else {
-            CornerRadius::ZERO
-        };
+        })
+        .collect();
 
-        let active = current == mode;
-        let (fill, text_color, stroke_color) = if active {
-            (
-                palette.ui.accent.to_color32(),
-                palette.ui.accent_text.to_color32(),
-                palette.ui.accent.to_color32(),
-            )
-        } else {
-            (
-                palette.ui.bg_elevated.to_color32(),
-                palette.ui.text_primary.to_color32(),
-                palette.ui.border.to_color32(),
-            )
-        };
-
-        let resp = render_icon_label_pill(
-            ui,
-            icon,
-            14.5,
-            mode.localized_label(i18n),
-            13.0,
-            fill,
-            Stroke::new(1.0, stroke_color),
-            text_color,
-            rounding,
-        );
-        if resp.clicked() && !active {
-            actions.push(ToolbarAction::SetStructuredViewMode(mode));
-        }
+    if let Some(idx) = render_segmented_track(
+        ui,
+        ("mymd_structured_mode_seg", file_type),
+        &specs,
+        false,
+        height,
+        palette,
+    ) {
+        actions.push(ToolbarAction::SetStructuredViewMode(modes[idx]));
     }
-    ui.spacing_mut().item_spacing.x = prev_spacing_x;
 }
 
 fn render_csv_delimiter_picker(
     ui: &mut Ui,
     current: CsvDelimiter,
     detected: Option<u8>,
+    height: f32,
     palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
 ) {
     let icon = icon_atom(
         ToolbarIcon::Delimiter,
-        14.5,
+        13.5,
         palette.ui.text_primary.to_color32(),
     );
     let short_val = current.localized_short_label(detected, i18n);
     let label_text = RichText::new(i18n.tf("toolbar.csv_delim_prefix", &[("value", &short_val)]))
-        .size(12.5)
+        .size(12.0)
         .color(palette.ui.text_primary.to_color32());
     let chevron = icon_atom(
         ToolbarIcon::ChevronDown,
-        11.0,
+        10.0,
         palette.ui.text_muted.to_color32(),
     );
     let btn = Button::new((icon, label_text, chevron))
-        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .min_size(vec2(0.0, height))
         .fill(palette.ui.bg_elevated.to_color32())
-        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+        .stroke(Stroke::new(
+            1.0,
+            palette.ui.border.to_color32().gamma_multiply(0.75),
+        ))
         .corner_radius(CornerRadius::same(6));
 
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    let prev_icon_gap = ui.spacing().icon_spacing;
+    ui.spacing_mut().button_padding = vec2(MENU_PAD_X, 0.0);
+    ui.spacing_mut().icon_spacing = MENU_ATOM_GAP;
     MenuButton::from_button(btn).ui(ui, |ui| {
         ui.spacing_mut().button_padding = prev_pad;
+        ui.spacing_mut().icon_spacing = prev_icon_gap;
         ui.set_min_width(170.0);
 
         for delim in [
@@ -1831,37 +2640,45 @@ fn render_csv_delimiter_picker(
         }
     });
     ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().icon_spacing = prev_icon_gap;
 }
 
 fn render_mermaid_template_picker(
     ui: &mut Ui,
+    height: f32,
     active_palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
 ) {
     let icon = icon_atom(
         ToolbarIcon::Diagram,
-        14.5,
+        13.5,
         active_palette.ui.text_primary.to_color32(),
     );
     let label_text = RichText::new(i18n.t("toolbar.mermaid_templates"))
-        .size(12.5)
+        .size(12.0)
         .color(active_palette.ui.text_primary.to_color32());
     let chevron = icon_atom(
         ToolbarIcon::ChevronDown,
-        11.0,
+        10.0,
         active_palette.ui.text_muted.to_color32(),
     );
     let btn = Button::new((icon, label_text, chevron))
-        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .min_size(vec2(0.0, height))
         .fill(active_palette.ui.bg_elevated.to_color32())
-        .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
+        .stroke(Stroke::new(
+            1.0,
+            active_palette.ui.border.to_color32().gamma_multiply(0.75),
+        ))
         .corner_radius(CornerRadius::same(6));
 
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    let prev_icon_gap = ui.spacing().icon_spacing;
+    ui.spacing_mut().button_padding = vec2(MENU_PAD_X, 0.0);
+    ui.spacing_mut().icon_spacing = MENU_ATOM_GAP;
     let (resp, _) = MenuButton::from_button(btn).ui(ui, |ui| {
         ui.spacing_mut().button_padding = prev_pad;
+        ui.spacing_mut().icon_spacing = prev_icon_gap;
         ui.set_min_width(235.0);
 
         if ui
@@ -1897,11 +2714,13 @@ fn render_mermaid_template_picker(
     });
     resp.on_hover_text(i18n.t("toolbar.mermaid_templates_tooltip"));
     ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().icon_spacing = prev_icon_gap;
 }
 
 fn render_mermaid_theme_picker(
     ui: &mut Ui,
     mermaid_style: &MermaidStyleConfig,
+    height: f32,
     active_palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
@@ -1922,28 +2741,31 @@ fn render_mermaid_theme_picker(
         base_name.to_owned()
     };
     let label_text = RichText::new(label_str)
-        .size(12.5)
+        .size(12.0)
         .color(active_palette.ui.text_primary.to_color32());
     let chevron = icon_atom(
         ToolbarIcon::ChevronDown,
-        11.0,
+        10.0,
         active_palette.ui.text_muted.to_color32(),
     );
     let stroke_color = if mermaid_style.custom_enabled {
         active_palette.ui.accent.to_color32()
     } else {
-        active_palette.ui.border.to_color32()
+        active_palette.ui.border.to_color32().gamma_multiply(0.75)
     };
     let btn = Button::new((swatch, label_text, chevron))
-        .min_size(vec2(0.0, TOOLBAR_BTN_H))
+        .min_size(vec2(0.0, height))
         .fill(active_palette.ui.bg_elevated.to_color32())
         .stroke(Stroke::new(1.0, stroke_color))
         .corner_radius(CornerRadius::same(6));
 
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
+    let prev_icon_gap = ui.spacing().icon_spacing;
+    ui.spacing_mut().button_padding = vec2(MENU_PAD_X, 0.0);
+    ui.spacing_mut().icon_spacing = MENU_ATOM_GAP;
     let (resp, _) = MenuButton::from_button(btn).ui(ui, |ui| {
         ui.spacing_mut().button_padding = prev_pad;
+        ui.spacing_mut().icon_spacing = prev_icon_gap;
         ui.set_min_width(225.0);
 
         theme_section_header(ui, i18n.t("mermaid.theme_section"), active_palette);
@@ -1982,6 +2804,7 @@ fn render_mermaid_theme_picker(
     });
     resp.on_hover_text(i18n.t("toolbar.mermaid_theme_tooltip"));
     ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().icon_spacing = prev_icon_gap;
 }
 
 fn render_mermaid_theme_row(
@@ -2048,40 +2871,100 @@ fn render_mermaid_theme_row(
     response.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toggle_chip(
     ui: &mut Ui,
     icon: ToolbarIcon,
     label: &str,
     active: bool,
     tooltip: &str,
+    icon_only: bool,
+    height: f32,
     palette: &ThemePalette,
 ) -> egui::Response {
-    let (fill, stroke_color, text_color) = if active {
-        (
-            palette.ui.selection_bg.to_color32(),
-            palette.ui.accent.to_color32(),
-            palette.ui.text_primary.to_color32(),
-        )
+    let icon_size = if height <= DOC_BTN_H { 13.5 } else { 14.0 };
+    let font = FontId::proportional(12.0);
+    let pad_x = 8.0;
+    let gap = 5.0;
+
+    let total_w = if icon_only {
+        height
     } else {
-        (
-            palette.ui.bg_elevated.to_color32(),
-            palette.ui.border.to_color32(),
-            palette.ui.text_muted.to_color32(),
-        )
+        let text_w = measure_text_width(ui, label, 12.0);
+        (pad_x * 2.0 + icon_size + gap + text_w).ceil()
     };
 
-    render_icon_label_pill(
-        ui,
-        icon,
-        14.5,
-        label,
-        12.5,
-        fill,
-        Stroke::new(1.0, stroke_color),
-        text_color,
-        CornerRadius::same(6),
-    )
-    .on_hover_text(tooltip)
+    let (rect, response) = ui.allocate_exact_size(vec2(total_w, height), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+
+        let (fill, stroke, icon_color, text_color) = if active {
+            let stroke_col = if hovered || pressed {
+                palette.ui.accent.to_color32()
+            } else {
+                palette.ui.accent.to_color32().gamma_multiply(0.8)
+            };
+            (
+                palette.ui.selection_bg.to_color32(),
+                Stroke::new(1.0, stroke_col),
+                palette.ui.accent.to_color32(),
+                palette.ui.text_primary.to_color32(),
+            )
+        } else if pressed {
+            (
+                palette.ui.selection_bg.to_color32(),
+                Stroke::new(1.0, palette.ui.border.to_color32()),
+                palette.ui.text_primary.to_color32(),
+                palette.ui.text_primary.to_color32(),
+            )
+        } else if hovered {
+            (
+                palette.ui.hover_bg.to_color32(),
+                Stroke::new(1.0, palette.ui.border.to_color32().gamma_multiply(0.6)),
+                palette.ui.text_primary.to_color32(),
+                palette.ui.text_primary.to_color32(),
+            )
+        } else {
+            (
+                Color32::TRANSPARENT,
+                Stroke::NONE,
+                palette.ui.text_muted.to_color32(),
+                palette.ui.text_muted.to_color32(),
+            )
+        };
+
+        if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(6),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        if !icon_only {
+            let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, text_color));
+            let cy = rect.center().y;
+            let icon_rect = Rect::from_center_size(
+                pos2(rect.left() + pad_x + icon_size * 0.5, cy),
+                Vec2::splat(icon_size),
+            );
+            paint_toolbar_icon(ui.painter(), icon_rect, icon, icon_color);
+
+            let text_x = rect.left() + pad_x + icon_size + gap;
+            let text_y = cy - galley.size().y * 0.5;
+            ui.painter()
+                .galley(pos2(text_x, text_y), galley, text_color);
+        } else {
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+            paint_toolbar_icon(ui.painter(), icon_rect, icon, icon_color);
+        }
+    }
+
+    response.on_hover_text(tooltip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2091,34 +2974,47 @@ fn render_font_picker(
     font_catalog: &SystemFontCatalog,
     fonts_scanning: bool,
     picker_state: &mut FontPickerState,
+    compact: bool,
     active_palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
 ) {
+    let has_custom = config.editor_font.is_some() || config.preview_font.is_some();
     let icon = icon_atom(
         ToolbarIcon::Font,
-        15.0,
-        active_palette.ui.text_primary.to_color32(),
+        14.0,
+        if has_custom {
+            active_palette.ui.accent.to_color32()
+        } else {
+            active_palette.ui.text_primary.to_color32()
+        },
     );
-    let label_text = RichText::new(i18n.t("toolbar.fonts"))
-        .size(12.5)
-        .color(active_palette.ui.text_primary.to_color32());
     let chevron = icon_atom(
         ToolbarIcon::ChevronDown,
-        11.0,
+        10.0,
         active_palette.ui.text_muted.to_color32(),
     );
-    let has_custom = config.editor_font.is_some() || config.preview_font.is_some();
-    let border_color = if has_custom {
-        active_palette.ui.accent.to_color32()
+    let mut btn = if compact {
+        Button::new((icon, chevron))
     } else {
-        active_palette.ui.border.to_color32()
-    };
-    let btn = Button::new((icon, label_text, chevron))
-        .min_size(vec2(0.0, TOOLBAR_BTN_H))
-        .fill(active_palette.ui.bg_elevated.to_color32())
-        .stroke(Stroke::new(1.0, border_color))
-        .corner_radius(CornerRadius::same(6));
+        let label_text = RichText::new(i18n.t("toolbar.fonts"))
+            .size(12.0)
+            .color(active_palette.ui.text_primary.to_color32());
+        Button::new((icon, label_text, chevron))
+    }
+    .min_size(vec2(0.0, PRIMARY_BTN_H))
+    .corner_radius(CornerRadius::same(6));
+
+    if has_custom {
+        btn = btn
+            .fill(active_palette.ui.selection_bg.to_color32().gamma_multiply(0.65))
+            .stroke(Stroke::new(
+                1.0,
+                active_palette.ui.accent.to_color32().gamma_multiply(0.8),
+            ));
+    } else {
+        btn = btn.frame_when_inactive(false);
+    }
 
     let editor_label = config
         .editor_font
@@ -2134,11 +3030,14 @@ fn render_font_picker(
     );
 
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(8.0, 0.0);
+    let prev_icon_gap = ui.spacing().icon_spacing;
+    ui.spacing_mut().button_padding = vec2(MENU_PAD_X, 0.0);
+    ui.spacing_mut().icon_spacing = MENU_ATOM_GAP;
     let (resp, _) = MenuButton::from_button(btn)
         .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside))
         .ui(ui, |ui| {
             ui.spacing_mut().button_padding = prev_pad;
+            ui.spacing_mut().icon_spacing = prev_icon_gap;
             ui.set_min_width(300.0);
             ui.set_max_width(320.0);
 
@@ -2248,11 +3147,11 @@ fn render_font_picker(
                 if !picker_state.filter.is_empty()
                     && ui
                         .add(
-                            Button::new(
-                                RichText::new("×")
-                                    .size(13.0)
-                                    .color(active_palette.ui.text_primary.to_color32()),
-                            )
+                            Button::new(ui_icons::atom(
+                                UiIcon::Close,
+                                12.0,
+                                active_palette.ui.text_primary.to_color32(),
+                            ))
                             .min_size(vec2(22.0, 22.0))
                             .fill(active_palette.ui.bg_elevated.to_color32())
                             .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
@@ -2406,6 +3305,7 @@ fn render_font_picker(
         });
     resp.on_hover_text(tooltip);
     ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().icon_spacing = prev_icon_gap;
 }
 
 fn render_font_row(
@@ -2480,6 +3380,7 @@ fn render_font_row(
 fn render_theme_picker(
     ui: &mut Ui,
     themes: &ThemeRegistry,
+    compact: bool,
     active_palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
@@ -2488,24 +3389,30 @@ fn render_theme_picker(
         active_palette.ui.bg_app.to_color32(),
         active_palette.ui.accent.to_color32(),
     );
-    let label_text = RichText::new(&active_palette.name)
-        .size(13.0)
-        .color(active_palette.ui.text_primary.to_color32());
     let chevron = icon_atom(
         ToolbarIcon::ChevronDown,
-        11.0,
+        10.0,
         active_palette.ui.text_muted.to_color32(),
     );
-    let btn = Button::new((swatch, label_text, chevron))
-        .min_size(vec2(0.0, TOOLBAR_BTN_H))
-        .fill(active_palette.ui.bg_elevated.to_color32())
-        .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
-        .corner_radius(CornerRadius::same(6));
+    let btn = if compact {
+        Button::new((swatch, chevron))
+    } else {
+        let label_text = RichText::new(&active_palette.name)
+            .size(12.5)
+            .color(active_palette.ui.text_primary.to_color32());
+        Button::new((swatch, label_text, chevron))
+    }
+    .min_size(vec2(0.0, PRIMARY_BTN_H))
+    .frame_when_inactive(false)
+    .corner_radius(CornerRadius::same(6));
 
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(9.0, 0.0);
-    MenuButton::from_button(btn).ui(ui, |ui| {
+    let prev_icon_gap = ui.spacing().icon_spacing;
+    ui.spacing_mut().button_padding = vec2(MENU_PAD_X, 0.0);
+    ui.spacing_mut().icon_spacing = MENU_ATOM_GAP;
+    let (resp, _) = MenuButton::from_button(btn).ui(ui, |ui| {
         ui.spacing_mut().button_padding = prev_pad;
+        ui.spacing_mut().icon_spacing = prev_icon_gap;
         ui.set_min_width(230.0);
 
         let dark_themes: Vec<&ThemePalette> = themes
@@ -2562,41 +3469,52 @@ fn render_theme_picker(
             ui.close();
         }
     });
+    if compact {
+        resp.on_hover_text(&active_palette.name);
+    }
     ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().icon_spacing = prev_icon_gap;
 }
 
 fn render_language_picker(
     ui: &mut Ui,
     locales: &LocaleRegistry,
+    compact: bool,
     active_palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
 ) {
-    let icon = icon_atom(
-        ToolbarIcon::Globe,
-        15.0,
-        active_palette.ui.text_primary.to_color32(),
-    );
     let short_code = i18n.locale_id().to_ascii_uppercase();
     let label_text = RichText::new(short_code)
-        .size(12.0)
+        .size(11.5)
         .strong()
         .color(active_palette.ui.text_primary.to_color32());
     let chevron = icon_atom(
         ToolbarIcon::ChevronDown,
-        11.0,
+        10.0,
         active_palette.ui.text_muted.to_color32(),
     );
-    let btn = Button::new((icon, label_text, chevron))
-        .min_size(vec2(0.0, TOOLBAR_BTN_H))
-        .fill(active_palette.ui.bg_elevated.to_color32())
-        .stroke(Stroke::new(1.0, active_palette.ui.border.to_color32()))
-        .corner_radius(CornerRadius::same(6));
+    let btn = if compact {
+        Button::new((label_text, chevron))
+    } else {
+        let icon = icon_atom(
+            ToolbarIcon::Globe,
+            14.0,
+            active_palette.ui.text_primary.to_color32(),
+        );
+        Button::new((icon, label_text, chevron))
+    }
+    .min_size(vec2(0.0, PRIMARY_BTN_H))
+    .frame_when_inactive(false)
+    .corner_radius(CornerRadius::same(6));
 
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(8.0, 0.0);
+    let prev_icon_gap = ui.spacing().icon_spacing;
+    ui.spacing_mut().button_padding = vec2(MENU_PAD_X, 0.0);
+    ui.spacing_mut().icon_spacing = MENU_ATOM_GAP;
     let (resp, _) = MenuButton::from_button(btn).ui(ui, |ui| {
         ui.spacing_mut().button_padding = prev_pad;
+        ui.spacing_mut().icon_spacing = prev_icon_gap;
         ui.set_min_width(230.0);
 
         theme_section_header(ui, i18n.t("language.section_header"), active_palette);
@@ -2626,6 +3544,7 @@ fn render_language_picker(
     });
     resp.on_hover_text(i18n.t("toolbar.language_tooltip"));
     ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().icon_spacing = prev_icon_gap;
 }
 
 fn render_locale_row(
@@ -2772,7 +3691,7 @@ fn render_theme_row(
 
 fn swatch_atom(bg: Color32, accent: Color32) -> Atom<'static> {
     AtomKind::closure(move |_ui, _args| {
-        let size = Vec2::splat(15.0);
+        let size = Vec2::splat(14.0);
         IntoSizedResult {
             intrinsic_size: size,
             sized: SizedAtomKind::Paint {
@@ -2792,6 +3711,9 @@ fn swatch_atom(bg: Color32, accent: Color32) -> Atom<'static> {
 }
 
 fn icon_atom(icon: ToolbarIcon, px: f32, color: Color32) -> Atom<'static> {
+    if icon == ToolbarIcon::ChevronDown {
+        return ui_icons::atom(UiIcon::ChevronDown, px, color);
+    }
     AtomKind::closure(move |_ui, _args| {
         let size = Vec2::splat(px);
         IntoSizedResult {
@@ -3103,11 +4025,21 @@ fn paint_toolbar_icon(
             painter.circle_filled(p(0.50, 0.50), (s * 0.06).max(1.0), color);
         }
         ToolbarIcon::Outline => {
-            painter.line_segment([p(0.14, 0.26), p(0.76, 0.26)], stroke);
-            painter.circle_filled(p(0.24, 0.50), (s * 0.05).max(1.0), color);
-            painter.line_segment([p(0.36, 0.50), p(0.86, 0.50)], thin_stroke);
-            painter.circle_filled(p(0.24, 0.74), (s * 0.05).max(1.0), color);
-            painter.line_segment([p(0.36, 0.74), p(0.76, 0.74)], thin_stroke);
+            // Classic sidebar panel icon: outer rounded frame + left sidebar strip + lines.
+            let outer = egui::Rect::from_min_max(p(0.12, 0.16), p(0.88, 0.84));
+            let sidebar = egui::Rect::from_min_max(p(0.12, 0.16), p(0.40, 0.84));
+            painter.rect_filled(sidebar, CornerRadius::same(1), color.gamma_multiply(0.18));
+            painter.rect_stroke(
+                outer,
+                CornerRadius::same(2),
+                thin_stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(0.40, 0.16), p(0.40, 0.84)], thin_stroke);
+            painter.line_segment([p(0.20, 0.37), p(0.32, 0.37)], thin_stroke);
+            painter.line_segment([p(0.20, 0.54), p(0.32, 0.54)], thin_stroke);
+            painter.line_segment([p(0.51, 0.38), p(0.78, 0.38)], thin_stroke);
+            painter.line_segment([p(0.51, 0.56), p(0.70, 0.56)], thin_stroke);
         }
         ToolbarIcon::Sync => {
             painter.line_segment([p(0.32, 0.20), p(0.32, 0.78)], thin_stroke);
@@ -3124,6 +4056,24 @@ fn paint_toolbar_icon(
                 [p(0.34, 0.18), p(0.34, 0.82)],
                 Stroke::new(thin_stroke.width, color.gamma_multiply(0.5)),
             );
+        }
+        ToolbarIcon::WordWrap => {
+            // A full line, then a line that runs to the edge and hooks back under itself.
+            painter.line_segment([p(0.14, 0.26), p(0.86, 0.26)], stroke);
+            painter.line(
+                vec![
+                    p(0.14, 0.50),
+                    p(0.72, 0.50),
+                    p(0.82, 0.54),
+                    p(0.86, 0.62),
+                    p(0.82, 0.70),
+                    p(0.72, 0.74),
+                    p(0.50, 0.74),
+                ],
+                stroke,
+            );
+            painter.line(vec![p(0.58, 0.64), p(0.48, 0.74), p(0.58, 0.84)], thin_stroke);
+            painter.line_segment([p(0.14, 0.74), p(0.32, 0.74)], stroke);
         }
         ToolbarIcon::Sun => {
             painter.circle_stroke(p(0.50, 0.50), (s * 0.20).max(2.0), stroke);
@@ -3262,12 +4212,12 @@ fn paint_toolbar_icon(
     }
 }
 
-fn toolbar_separator(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(6.0, TOOLBAR_BTN_H), Sense::hover());
+fn toolbar_separator(ui: &mut Ui, color: Color32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(SEP_W, height), Sense::hover());
     ui.painter().vline(
         rect.center().x,
         rect.top() + 5.0..=rect.bottom() - 5.0,
-        Stroke::new(1.0, color),
+        Stroke::new(1.0, color.gamma_multiply(0.55)),
     );
 }
 
@@ -3483,9 +4433,14 @@ pub fn render_status_bar(
                     let can_zoom_in = zoom.factor < MAX_ZOOM - 1e-4;
                     let can_zoom_out = zoom.factor > MIN_ZOOM + 1e-4;
 
-                    let plus_btn = Button::new(RichText::new("+").size(12.5).strong())
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE);
+                    let plus_btn = Button::new(ui_icons::atom(
+                        UiIcon::Plus,
+                        12.0,
+                        ui_colors.text_primary.to_color32(),
+                    ))
+                    .frame_when_inactive(false)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(vec2(18.0, 18.0));
                     if ui
                         .add_enabled(can_zoom_in, plus_btn)
                         .on_hover_text(i18n.t("status_bar.zoom_in_tooltip"))
@@ -3509,9 +4464,14 @@ pub fn render_status_bar(
                         actions.push(ToolbarAction::ZoomReset);
                     }
 
-                    let minus_btn = Button::new(RichText::new("−").size(12.5).strong())
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE);
+                    let minus_btn = Button::new(ui_icons::atom(
+                        UiIcon::Minus,
+                        12.0,
+                        ui_colors.text_primary.to_color32(),
+                    ))
+                    .frame_when_inactive(false)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(vec2(18.0, 18.0));
                     if ui
                         .add_enabled(can_zoom_out, minus_btn)
                         .on_hover_text(i18n.t("status_bar.zoom_out_tooltip"))
@@ -3532,17 +4492,22 @@ pub fn render_status_bar(
             status_sep(ui, ui_colors.border.to_color32());
 
             let current_ft = doc.file_type();
-            let ft_btn = Button::new(
-                RichText::new(format!("{} ▾", current_ft.localized_name(i18n)))
+            let ft_color = ui_colors.text_muted.to_color32();
+            let ft_btn = Button::new((
+                RichText::new(current_ft.localized_name(i18n))
                     .size(12.5)
-                    .color(ui_colors.text_muted.to_color32()),
-            )
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE);
+                    .color(ft_color),
+                ui_icons::atom(UiIcon::ChevronDown, 11.0, ft_color),
+            ))
+            .frame_when_inactive(false)
+            .corner_radius(CornerRadius::same(4));
             let prev_pad = ui.spacing().button_padding;
-            ui.spacing_mut().button_padding = vec2(4.0, 1.0);
+            let prev_icon_gap = ui.spacing().icon_spacing;
+            ui.spacing_mut().button_padding = vec2(5.0, 1.0);
+            ui.spacing_mut().icon_spacing = 3.0;
             MenuButton::from_button(ft_btn).ui(ui, |ui| {
                 ui.spacing_mut().button_padding = prev_pad;
+                ui.spacing_mut().icon_spacing = prev_icon_gap;
                 ui.set_min_width(140.0);
                 for ft in [
                     FileType::Markdown,
@@ -3574,8 +4539,17 @@ pub fn render_status_bar(
             });
 
             status_sep(ui, ui_colors.border.to_color32());
-            render_encoding_menu(ui, doc, ui_colors.text_muted.to_color32(), prev_pad, i18n, &mut actions);
+            render_encoding_menu(
+                ui,
+                doc,
+                ui_colors.text_muted.to_color32(),
+                prev_pad,
+                prev_icon_gap,
+                i18n,
+                &mut actions,
+            );
             ui.spacing_mut().button_padding = prev_pad;
+            ui.spacing_mut().icon_spacing = prev_icon_gap;
 
             if let Some(status_action) =
                 render_update_status_item(ui, update_state, active_palette, i18n)
@@ -3595,16 +4569,21 @@ fn render_encoding_menu(
     doc: &Document,
     color: Color32,
     menu_padding: egui::Vec2,
+    menu_icon_gap: f32,
     i18n: &I18n,
     actions: &mut Vec<ToolbarAction>,
 ) {
     let current = doc.encoding();
     let label = current.label_with_bom(doc.has_bom());
-    let button = Button::new(RichText::new(format!("{label} ▾")).size(12.5).color(color))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE);
+    let button = Button::new((
+        RichText::new(label.as_str()).size(12.5).color(color),
+        ui_icons::atom(UiIcon::ChevronDown, 11.0, color),
+    ))
+    .frame_when_inactive(false)
+    .corner_radius(CornerRadius::same(4));
     let response = MenuButton::from_button(button).ui(ui, |ui| {
         ui.spacing_mut().button_padding = menu_padding;
+        ui.spacing_mut().icon_spacing = menu_icon_gap;
         ui.set_min_width(180.0);
 
         let has_path = doc.path.is_some();
@@ -3630,9 +4609,16 @@ fn render_encoding_menu(
         }
 
         let plain_utf8 = current == TextEncoding::Utf8 && !doc.has_bom();
+        let can_save_utf8 = has_path && !plain_utf8;
+        let save_utf8_disabled_reason = if !has_path {
+            i18n.t("encoding.reopen_needs_file")
+        } else {
+            i18n.t("encoding.save_as_utf8_hint")
+        };
         if ui
-            .add_enabled(has_path && !plain_utf8, Button::new(i18n.t("encoding.save_as_utf8")))
+            .add_enabled(can_save_utf8, Button::new(i18n.t("encoding.save_as_utf8")))
             .on_hover_text(i18n.t("encoding.save_as_utf8_hint"))
+            .on_disabled_hover_text(save_utf8_disabled_reason)
             .clicked()
         {
             actions.push(ToolbarAction::SaveAsUtf8);
@@ -4131,7 +5117,18 @@ pub fn render_about_modal(
                             .hint_text(i18n.t("about.filter_tpn_hint"))
                             .desired_width(ui.available_width() - 32.0),
                     );
-                    if !tpn_filter.is_empty() && ui.button("×").clicked() {
+                    if !tpn_filter.is_empty()
+                        && ui
+                            .add(
+                                Button::new(ui_icons::atom(
+                                    UiIcon::Close,
+                                    12.0,
+                                    palette.ui.text_primary.to_color32(),
+                                ))
+                                .min_size(vec2(22.0, 22.0)),
+                            )
+                            .clicked()
+                    {
                         tpn_filter.clear();
                     }
                 });
@@ -4405,24 +5402,18 @@ pub fn render_update_toast(
 
                         if allow_close {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                let close_btn = Button::new(
-                                    RichText::new("×")
-                                        .size(15.0)
-                                        .color(palette.ui.text_muted.to_color32()),
+                                if ui_icons::ghost_button(
+                                    ui,
+                                    UiIcon::Close,
+                                    12.5,
+                                    vec2(20.0, 20.0),
+                                    palette,
                                 )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .min_size(vec2(20.0, 20.0));
-                                let prev_pad = ui.spacing().button_padding;
-                                ui.spacing_mut().button_padding = vec2(2.0, 0.0);
-                                if ui
-                                    .add(close_btn)
-                                    .on_hover_text(i18n.t("about.close"))
-                                    .clicked()
+                                .on_hover_text(i18n.t("about.close"))
+                                .clicked()
                                 {
                                     action = Some(UpdateToastAction::Dismiss);
                                 }
-                                ui.spacing_mut().button_padding = prev_pad;
                             });
                         }
                     });
@@ -4829,6 +5820,7 @@ mod tests {
         ToolbarIcon::Outline,
         ToolbarIcon::Sync,
         ToolbarIcon::LineNumbers,
+        ToolbarIcon::WordWrap,
         ToolbarIcon::Sun,
         ToolbarIcon::Moon,
         ToolbarIcon::ChevronDown,
@@ -5189,5 +6181,209 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn pack_groups_into_rows_keeps_groups_intact_and_avoids_orphan_separators() {
+        // 5 groups with separators between them.
+        let groups = vec![
+            (110.0, true),
+            (82.0, true),
+            (54.0, true),
+            (82.0, true),
+            (110.0, false),
+        ];
+
+        // Wide enough for all 5 groups on a single row: 110+14+82+14+54+14+82+14+110 = 494.
+        let rows_wide = pack_groups_into_rows(&groups, 600.0);
+        assert_eq!(rows_wide, vec![vec![0, 1, 2, 3, 4]]);
+
+        // Narrower (320px): groups 0..=2 fit (110+14+82+14+54 = 274), group 3 pushes to row 2.
+        // Crucially, the trailing separator of group 2 is NOT counted at the end of row 1
+        // or at the start of row 2.
+        let rows_mid = pack_groups_into_rows(&groups, 320.0);
+        assert_eq!(rows_mid, vec![vec![0, 1, 2], vec![3, 4]]);
+
+        // Very narrow (140px): each group stays intact on its own row; none is split.
+        let rows_narrow = pack_groups_into_rows(&groups, 140.0);
+        assert_eq!(rows_narrow, vec![vec![0], vec![1], vec![2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn toolbar_adapts_density_and_fits_viewport_across_widths_and_file_types() {
+        let registry = ThemeRegistry::new_with_builtins();
+        let locales = LocaleRegistry::new_with_builtins();
+        let font_catalog = SystemFontCatalog::default();
+        let mut font_picker_state = FontPickerState::default();
+        let palette = registry.get("one-dark").clone();
+        let config = AppConfig::default();
+        let i18n = locales.build_i18n("en");
+        let ctx = egui::Context::default();
+
+        // Check Markdown progressive density transitions across widths.
+        let md_profile = toolbar_profile_for(FileType::Markdown);
+        let left: Vec<&ToolbarGroup> = md_profile
+            .groups
+            .iter()
+            .filter(|g| g.band == ToolbarBand::PrimaryLeft)
+            .collect();
+        let right: Vec<&ToolbarGroup> = md_profile
+            .groups
+            .iter()
+            .filter(|g| g.band == ToolbarBand::PrimaryRight)
+            .collect();
+        let mctx = ToolbarMeasureCtx {
+            file_type: FileType::Markdown,
+            config: &config,
+            active_palette: &palette,
+            i18n: &i18n,
+            is_dirty: false,
+            csv_delimiter: CsvDelimiter::Auto,
+            detected_csv_delimiter: None,
+        };
+
+        let mut densities = Vec::new();
+        for width in [1280.0_f32, 960.0, 680.0, 420.0] {
+            let mut chosen = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let inner_w = width - TOOLBAR_PAD_X * 2.0;
+                chosen = choose_primary_layout(ui, &left, &right, inner_w, &mctx).map(|(d, _)| d);
+            });
+            out.textures_delta.clear();
+            densities.push(chosen);
+        }
+        assert_eq!(
+            densities,
+            vec![
+                Some(ToolbarDensity::Spacious),
+                Some(ToolbarDensity::Balanced),
+                Some(ToolbarDensity::Compact),
+                None,
+            ],
+            "Markdown primary bar should step cleanly Spacious -> Balanced -> Compact -> Wrapped"
+        );
+
+        // Render full toolbar at multiple widths and verify height + zero horizontal overflow.
+        for width in [1440.0_f32, 1280.0, 960.0, 680.0, 420.0] {
+            for ft in [
+                FileType::Markdown,
+                FileType::Mermaid,
+                FileType::Json,
+                FileType::Csv,
+                FileType::PlainText,
+            ] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                let mut panel_rect = Rect::NOTHING;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let resp = egui::Panel::top("test_top_toolbar")
+                        .frame(Frame::new().inner_margin(Margin::ZERO))
+                        .show_separator_line(false)
+                        .show(ui, |ui| {
+                            render_top_toolbar(
+                                ui,
+                                ft,
+                                &config,
+                                &registry,
+                                &locales,
+                                &font_catalog,
+                                false,
+                                &mut font_picker_state,
+                                &palette,
+                                &i18n,
+                                false,
+                                false,
+                                &UpdateState::Idle,
+                                EditCapabilities::default(),
+                                ft.default_structured_mode(),
+                                CsvDelimiter::Auto,
+                                Some(b','),
+                                true,
+                            );
+                        });
+                    panel_rect = resp.response.rect;
+                });
+                out.textures_delta.clear();
+
+                // Never overflow past the viewport width at any tested width.
+                assert!(
+                    panel_rect.right() <= width + 2.0,
+                    "toolbar overflowed at width={width} for {ft:?}: right={}",
+                    panel_rect.right()
+                );
+
+                // At default 1280px, PlainText is a single compact band (~38px),
+                // and Markdown/structured types are a clean 2-band ribbon (~73px).
+                if (width - 1280.0).abs() < 1.0 {
+                    if ft == FileType::PlainText {
+                        assert!(
+                            panel_rect.height() <= 44.0,
+                            "PlainText should be single-band at 1280px, got height={}",
+                            panel_rect.height()
+                        );
+                    } else {
+                        assert!(
+                            panel_rect.height() <= 80.0,
+                            "{ft:?} should fit cleanly in 2 compact bands at 1280px, got height={}",
+                            panel_rect.height()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_chip_uses_theme_text_color_on_light_themes() {
+        let registry = ThemeRegistry::new_with_builtins();
+        let light = registry.get("github-light").clone();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            toggle_chip(
+                ui,
+                ToolbarIcon::LineNumbers,
+                "Lines",
+                true,
+                "Lines",
+                false,
+                PRIMARY_BTN_H,
+                &light,
+            );
+            toggle_chip(
+                ui,
+                ToolbarIcon::WordWrap,
+                "Wrap",
+                false,
+                "Wrap",
+                false,
+                PRIMARY_BTN_H,
+                &light,
+            );
+        });
+        let mut text_shapes = 0;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text_shape) = &clipped.shape {
+                text_shapes += 1;
+                for section in &text_shape.galley.job.sections {
+                    assert_ne!(
+                        section.format.color,
+                        Color32::WHITE,
+                        "toggle_chip must bake theme text_color instead of Color32::WHITE"
+                    );
+                }
+            }
+        }
+        assert!(text_shapes >= 2, "expected painted text shapes for both chips");
+        out.textures_delta.clear();
     }
 }

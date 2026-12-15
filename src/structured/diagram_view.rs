@@ -1076,10 +1076,14 @@ impl DiagramViewState {
 
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("−").size(font_sz).color(fg))
-                            .fill(btn_bg)
-                            .stroke(border)
-                            .corner_radius(CornerRadius::same(4)),
+                        egui::Button::new(crate::ui_icons::atom(
+                            crate::ui_icons::UiIcon::Minus,
+                            font_sz.clamp(11.0, 14.0),
+                            fg,
+                        ))
+                        .fill(btn_bg)
+                        .stroke(border)
+                        .corner_radius(CornerRadius::same(4)),
                     )
                     .clicked()
                 {
@@ -1099,10 +1103,14 @@ impl DiagramViewState {
 
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("+").size(font_sz).color(fg))
-                            .fill(btn_bg)
-                            .stroke(border)
-                            .corner_radius(CornerRadius::same(4)),
+                        egui::Button::new(crate::ui_icons::atom(
+                            crate::ui_icons::UiIcon::Plus,
+                            font_sz.clamp(11.0, 14.0),
+                            fg,
+                        ))
+                        .fill(btn_bg)
+                        .stroke(border)
+                        .corner_radius(CornerRadius::same(4)),
                     )
                     .clicked()
                 {

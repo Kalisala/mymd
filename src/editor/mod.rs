@@ -232,6 +232,9 @@ pub struct EditorState {
     font_generation: u64,
     /// Typing an opening bracket or quote also inserts its partner.
     pub auto_close: bool,
+    /// Long lines run on and the editor scrolls sideways instead of soft-wrapping. Stored
+    /// inverted so the derived `Default` keeps wrapping on.
+    no_wrap: bool,
 }
 
 impl EditorState {
@@ -2085,7 +2088,8 @@ impl EditorState {
         let avail_rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(avail_rect, CornerRadius::ZERO, editor_bg);
 
-        let mut scroll_area = ScrollArea::vertical()
+        let no_wrap = self.no_wrap;
+        let mut scroll_area = if no_wrap { ScrollArea::both() } else { ScrollArea::vertical() }
             .id_salt(("mymd_editor_scroll", self.tab_id))
             .wheel_scroll_multiplier(vec2(1.0, 1.6))
             .auto_shrink([false, false]);
@@ -2164,6 +2168,7 @@ impl EditorState {
                 let editor_width = ui.available_width().max(40.0);
                 let mut layouter_calls = 0usize;
                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let wrap_width = if no_wrap { f32::INFINITY } else { wrap_width };
                     let s = buf.as_str();
                     let wrap_width_px = wrap_width.max(0.0).round() as u32;
                     let buf_hash = if layouter_calls == 0 && s.len() == initial_text_len {
@@ -2295,6 +2300,35 @@ impl EditorState {
             });
 
             let te_output = te_output_opt.expect("TextEdit always runs inside horizontal_top");
+
+            if no_wrap {
+                // Pin the gutter to the viewport's left edge while the text scrolls sideways
+                // under it (the gutter paints an opaque background over the text).
+                let clip_left = ui.clip_rect().left();
+                gutter_x_range = gutter_x_range.map(|(left, right)| {
+                    let shift = (clip_left - left).max(0.0);
+                    (left + shift, right + shift)
+                });
+
+                // When the caret moves, keep it clear of the pinned gutter: egui's own reveal
+                // only keeps it inside the viewport, which includes the strip under the gutter.
+                let moved = te_output.cursor_range.map(|r| r.primary.index.0);
+                if let Some(caret_char) = moved
+                    && (caret_char != cursor_char_snapshot || te_output.response.changed())
+                    && te_output.response.has_focus()
+                {
+                    let caret = te_output
+                        .galley
+                        .pos_from_cursor(CCursor::new(caret_char))
+                        .translate(te_output.galley_pos.to_vec2());
+                    const PAD: f32 = 24.0;
+                    let target = Rect::from_min_max(
+                        pos2(caret.left() - gutter_width - PAD, caret.top()),
+                        pos2(caret.right() + PAD, caret.bottom()),
+                    );
+                    ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
+                }
+            }
 
             // Compute exact scroll offset to center the jumped cursor target inside the ScrollArea.
             if pending_scroll_to_cursor {
@@ -3089,6 +3123,15 @@ impl EditorState {
             0.0,
         );
         true
+    }
+
+    /// Soft-wrap long lines (`true`) or let them run on with horizontal scrolling (`false`).
+    pub fn set_word_wrap(&mut self, wrap: bool) {
+        self.no_wrap = !wrap;
+    }
+
+    pub fn word_wrap(&self) -> bool {
+        !self.no_wrap
     }
 
     /// Replace the `[[` completion candidates when their revision changes.
@@ -4004,6 +4047,43 @@ mod tests {
     }
 
     #[test]
+    fn word_wrap_off_keeps_long_lines_on_one_row() {
+        let palette = highlighter::test_helpers::dummy_palette();
+        let i18n = I18n::default();
+        let mut text = "word ".repeat(400);
+        let rows_for = |ed: &mut EditorState, text: &mut String| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ed.show_for_file_type(
+                    ui,
+                    text,
+                    FileType::PlainText,
+                    CsvDelimiter::Auto,
+                    true,
+                    None,
+                    &[],
+                    &palette,
+                    ZoomState::default(),
+                    true,
+                    &i18n,
+                );
+            });
+            out.textures_delta.clear();
+            ed.cached_galley_for(text).expect("galley cached").rows.len()
+        };
+
+        let mut ed = EditorState::new();
+        assert!(ed.word_wrap(), "wrapping is on by default");
+        assert!(rows_for(&mut ed, &mut text) > 1, "a 2000-char line wraps");
+
+        ed.set_word_wrap(false);
+        assert_eq!(rows_for(&mut ed, &mut text), 1, "no-wrap keeps it on one row");
+
+        ed.set_word_wrap(true);
+        assert!(rows_for(&mut ed, &mut text) > 1, "turning wrap back on re-wraps");
+    }
+
+    #[test]
     fn show_for_file_type_gates_intellisense_and_updates_galley_cache() {
         let palette = highlighter::test_helpers::dummy_palette();
         let mut ed = EditorState::new();
@@ -4778,7 +4858,7 @@ mod tests {
 ".to_owned();
         let open = text.find("(3)").unwrap();
         ed.pending_cursor = Some((open + 1, open + 1));
-        let mut frame = |ed: &mut EditorState, text: &mut String| {
+        let frame = |ed: &mut EditorState, text: &mut String| {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),

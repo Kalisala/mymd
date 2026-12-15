@@ -236,15 +236,30 @@ fn render_header_bar(
                 // Hunk navigation
                 let hunk_count = session.diff.hunks.len();
                 let nav_enabled = hunk_count > 0;
+                let nav_fg = palette.ui.text_primary.to_color32();
                 if ui
-                    .add_enabled(nav_enabled, Button::new("▲"))
+                    .add_enabled(
+                        nav_enabled,
+                        Button::new(crate::ui_icons::atom(
+                            crate::ui_icons::UiIcon::ChevronUp,
+                            13.0,
+                            nav_fg,
+                        )),
+                    )
                     .on_hover_text(i18n.t("compare.prev_change"))
                     .clicked()
                 {
                     session.prev_hunk();
                 }
                 if ui
-                    .add_enabled(nav_enabled, Button::new("▼"))
+                    .add_enabled(
+                        nav_enabled,
+                        Button::new(crate::ui_icons::atom(
+                            crate::ui_icons::UiIcon::ChevronDown,
+                            13.0,
+                            nav_fg,
+                        )),
+                    )
                     .on_hover_text(i18n.t("compare.next_change"))
                     .clicked()
                 {
@@ -841,7 +856,11 @@ pub fn render_compare_view(
                                 } else {
                                     palette.ui.text_primary.to_color32()
                                 };
-                                let arrow = if session.swapped { "←" } else { "→" };
+                                let arrow_icon = if session.swapped {
+                                    crate::ui_icons::UiIcon::ArrowLeft
+                                } else {
+                                    crate::ui_icons::UiIcon::ArrowRight
+                                };
                                 p.rect_filled(btn_rect, CornerRadius::same(3), bg);
                                 p.rect_stroke(
                                     btn_rect,
@@ -849,13 +868,7 @@ pub fn render_compare_view(
                                     Stroke::new(1.0, border),
                                     StrokeKind::Inside,
                                 );
-                                p.text(
-                                    btn_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    arrow,
-                                    FontId::proportional(11.5),
-                                    fg,
-                                );
+                                crate::ui_icons::paint(ui, arrow_icon, btn_rect.center(), 12.0, fg);
                                 if resp.clicked() {
                                     apply_hunk_idx = Some(hunk_idx);
                                 }
