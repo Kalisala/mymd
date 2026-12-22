@@ -52,6 +52,9 @@ mermaid_export_svg_tooltip = "Exporter le diagramme Mermaid en SVG"
 mermaid_templates = "Modèles"
 mermaid_templates_tooltip = "Insérer un modèle de diagramme Mermaid (24 types pris en charge)"
 mermaid_theme_tooltip = "Choisir un thème Mermaid intégré ou un style personnalisé"
+insert_mermaid = "Mermaid"
+insert_mermaid_tooltip = "Insérer un diagramme Mermaid"
+zen_mode_tooltip = "Mode Zen (F11 / Ctrl+Shift+Z)"
 csv_header = "En-tête"
 csv_header_tooltip = "Utiliser la première ligne comme en-têtes de colonnes"
 csv_delim_prefix = "Délim : {value}"
@@ -679,3 +682,7 @@ save_as_utf8_hint = "Convertir ce fichier en UTF-8 (sans BOM) et l’enregistrer
 tooltip = "Encodage : {encoding}. Cliquez pour rouvrir avec un autre encodage ou convertir en UTF-8."
 cant_save_title = "Impossible d’enregistrer dans cet encodage"
 cant_save_body = "Ce fichier est en {encoding}, qui ne peut pas stocker le caractère \"{char}\". L’enregistrer en UTF-8 à la place ?\n\nChoisissez Non pour annuler l’enregistrement."
+
+[zen]
+exit_button = "Quitter Zen (Esc)"
+exit_tooltip = "Quitter le Mode Zen (Esc / F11 / Ctrl+Shift+Z)"

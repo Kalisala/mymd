@@ -217,6 +217,17 @@ fn sanitize_theme_filename(id: &str) -> String {
     }
 }
 
+fn blend_color32(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { ((x as f32) + ((y as f32) - (x as f32)) * t).round() as u8 };
+    egui::Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
 /// Apply the given `ThemePalette` to an `egui::Context`'s global visuals.
 pub fn apply_egui_visuals(ctx: &egui::Context, palette: &ThemePalette) {
     // On Windows we apply the native title bar theme directly via DWM
@@ -239,10 +250,12 @@ pub fn apply_egui_visuals(ctx: &egui::Context, palette: &ThemePalette) {
 
     let ui = &palette.ui;
     let border_color = ui.border.to_color32();
+    let soft_border = border_color.gamma_multiply(0.85);
     let text_primary = ui.text_primary.to_color32();
     let text_muted = ui.text_muted.to_color32();
     let accent = ui.accent.to_color32();
     let hover_bg = ui.hover_bg.to_color32();
+    let hover_border = blend_color32(border_color, accent, 0.55);
     let selection_bg = ui.selection_bg.to_color32();
 
     visuals.panel_fill = ui.bg_panel.to_color32();
@@ -261,34 +274,78 @@ pub fn apply_egui_visuals(ctx: &egui::Context, palette: &ThemePalette) {
     visuals.error_fg_color = ui.danger.to_color32();
 
     visuals.window_stroke = egui::Stroke::new(1.0, border_color);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    visuals.window_shadow = match palette.mode {
+        ThemeMode::Dark => egui::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(120),
+        },
+        ThemeMode::Light => egui::Shadow {
+            offset: [0, 6],
+            blur: 20,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(36),
+        },
+    };
+    visuals.popup_shadow = match palette.mode {
+        ThemeMode::Dark => egui::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(96),
+        },
+        ThemeMode::Light => egui::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(28),
+        },
+    };
     visuals.text_cursor.stroke = egui::Stroke::new(2.0, palette.editor.caret.to_color32());
+
+    let widget_radius = egui::CornerRadius::same(6);
 
     visuals.widgets.noninteractive.bg_fill = ui.bg_panel.to_color32();
     visuals.widgets.noninteractive.weak_bg_fill = ui.bg_toolbar.to_color32();
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border_color);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, text_muted);
+    visuals.widgets.noninteractive.corner_radius = widget_radius;
 
     visuals.widgets.inactive.bg_fill = ui.bg_elevated.to_color32();
     visuals.widgets.inactive.weak_bg_fill = ui.bg_toolbar.to_color32();
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border_color);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, soft_border);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, text_primary);
+    visuals.widgets.inactive.corner_radius = widget_radius;
 
     visuals.widgets.hovered.bg_fill = hover_bg;
     visuals.widgets.hovered.weak_bg_fill = hover_bg;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, text_primary);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, hover_border);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, text_primary);
+    visuals.widgets.hovered.corner_radius = widget_radius;
 
     visuals.widgets.active.bg_fill = selection_bg;
     visuals.widgets.active.weak_bg_fill = selection_bg;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0, text_primary);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.25, text_primary);
+    visuals.widgets.active.corner_radius = widget_radius;
 
     visuals.widgets.open.bg_fill = ui.bg_elevated.to_color32();
     visuals.widgets.open.weak_bg_fill = hover_bg;
     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, accent);
     visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, text_primary);
+    visuals.widgets.open.corner_radius = widget_radius;
 
     ctx.set_visuals(visuals);
+    ctx.global_style_mut(|style| {
+        let mut scroll = egui::style::ScrollStyle::floating();
+        scroll.bar_width = 7.0;
+        scroll.bar_inner_margin = 2.0;
+        scroll.bar_outer_margin = 2.0;
+        style.spacing.scroll = scroll;
+    });
 }
 
 /// Convert an `RgbColor` to a Win32 `COLORREF` (`0x00BBGGRR`).
@@ -566,7 +623,7 @@ fn one_dark() -> ThemePalette {
             bg_elevated: rgb(0x2c, 0x31, 0x3c),
             border: rgb(0x3e, 0x44, 0x51),
             text_primary: rgb(0xd7, 0xda, 0xe0),
-            text_muted: rgb(0x7f, 0x84, 0x8e),
+            text_muted: rgb(0x8e, 0x95, 0xa2),
             accent: rgb(0x61, 0xaf, 0xef),
             accent_text: rgb(0x18, 0x1a, 0x1f),
             selection_bg: rgb(0x3e, 0x44, 0x51),
@@ -578,7 +635,7 @@ fn one_dark() -> ThemePalette {
         editor: EditorColors {
             bg: rgb(0x28, 0x2c, 0x34),
             gutter_bg: rgb(0x23, 0x27, 0x2e),
-            gutter_text: rgb(0x5c, 0x63, 0x70),
+            gutter_text: rgb(0x6e, 0x76, 0x85),
             active_line_bg: rgb(0x2c, 0x31, 0x3c),
             text: rgb(0xab, 0xb2, 0xbf),
             heading: rgb(0xe0, 0x6c, 0x75),
@@ -622,7 +679,7 @@ fn one_dark() -> ThemePalette {
             border: rgb(0x3e, 0x44, 0x51),
             selected_bg: rgb(0x32, 0x38, 0x42),
             text: rgb(0xd7, 0xda, 0xe0),
-            detail_text: rgb(0x7f, 0x84, 0x8e),
+            detail_text: rgb(0x8e, 0x95, 0xa2),
             badge_snippet: rgb(0xc6, 0x78, 0xdd),
             badge_heading: rgb(0xe0, 0x6c, 0x75),
             badge_lang: rgb(0x56, 0xb6, 0xc2),
@@ -738,7 +795,7 @@ fn tokyo_night() -> ThemePalette {
         editor: EditorColors {
             bg: rgb(0x1a, 0x1b, 0x26),
             gutter_bg: rgb(0x16, 0x16, 0x1e),
-            gutter_text: rgb(0x4b, 0x52, 0x78),
+            gutter_text: rgb(0x60, 0x68, 0x94),
             active_line_bg: rgb(0x24, 0x28, 0x3b),
             text: rgb(0xc0, 0xca, 0xf5),
             heading: rgb(0x7a, 0xa2, 0xf7),
@@ -898,7 +955,7 @@ fn nord() -> ThemePalette {
         editor: EditorColors {
             bg: rgb(0x2e, 0x34, 0x40),
             gutter_bg: rgb(0x27, 0x2c, 0x36),
-            gutter_text: rgb(0x61, 0x6e, 0x88),
+            gutter_text: rgb(0x73, 0x81, 0x9d),
             active_line_bg: rgb(0x3b, 0x42, 0x52),
             text: rgb(0xd8, 0xde, 0xe9),
             heading: rgb(0x88, 0xc0, 0xd0),
@@ -960,17 +1017,17 @@ fn github_light() -> ThemePalette {
         mode: ThemeMode::Light,
         syntect_theme: "InspiredGitHub".to_owned(),
         ui: UiColors {
-            bg_app: rgb(0xf6, 0xf8, 0xfa),
-            bg_panel: rgb(0xff, 0xff, 0xff),
-            bg_toolbar: rgb(0xf6, 0xf8, 0xfa),
+            bg_app: rgb(0xec, 0xef, 0xf4),
+            bg_panel: rgb(0xf6, 0xf8, 0xfa),
+            bg_toolbar: rgb(0xf0, 0xf3, 0xf7),
             bg_elevated: rgb(0xff, 0xff, 0xff),
             border: rgb(0xd0, 0xd7, 0xde),
             text_primary: rgb(0x1f, 0x23, 0x28),
-            text_muted: rgb(0x65, 0x6d, 0x76),
+            text_muted: rgb(0x57, 0x60, 0x6a),
             accent: rgb(0x09, 0x69, 0xda),
             accent_text: rgb(0xff, 0xff, 0xff),
             selection_bg: rgb(0xb6, 0xe3, 0xff),
-            hover_bg: rgb(0xea, 0xee, 0xf2),
+            hover_bg: rgb(0xe6, 0xeb, 0xf1),
             danger: rgb(0xcf, 0x22, 0x2e),
             success: rgb(0x1a, 0x7f, 0x37),
             warning: rgb(0x9a, 0x67, 0x00),
@@ -1040,13 +1097,13 @@ fn catppuccin_latte() -> ThemePalette {
         mode: ThemeMode::Light,
         syntect_theme: "base16-ocean.light".to_owned(),
         ui: UiColors {
-            bg_app: rgb(0xe6, 0xe9, 0xef),
-            bg_panel: rgb(0xef, 0xf1, 0xf5),
+            bg_app: rgb(0xdc, 0xe0, 0xe8),
+            bg_panel: rgb(0xea, 0xed, 0xf3),
             bg_toolbar: rgb(0xe6, 0xe9, 0xef),
             bg_elevated: rgb(0xff, 0xff, 0xff),
             border: rgb(0xcc, 0xd0, 0xda),
             text_primary: rgb(0x4c, 0x4f, 0x69),
-            text_muted: rgb(0x6c, 0x6f, 0x85),
+            text_muted: rgb(0x5c, 0x5f, 0x77),
             accent: rgb(0x1e, 0x66, 0xf5),
             accent_text: rgb(0xff, 0xff, 0xff),
             selection_bg: rgb(0xbc, 0xc0, 0xcc),
@@ -1120,13 +1177,13 @@ fn solarized_light() -> ThemePalette {
         mode: ThemeMode::Light,
         syntect_theme: "Solarized (light)".to_owned(),
         ui: UiColors {
-            bg_app: rgb(0xee, 0xe8, 0xd5),
-            bg_panel: rgb(0xfd, 0xf6, 0xe3),
+            bg_app: rgb(0xe6, 0xdf, 0xcb),
+            bg_panel: rgb(0xf6, 0xef, 0xe0),
             bg_toolbar: rgb(0xee, 0xe8, 0xd5),
             bg_elevated: rgb(0xfd, 0xf6, 0xe3),
             border: rgb(0xd3, 0xcb, 0xb7),
             text_primary: rgb(0x47, 0x5a, 0x61),
-            text_muted: rgb(0x83, 0x94, 0x96),
+            text_muted: rgb(0x65, 0x7b, 0x83),
             accent: rgb(0x26, 0x8b, 0xd2),
             accent_text: rgb(0xfd, 0xf6, 0xe3),
             selection_bg: rgb(0xd6, 0xcf, 0xb9),
@@ -1406,5 +1463,24 @@ mod tests {
     fn rgb_to_win32_colorref_packs_bgr_order() {
         assert_eq!(rgb_to_win32_colorref(RgbColor::rgb(0x12, 0x34, 0x56)), 0x0056_3412);
         assert_eq!(rgb_to_win32_colorref(RgbColor::rgb(0xf6, 0xf8, 0xfa)), 0x00fa_f8f6);
+    }
+
+    #[test]
+    fn builtin_themes_separate_tab_well_and_light_surfaces() {
+        let registry = ThemeRegistry::new_with_builtins();
+        for palette in registry.all() {
+            assert_ne!(
+                palette.ui.bg_app, palette.editor.bg,
+                "theme '{}' tab-bar well (bg_app) should differ from active tab (editor.bg)",
+                palette.id
+            );
+            if palette.mode == ThemeMode::Light {
+                assert_ne!(
+                    palette.ui.bg_panel, palette.editor.bg,
+                    "light theme '{}' should layer sidebar panel (bg_panel) distinctly from editor canvas",
+                    palette.id
+                );
+            }
+        }
     }
 }

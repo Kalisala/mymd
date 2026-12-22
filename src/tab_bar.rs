@@ -35,6 +35,8 @@ pub struct TabBarState {
     dragging_idx: Option<usize>,
     drag_start_x: f32,
     drag_active: bool,
+    last_active_idx: Option<usize>,
+    pending_scroll_x: Option<f32>,
 }
 
 pub fn render_tab_bar(
@@ -49,7 +51,7 @@ pub fn render_tab_bar(
     let mut actions = Vec::new();
     let titles = disambiguated_titles(tabs);
 
-    let bg_bar = palette.ui.bg_panel.to_color32();
+    let bg_bar = palette.ui.bg_app.to_color32();
     let bg_active = palette.editor.bg.to_color32();
     let bg_hover = palette.ui.hover_bg.to_color32();
     let border = palette.ui.border.to_color32();
@@ -76,6 +78,9 @@ pub fn render_tab_bar(
 
     let mut tab_rects: Vec<Rect> = Vec::with_capacity(tabs.len());
 
+    let active_changed = state.last_active_idx != Some(active_idx);
+    state.last_active_idx = Some(active_idx);
+
     ui.allocate_ui_with_layout(
         vec2(bar_rect.width(), TAB_BAR_HEIGHT),
         Layout::left_to_right(Align::Center),
@@ -83,15 +88,19 @@ pub fn render_tab_bar(
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
             // Horizontally scrollable tab strip.
+            let tabs_strip_rect = Rect::from_min_size(ui.cursor().min, vec2(tabs_area_w, TAB_BAR_HEIGHT));
             ui.allocate_ui_with_layout(
                 vec2(tabs_area_w, TAB_BAR_HEIGHT),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ScrollArea::horizontal()
+                    let mut scroll = ScrollArea::horizontal()
                         .id_salt("mymd_tab_bar_scroll")
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
+                        .auto_shrink([false, true]);
+                    if let Some(target_x) = state.pending_scroll_x.take() {
+                        scroll = scroll.horizontal_scroll_offset(target_x.max(0.0));
+                    }
+                    let scroll_out = scroll.show(ui, |ui| {
                             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                             for (idx, tab) in tabs.iter().enumerate() {
                                 let is_active = idx == active_idx;
@@ -112,6 +121,9 @@ pub fn render_tab_bar(
                                     vec2(tab_w, TAB_BAR_HEIGHT),
                                     Sense::click_and_drag(),
                                 );
+                                if is_active && active_changed {
+                                    resp.scroll_to_me(None);
+                                }
                                 tab_rects.push(rect);
 
                                 let hovered = resp.hovered();
@@ -335,6 +347,44 @@ pub fn render_tab_bar(
                                 });
                             }
                         });
+
+                    // Map vertical wheel over the tab strip to horizontal scroll when overflowing.
+                    let content_w = scroll_out.content_size.x;
+                    let viewport_w = scroll_out.inner_rect.width();
+                    let max_scroll = (content_w - viewport_w).max(0.0);
+                    let cur_offset = scroll_out.state.clamped_offset().x;
+                    if max_scroll > 1.0 {
+                        let pointer_over_strip = ui
+                            .input(|i| i.pointer.hover_pos())
+                            .is_some_and(|p| tabs_strip_rect.contains(p));
+                        if pointer_over_strip {
+                            let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
+                            if wheel_y.abs() > 0.1 {
+                                let next_x = (cur_offset - wheel_y).clamp(0.0, max_scroll);
+                                if (next_x - cur_offset).abs() > 0.1 {
+                                    state.pending_scroll_x = Some(next_x);
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        }
+
+                        // Subtle edge-fade gradients indicating off-screen tabs.
+                        let fade_w = 24.0_f32.min(viewport_w * 0.25);
+                        if cur_offset > 1.0 {
+                            let left_fade = Rect::from_min_max(
+                                pos2(tabs_strip_rect.min.x, tabs_strip_rect.min.y),
+                                pos2(tabs_strip_rect.min.x + fade_w, tabs_strip_rect.max.y - 1.0),
+                            );
+                            paint_horizontal_fade(ui.painter(), left_fade, bg_bar, Color32::TRANSPARENT);
+                        }
+                        if cur_offset < max_scroll - 1.0 {
+                            let right_fade = Rect::from_min_max(
+                                pos2(tabs_strip_rect.max.x - fade_w, tabs_strip_rect.min.y),
+                                pos2(tabs_strip_rect.max.x, tabs_strip_rect.max.y - 1.0),
+                            );
+                            paint_horizontal_fade(ui.painter(), right_fade, Color32::TRANSPARENT, bg_bar);
+                        }
+                    }
                 },
             );
 
@@ -447,6 +497,17 @@ fn compute_drop_index(rects: &[Rect], x: f32) -> usize {
         }
     }
     rects.len()
+}
+
+fn paint_horizontal_fade(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(rect.right_top(), right);
+    mesh.colored_vertex(rect.right_bottom(), right);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[cfg(test)]

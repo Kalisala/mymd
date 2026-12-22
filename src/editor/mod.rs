@@ -58,6 +58,30 @@ pub enum EditorContextAction {
     DataTool(DataToolAction),
 }
 
+/// Build a fenced ```` ```mermaid ```` block for insertion at `start_byte..end_byte` in `text`,
+/// returning `(insertion_text, caret_offset_chars)` where `caret_offset_chars` places the caret
+/// at the start of the inserted diagram body so the user can edit immediately.
+pub fn build_fenced_mermaid_insertion(
+    text: &str,
+    start_byte: usize,
+    end_byte: usize,
+    template_body: &str,
+) -> (String, usize) {
+    let start_byte = start_byte.min(text.len());
+    let end_byte = end_byte.clamp(start_byte, text.len());
+    let needs_leading_nl = start_byte > 0 && !text[..start_byte].ends_with('\n');
+    let leading = if needs_leading_nl { "\n" } else { "" };
+    let trailing = if text[end_byte..].starts_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let body = template_body.trim_matches(['\r', '\n']);
+    let snippet = format!("{leading}```mermaid\n{body}\n```{trailing}");
+    let caret_offset_chars = leading.chars().count() + "```mermaid\n".chars().count();
+    (snippet, caret_offset_chars)
+}
+
 pub fn reveal_in_preview_label<'a>(
     file_type: FileType,
     structured_mode: StructuredViewMode,
@@ -323,6 +347,14 @@ impl EditorState {
 
     pub fn multi_selection(&self) -> Option<&MultiSelection> {
         self.multi_selection.as_ref()
+    }
+
+    pub fn is_popup_open(&self) -> bool {
+        self.popup_open
+    }
+
+    pub fn has_selection_overlay(&self) -> bool {
+        self.rect_selection.is_some() || self.multi_selection.is_some()
     }
 
     fn clear_multi_selection(&mut self) {
@@ -2152,7 +2184,9 @@ impl EditorState {
             let min_viewport_h = ui.available_height().max(120.0);
             let mut te_output_opt = None;
             let mut gutter_x_range: Option<(f32, f32)> = None;
+            let active_line_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
             let diff_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
+            let find_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
             let bracket_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
             let rect_sel_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
             let multi_sel_bg_shape_idx = ui.painter().add(egui::Shape::Noop);
@@ -2388,6 +2422,14 @@ impl EditorState {
                 None
             };
 
+            paint_active_line_background(
+                ui,
+                active_line_bg_shape_idx,
+                &te_output,
+                active_line_for_gutter,
+                palette,
+            );
+
             if let Some(line_diff) = line_diff_ref {
                 paint_diff_background_tints(ui, diff_bg_shape_idx, &te_output, line_diff, palette);
             }
@@ -2399,17 +2441,12 @@ impl EditorState {
                     hash_str(text)
                 };
                 find.refresh(text, post_hash);
-                let plain = rect_selection_snapshot.is_none() && multi_selection_snapshot.is_none();
-                let focused = te_output.response.has_focus();
                 find::paint_find_hits(
                     ui,
+                    find_bg_shape_idx,
                     &te_output,
                     &find,
-                    &find::SelectionLayers {
-                        linear: te_output.cursor_range.filter(|_| plain && focused),
-                        rect: rect_selection_snapshot,
-                        multi: multi_selection_snapshot.as_ref(),
-                    },
+                    palette,
                 );
             }
 
@@ -2752,6 +2789,7 @@ impl EditorState {
             te_output.galley_pos,
             scroll_output.inner_rect,
             !ctx_menu_open,
+            palette,
             i18n,
         ) {
             changed = true;
@@ -2824,6 +2862,44 @@ impl EditorState {
                 .push_patches(vec![patch], before_cursor, after_cursor, EditKind::Discrete, 0.0);
         }
         mutated
+    }
+
+    /// Insert a fenced ```` ```mermaid ```` block containing `template_body` at the active caret
+    /// or selection, recording an undo step and placing the caret inside the diagram body.
+    pub fn insert_mermaid_block(&mut self, text: &mut String, template_body: &str) -> bool {
+        let before_cursor = self.current_cursor_pair(text);
+        let old_text = text.clone();
+        self.rect_selection = None;
+        self.rect_drag_active = false;
+        self.rect_drag_anchor_x = None;
+        self.clear_multi_selection();
+        self.popup_open = false;
+
+        let (start_char, end_char) = self.active_char_range(text);
+        let start_byte = char_to_byte(text, start_char);
+        let end_byte = char_to_byte(text, end_char);
+        let (snippet, caret_offset_chars) =
+            build_fenced_mermaid_insertion(text, start_byte, end_byte, template_body);
+
+        text.replace_range(start_byte..end_byte, &snippet);
+        let caret = start_char + caret_offset_chars;
+        self.cursor_char = caret;
+        self.selection_range = None;
+        self.pending_cursor = Some((caret, caret));
+        self.pending_focus = true;
+        self.pending_scroll_to_cursor = true;
+
+        if let Some(patch) = TextPatch::from_diff(&old_text, text) {
+            let after_cursor = self.current_cursor_pair(text);
+            self.undo_stack.push_patches(
+                vec![patch],
+                before_cursor,
+                after_cursor,
+                EditKind::Discrete,
+                0.0,
+            );
+        }
+        true
     }
 
     fn apply_format_action_inner(&mut self, text: &mut String, action: FormatAction) -> bool {
@@ -3493,6 +3569,35 @@ fn collect_visible_logical_lines(
     }
 
     (result, line_idx, cur_bot, reached_end)
+}
+
+/// Paint the active logical line background across the full editor canvas BEHIND `TextEdit` text.
+fn paint_active_line_background(
+    ui: &egui::Ui,
+    bg_shape_idx: egui::layers::ShapeIdx,
+    te_output: &egui::text_edit::TextEditOutput,
+    active_line_1based: usize,
+    palette: &ThemePalette,
+) {
+    let target_idx = active_line_1based.saturating_sub(1);
+    let clip = ui.clip_rect();
+    let editor_rect = te_output.response.rect;
+    let (visible_lines, _, _, _) = collect_visible_logical_lines(te_output, clip);
+
+    if let Some(line) = visible_lines.into_iter().find(|l| l.line_idx == target_idx) {
+        let rect = Rect::from_min_max(
+            pos2(editor_rect.left(), line.top_y),
+            pos2(editor_rect.right(), line.bot_y),
+        );
+        ui.painter().set(
+            bg_shape_idx,
+            egui::Shape::rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                palette.editor.active_line_bg.to_color32(),
+            ),
+        );
+    }
 }
 
 /// Paint full-line duo-tone patterned backgrounds BEHIND `TextEdit` text using a pre-reserved `ShapeIdx`.
@@ -6404,5 +6509,76 @@ mod tests {
             vec![Event::Ime(egui::ImeEvent::Commit("中".to_owned()))],
         );
         assert_eq!(text, "aXY中ef\n1XY中56\nUXY中YZ");
+    }
+
+    #[test]
+    fn build_fenced_mermaid_insertion_handles_empty_midline_and_newlines() {
+        let body = "flowchart TD\n    A --> B\n";
+
+        // 1. Empty document: no leading newline, clean trailing newline, caret inside body.
+        let (snippet, caret) = build_fenced_mermaid_insertion("", 0, 0, body);
+        assert_eq!(snippet, "```mermaid\nflowchart TD\n    A --> B\n```\n");
+        assert_eq!(caret, "```mermaid\n".chars().count());
+        assert!(snippet[caret..].starts_with("flowchart TD"));
+
+        // 2. Mid-line cursor: adds leading and trailing newlines so fence starts at column 0
+        //    and following text is not glued to the closing fence.
+        let text = "Hello world";
+        let (snippet, caret) = build_fenced_mermaid_insertion(text, 5, 5, body);
+        assert_eq!(snippet, "\n```mermaid\nflowchart TD\n    A --> B\n```\n");
+        let mut combined = text.to_owned();
+        combined.replace_range(5..5, &snippet);
+        assert_eq!(
+            combined,
+            "Hello\n```mermaid\nflowchart TD\n    A --> B\n```\n world"
+        );
+        assert!(combined[char_to_byte(&combined, 5 + caret)..].starts_with("flowchart TD"));
+
+        // 3. Cursor at start of a fresh line after trailing newline: no extra leading newline.
+        let text = "# Heading\n";
+        let (snippet, caret) = build_fenced_mermaid_insertion(text, text.len(), text.len(), body);
+        assert_eq!(snippet, "```mermaid\nflowchart TD\n    A --> B\n```\n");
+        assert_eq!(caret, "```mermaid\n".chars().count());
+
+        // 4. Cursor before an existing newline: avoids doubling the trailing newline.
+        let text = "Intro\nNext paragraph";
+        let (snippet, _) = build_fenced_mermaid_insertion(text, 5, 5, body);
+        let mut combined = text.to_owned();
+        combined.replace_range(5..5, &snippet);
+        assert_eq!(
+            combined,
+            "Intro\n```mermaid\nflowchart TD\n    A --> B\n```\nNext paragraph"
+        );
+    }
+
+    #[test]
+    fn insert_mermaid_block_places_caret_in_body_focuses_and_records_undo() {
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = "Notes: draft".to_owned();
+        ed.cursor_char = 6; // mid-line right after "Notes:"
+        ed.selection_range = None;
+
+        let body = "sequenceDiagram\n    Alice->>Bob: Hi\n";
+        assert!(ed.insert_mermaid_block(&mut text, body));
+        assert_eq!(
+            text,
+            "Notes:\n```mermaid\nsequenceDiagram\n    Alice->>Bob: Hi\n```\n draft"
+        );
+        assert!(ed.pending_focus);
+        assert!(ed.pending_scroll_to_cursor);
+        assert!(ed.selection_range.is_none());
+        let caret_byte = char_to_byte(&text, ed.cursor_char);
+        assert!(
+            text[caret_byte..].starts_with("sequenceDiagram"),
+            "caret should land at start of inserted diagram body, got {:?}",
+            &text[caret_byte..]
+        );
+
+        // Undo must cleanly restore the original text and cursor.
+        assert!(ed.can_undo(&ctx, &text));
+        assert!(ed.undo(&ctx, &mut text));
+        assert_eq!(text, "Notes: draft");
+        assert_eq!(ed.cursor_char, 6);
     }
 }

@@ -114,7 +114,8 @@ pub fn show_completion_popup(
             let frame = Frame::new()
                 .fill(palette.popup.bg.to_color32())
                 .stroke(Stroke::new(1.0, palette.popup.border.to_color32()))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(ui.visuals().popup_shadow)
                 .inner_margin(Margin::symmetric(4, 4));
 
             frame.show(ui, |ui| {

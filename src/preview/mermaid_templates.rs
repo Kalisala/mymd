@@ -36,6 +36,35 @@ pub struct MermaidTemplate {
     pub source: &'static str,
 }
 
+impl MermaidTemplate {
+    /// Concise diagram declaration line (e.g. `flowchart TD`, `sequenceDiagram`), skipping
+    /// any leading YAML frontmatter (`--- ... ---`) or Mermaid comments (`%%`).
+    pub fn syntax_hint(&self) -> &'static str {
+        let mut in_frontmatter = false;
+        let mut saw_first = false;
+        for raw in self.source.lines() {
+            let trimmed = raw.trim();
+            if !saw_first && trimmed == "---" {
+                saw_first = true;
+                in_frontmatter = true;
+                continue;
+            }
+            saw_first = true;
+            if in_frontmatter {
+                if trimmed == "---" {
+                    in_frontmatter = false;
+                }
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with("%%") {
+                continue;
+            }
+            return trimmed;
+        }
+        self.id
+    }
+}
+
 /// Initial example loaded when creating a new Mermaid diagram document,
 /// demonstrating basic shapes, labeled decisions, subgraphs, and custom styling.
 pub const INITIAL_MERMAID_EXAMPLE: &str = r#"%% Welcome to MyMD Mermaid Editor!
@@ -515,5 +544,27 @@ pub fn upsert_mermaid_init_directive(source: &str, directive: &str) -> String {
         format!("{directive}\n")
     } else {
         format!("{directive}\n{source}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_mermaid_templates_expose_non_empty_syntax_hints() {
+        assert!(!MERMAID_TEMPLATES.is_empty());
+        for tmpl in MERMAID_TEMPLATES {
+            let hint = tmpl.syntax_hint();
+            assert!(!hint.is_empty(), "empty syntax hint for {}", tmpl.id);
+            assert!(
+                !hint.starts_with("---") && !hint.starts_with("%%"),
+                "syntax hint for {} should skip frontmatter/comments, got {hint:?}",
+                tmpl.id
+            );
+        }
+        assert_eq!(find_mermaid_template("flowchart").unwrap().syntax_hint(), "flowchart TD");
+        assert_eq!(find_mermaid_template("sequence").unwrap().syntax_hint(), "sequenceDiagram");
+        assert_eq!(find_mermaid_template("treeview").unwrap().syntax_hint(), "treeView-beta");
     }
 }

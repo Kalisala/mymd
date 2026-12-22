@@ -108,6 +108,15 @@ pub fn render_file_tree(
     }
 
     let row_count = tree.rows().len();
+    let tree_kb_id = Id::unique("mymd_file_tree_keyboard");
+    let mut scroll_to_selected = false;
+    if row_count > 0
+        && tree.edit.is_none()
+        && tree.confirm_delete.is_none()
+        && ui.memory(|m| m.has_focus(tree_kb_id))
+    {
+        scroll_to_selected = handle_tree_keyboard(ui, tree, &mut actions);
+    }
     if tree.is_filter_truncated() {
         let cap = MAX_FILTER_ROWS.to_string();
         ui.label(
@@ -158,7 +167,19 @@ pub fn render_file_tree(
                     laid_out.push((row, galley, color));
                 }
                 for (row, galley, color) in &laid_out {
-                    tree_row(ui, tree, row, galley, *color, row_w, palette, i18n, &mut actions);
+                    tree_row(
+                        ui,
+                        tree,
+                        row,
+                        galley,
+                        *color,
+                        row_w,
+                        tree_kb_id,
+                        scroll_to_selected,
+                        palette,
+                        i18n,
+                        &mut actions,
+                    );
                 }
                 // The rest of the area takes clicks for the folder-level context menu.
                 let rest = ui
@@ -305,6 +326,88 @@ fn filter_bar(ui: &mut Ui, tree: &mut FileTree, palette: &ThemePalette, i18n: &I
     });
 }
 
+/// Process keyboard navigation while the file tree owns focus.
+/// Returns `true` when selection moved and should scroll into view.
+fn handle_tree_keyboard(
+    ui: &mut Ui,
+    tree: &mut FileTree,
+    actions: &mut Vec<FileTreeAction>,
+) -> bool {
+    let rows: Vec<Row> = tree.rows().to_vec();
+    if rows.is_empty() {
+        return false;
+    }
+    let cur_idx = tree
+        .selected
+        .as_ref()
+        .and_then(|sel| rows.iter().position(|r| &r.path == sel));
+
+    let mut moved = false;
+    let mut delta: Option<isize> = None;
+    let mut right = false;
+    let mut left = false;
+    let mut enter = false;
+    let mut f2 = false;
+    let mut del = false;
+
+    ui.ctx().input_mut(|i| {
+        if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+            delta = Some(1);
+        } else if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+            delta = Some(-1);
+        } else if i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) {
+            right = true;
+        } else if i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) {
+            left = true;
+        } else if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
+            enter = true;
+        } else if i.consume_key(egui::Modifiers::NONE, Key::F2) {
+            f2 = true;
+        } else if i.consume_key(egui::Modifiers::NONE, Key::Delete) {
+            del = true;
+        }
+    });
+
+    if let Some(step) = delta {
+        let next = match cur_idx {
+            Some(idx) => ((idx as isize) + step).clamp(0, (rows.len() - 1) as isize) as usize,
+            None => 0,
+        };
+        tree.selected = Some(rows[next].path.clone());
+        moved = true;
+    } else if let Some(idx) = cur_idx {
+        let row = rows[idx].clone();
+        if right {
+            if row.is_dir && !row.expanded {
+                tree.toggle_expanded(&row.path);
+            } else if row.is_dir && row.expanded && idx + 1 < rows.len() {
+                tree.selected = Some(rows[idx + 1].path.clone());
+                moved = true;
+            }
+        } else if left {
+            if row.is_dir && row.expanded {
+                tree.toggle_expanded(&row.path);
+            } else if let Some(parent) = row.path.parent()
+                && let Some(p_idx) = rows.iter().position(|r| r.path == parent)
+            {
+                tree.selected = Some(rows[p_idx].path.clone());
+                moved = true;
+            }
+        } else if enter {
+            if row.is_dir {
+                tree.toggle_expanded(&row.path);
+            } else if tree.open_doc.as_ref() != Some(&row.path) {
+                actions.push(FileTreeAction::Open(row.path));
+            }
+        } else if f2 {
+            tree.start_edit(EditKind::Rename(row.path));
+        } else if del {
+            tree.confirm_delete = Some(row.path);
+        }
+    }
+    moved
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
     ui: &mut Ui,
@@ -313,6 +416,8 @@ fn tree_row(
     galley: &Arc<Galley>,
     text_color: Color32,
     row_w: f32,
+    tree_kb_id: Id,
+    scroll_to_selected: bool,
     palette: &ThemePalette,
     i18n: &I18n,
     actions: &mut Vec<FileTreeAction>,
@@ -324,6 +429,9 @@ fn tree_row(
     let (rect, resp) = ui.allocate_exact_size(vec2(row_w, ROW_H), Sense::click());
     let selected = tree.selected.as_ref() == Some(&row.path);
     let is_open = tree.open_doc.as_ref() == Some(&row.path);
+    if selected && scroll_to_selected {
+        resp.scroll_to_me(None);
+    }
     resp.widget_info(|| WidgetInfo::selected(Role::TreeItem, true, selected, &row.name));
 
     let painter = ui.painter();
@@ -336,6 +444,15 @@ fn tree_row(
     };
     if fill != Color32::TRANSPARENT {
         painter.rect_filled(rect, CornerRadius::same(4), fill);
+    }
+
+    // Subtle vertical indent guides for nested entries.
+    if row.depth > 0 {
+        let guide_color = palette.ui.border.to_color32().gamma_multiply(0.45);
+        for level in 0..row.depth {
+            let gx = (rect.left() + 8.0 + level as f32 * INDENT).round() + 0.5;
+            painter.vline(gx, rect.top()..=rect.bottom(), Stroke::new(1.0, guide_color));
+        }
     }
 
     let muted = palette.ui.text_muted.to_color32();
@@ -372,6 +489,7 @@ fn tree_row(
     }
 
     if resp.clicked() && !renaming {
+        ui.memory_mut(|m| m.request_focus(tree_kb_id));
         tree.selected = Some(row.path.clone());
         if row.is_dir {
             tree.toggle_expanded(&row.path);

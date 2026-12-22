@@ -20,11 +20,15 @@ pub enum UiIcon {
     Minus,
     Close,
     ChevronDown,
+    ChevronRight,
     ChevronUp,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
     ArrowRight,
+    ZenEnter,
+    ZenExit,
+    MermaidDiagram,
 }
 
 impl UiIcon {
@@ -33,11 +37,15 @@ impl UiIcon {
         Self::Minus,
         Self::Close,
         Self::ChevronDown,
+        Self::ChevronRight,
         Self::ChevronUp,
         Self::ArrowUp,
         Self::ArrowDown,
         Self::ArrowLeft,
         Self::ArrowRight,
+        Self::ZenEnter,
+        Self::ZenExit,
+        Self::MermaidDiagram,
     ];
 
     fn svg(self) -> &'static str {
@@ -46,11 +54,15 @@ impl UiIcon {
             Self::Minus => include_str!("../assets/icons/ui-minus.svg"),
             Self::Close => include_str!("../assets/icons/find-close.svg"),
             Self::ChevronDown => include_str!("../assets/icons/tree-chevron-down.svg"),
+            Self::ChevronRight => include_str!("../assets/icons/tree-chevron-right.svg"),
             Self::ChevronUp => include_str!("../assets/icons/ui-chevron-up.svg"),
             Self::ArrowUp => include_str!("../assets/icons/find-prev.svg"),
             Self::ArrowDown => include_str!("../assets/icons/find-next.svg"),
             Self::ArrowLeft => include_str!("../assets/icons/ui-arrow-left.svg"),
             Self::ArrowRight => include_str!("../assets/icons/ui-arrow-right.svg"),
+            Self::ZenEnter => include_str!("../assets/icons/ui-zen-enter.svg"),
+            Self::ZenExit => include_str!("../assets/icons/ui-zen-exit.svg"),
+            Self::MermaidDiagram => include_str!("../assets/icons/ui-mermaid-diagram.svg"),
         }
     }
 }

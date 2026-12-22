@@ -311,7 +311,7 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
     let clip = ui.clip_rect();
     let cull_top = clip.top() - 250.0;
     let cull_bottom = clip.bottom() + 250.0;
-    let inter_block_space = ctx.zoom.scaled(8.0).round();
+    let inter_block_space = ctx.zoom.scaled(11.0).round();
     let pointer_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
 
     let mut nearest_block_offset: Option<usize> = None;
@@ -363,9 +363,9 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
         if let Block::Heading { level, slug, .. } = block {
             let extra_pad = if block_top > ctx.origin_top + 1.0 {
                 ctx.zoom.scaled(match level {
-                    1 => 14.0,
-                    2 => 11.0,
-                    _ => 7.0,
+                    1 => 22.0,
+                    2 => 18.0,
+                    _ => 12.0,
                 })
             } else {
                 0.0
@@ -519,9 +519,9 @@ fn render_block(
         } => {
             if ui.cursor().top() > ctx.origin_top + 1.0 {
                 let top_pad = match level {
-                    1 => 14.0,
-                    2 => 11.0,
-                    _ => 7.0,
+                    1 => 22.0,
+                    2 => 18.0,
+                    _ => 12.0,
                 };
                 ui.add_space(ctx.zoom.scaled(top_pad));
             }
@@ -2664,6 +2664,8 @@ fn text_format_for_fonts(
         VariationCoords::default()
     };
 
+    let line_height_mult = if style.font_size >= 18.0 { 1.32 } else { 1.55 };
+
     TextFormat {
         font_id,
         color,
@@ -2672,6 +2674,7 @@ fn text_format_for_fonts(
         underline,
         strikethrough,
         extra_letter_spacing: if style.bold && !style.code { 0.15 } else { 0.0 },
+        line_height: Some((style.font_size * line_height_mult).round()),
         coords,
         ..Default::default()
     }

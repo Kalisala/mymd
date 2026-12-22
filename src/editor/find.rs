@@ -1,25 +1,18 @@
 //! Find / Replace: match scanning, the find bar, hit-row painting, and in-place replace buttons.
 
-use egui::text::{CCursor, CCursorRange, LayoutJob};
+use egui::text::{CCursor, CCursorRange};
 use egui::{
     Area, Button, Color32, CornerRadius, CursorIcon, EventFilter, Frame, Id, Key, LayerId, Margin,
-    Modifiers, Order, Pos2, Rect, RichText, Stroke, TextEdit, pos2, vec2,
+    Modifiers, Order, Pos2, Rect, RichText, Stroke, StrokeKind, TextEdit, pos2, vec2,
 };
 
 use super::find_icons::{FindIcon, icon_button, labeled_button, paint_icon};
-use super::multi_select::{MultiSelection, row_x_for_col};
-use super::rect_select::RectSelection;
+use super::multi_select::row_x_for_col;
 use super::undo::{EditKind, TextPatch};
 use super::{EditorState, hash_str};
 use crate::i18n::I18n;
 use crate::model::ThemePalette;
-
-/// Hit rows are repainted with dark text, so these stay readable on every theme.
-const NEON_ROW: Color32 = Color32::from_rgb(0xf2, 0xff, 0x00);
-const MATCH_BG: Color32 = Color32::from_rgb(0xff, 0xc4, 0x00);
-const CURRENT_BG: Color32 = Color32::from_rgb(0xff, 0x8a, 0x1f);
-const SELECTION_BG: Color32 = Color32::from_rgb(0x9f, 0xd0, 0xff);
-const HIT_TEXT: Color32 = Color32::from_rgb(0x10, 0x10, 0x10);
+use crate::ui_icons::{self, UiIcon};
 
 /// Leaves room on the left for [`field_icon`].
 const FIELD_MARGIN: Margin = Margin {
@@ -67,6 +60,7 @@ struct ScanKey {
 #[derive(Debug, Default)]
 pub struct FindState {
     pub(super) open: bool,
+    replace_expanded: bool,
     query: String,
     replacement: String,
     match_case: bool,
@@ -233,6 +227,7 @@ impl EditorState {
         let old = std::mem::take(&mut self.find);
         FindState {
             open: old.open,
+            replace_expanded: old.replace_expanded,
             query: old.query,
             replacement: old.replacement,
             match_case: old.match_case,
@@ -261,7 +256,13 @@ impl EditorState {
                 self.find.query = selected;
             }
         }
+        let was_open = self.find.open;
         self.find.open = true;
+        match field {
+            FindField::Replacement => self.find.replace_expanded = true,
+            FindField::Query if !was_open => self.find.replace_expanded = false,
+            FindField::Query => {}
+        }
         self.find.resync = true;
         self.find.pending_focus = Some(field);
         self.pending_focus = false;
@@ -443,11 +444,12 @@ impl EditorState {
                 if i.consume_key(Modifiers::SHIFT, Key::Tab)
                     || i.consume_key(Modifiers::NONE, Key::Tab)
                 {
-                    self.find.pending_focus = Some(if in_query {
-                        FindField::Replacement
+                    if in_query {
+                        self.find.replace_expanded = true;
+                        self.find.pending_focus = Some(FindField::Replacement);
                     } else {
-                        FindField::Query
-                    });
+                        self.find.pending_focus = Some(FindField::Query);
+                    }
                 }
                 if i.consume_key(Modifiers::SHIFT, Key::Enter) {
                     cmd = Some(FindCommand::Prev);
@@ -465,8 +467,10 @@ impl EditorState {
         let bar_min = ui.available_rect_before_wrap().min;
         let height = if self.find.bar_height > 0.0 {
             self.find.bar_height
-        } else {
+        } else if self.find.replace_expanded {
             72.0
+        } else {
+            38.0
         };
         ui.allocate_exact_size(vec2(bar_width, height), egui::Sense::hover());
 
@@ -509,6 +513,26 @@ impl EditorState {
                         };
 
                         ui.horizontal_wrapped(|ui| {
+                            let toggle_icon = if self.find.replace_expanded {
+                                UiIcon::ChevronDown
+                            } else {
+                                UiIcon::ChevronRight
+                            };
+                            let toggle_resp = ui_icons::ghost_button(
+                                ui,
+                                toggle_icon,
+                                12.0,
+                                vec2(22.0, 22.0),
+                                palette,
+                            )
+                            .on_hover_text(i18n.t("find.replace"));
+                            if toggle_resp.clicked() {
+                                self.find.replace_expanded = !self.find.replace_expanded;
+                                if self.find.replace_expanded {
+                                    self.find.pending_focus = Some(FindField::Replacement);
+                                }
+                            }
+
                             let mut query_edit = TextEdit::singleline(&mut self.find.query)
                                 .id(query_id)
                                 .hint_text(i18n.t("find.find_hint"))
@@ -521,6 +545,19 @@ impl EditorState {
                             let resp = ui.add(query_edit);
                             field_icon(ui, FindIcon::Search, resp.rect);
                             query_edited |= resp.changed();
+
+                            if !status.is_empty() {
+                                let status_color = if no_results {
+                                    palette.ui.danger.to_color32()
+                                } else {
+                                    palette.ui.text_muted.to_color32()
+                                };
+                                ui.label(
+                                    RichText::new(&status)
+                                        .size(11.5)
+                                        .color(status_color),
+                                );
+                            }
 
                             for (icon, tip, step) in [
                                 (FindIcon::Prev, "find.previous", FindCommand::Prev),
@@ -558,33 +595,35 @@ impl EditorState {
                             {
                                 cmd = Some(FindCommand::Close);
                             }
-                            ui.label(RichText::new(&status).small());
                         });
 
-                        ui.horizontal_wrapped(|ui| {
-                            let resp = ui.add(
-                                TextEdit::singleline(&mut self.find.replacement)
-                                    .id(replacement_id)
-                                    .hint_text(i18n.t("find.replace_hint"))
-                                    .margin(FIELD_MARGIN)
-                                    .event_filter(filter)
-                                    .desired_width(field_w),
-                            );
-                            field_icon(ui, FindIcon::Replace, resp.rect);
-                            for (icon, label, act) in [
-                                (FindIcon::Replace, "find.replace", FindCommand::Replace),
-                                (
-                                    FindIcon::ReplaceAll,
-                                    "find.replace_all",
-                                    FindCommand::ReplaceAll,
-                                ),
-                            ] {
-                                if labeled_button(ui, icon, i18n.t(label), has_hits).clicked() {
-                                    cmd = Some(act);
-                                    clicked = true;
+                        if self.find.replace_expanded {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(26.0);
+                                let resp = ui.add(
+                                    TextEdit::singleline(&mut self.find.replacement)
+                                        .id(replacement_id)
+                                        .hint_text(i18n.t("find.replace_hint"))
+                                        .margin(FIELD_MARGIN)
+                                        .event_filter(filter)
+                                        .desired_width(field_w),
+                                );
+                                field_icon(ui, FindIcon::Replace, resp.rect);
+                                for (icon, label, act) in [
+                                    (FindIcon::Replace, "find.replace", FindCommand::Replace),
+                                    (
+                                        FindIcon::ReplaceAll,
+                                        "find.replace_all",
+                                        FindCommand::ReplaceAll,
+                                    ),
+                                ] {
+                                    if labeled_button(ui, icon, i18n.t(label), has_hits).clicked() {
+                                        cmd = Some(act);
+                                        clicked = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
 
                         // Widgets in an Area's first (sizing) pass cannot hold focus yet.
                         if !ui.is_sizing_pass()
@@ -607,6 +646,15 @@ impl EditorState {
                         }
                     });
             });
+        // Crisp 1px hairline separating the find bar from the editor text below.
+        let bar_rect = area.response.rect;
+        ui.ctx()
+            .layer_painter(LayerId::new(Order::Middle, Id::unique("mymd_find_bar_border")))
+            .hline(
+                bar_rect.x_range(),
+                bar_rect.bottom() - 0.5,
+                Stroke::new(1.0, palette.ui.border.to_color32()),
+            );
         let measured = area.response.rect.height();
         if (measured - self.find.bar_height).abs() > 0.5 || self.find.pending_focus.is_some() {
             self.find.bar_height = measured;
@@ -669,6 +717,7 @@ impl EditorState {
         galley_pos: Pos2,
         viewport: Rect,
         allow_hover: bool,
+        palette: &ThemePalette,
         i18n: &I18n,
     ) -> bool {
         // Hits can be newer than the galley for one frame (e.g. after accepting a completion).
@@ -723,10 +772,13 @@ impl EditorState {
                 .fade_in(false)
                 .show(&ctx, |ui| {
                     ui.spacing_mut().button_padding = vec2(6.0, 1.0);
-                    let label = RichText::new(i18n.t("find.replace")).small().color(HIT_TEXT);
+                    let bg = palette.ui.warning.to_color32();
+                    let fg = palette.ui.accent_text.to_color32();
+                    let label = RichText::new(i18n.t("find.replace")).small().color(fg);
                     let button = Button::new(label)
-                        .fill(CURRENT_BG)
-                        .stroke(Stroke::new(1.0, HIT_TEXT))
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
+                        .corner_radius(CornerRadius::same(4))
                         .wrap_mode(egui::TextWrapMode::Extend);
                     let tip = i18n.tf("find.replace_with", &[("text", &self.find.replacement)]);
                     if ui
@@ -785,39 +837,43 @@ fn match_rects(galley: &egui::Galley, galley_pos: Pos2, m: FindMatch) -> Vec<Rec
         .collect()
 }
 
-/// Selections to keep visible on top of the neon rows.
-pub(super) struct SelectionLayers<'a> {
-    pub linear: Option<CCursorRange>,
-    pub rect: Option<RectSelection>,
-    pub multi: Option<&'a MultiSelection>,
+fn match_fill_color(palette: &ThemePalette, is_current: bool) -> Color32 {
+    if is_current {
+        palette.ui.warning.to_color32().gamma_multiply(0.38)
+    } else {
+        palette.ui.accent.to_color32().gamma_multiply(0.24)
+    }
 }
 
-/// Paint neon rows over the `TextEdit` output and redraw their text in a dark color. This has to
-/// cover the original row because syntax colors and code-pill backgrounds are baked into it.
+fn match_stroke_color(palette: &ThemePalette, is_current: bool) -> Color32 {
+    if is_current {
+        palette.ui.warning.to_color32()
+    } else {
+        palette.ui.accent.to_color32().gamma_multiply(0.55)
+    }
+}
+
+/// Paint theme-aware translucent match highlights BEHIND the `TextEdit` galley (preserving native
+/// syntax highlighting) plus crisp outline borders over visible matches.
 pub(super) fn paint_find_hits(
     ui: &egui::Ui,
+    bg_shape_idx: egui::layers::ShapeIdx,
     te_output: &egui::text_edit::TextEditOutput,
     find: &FindState,
-    selection: &SelectionLayers<'_>,
+    palette: &ThemePalette,
 ) {
     if !find.open || find.matches.is_empty() {
         return;
     }
     let galley = &te_output.galley;
     let origin = te_output.galley_pos;
-    let editor_rect = te_output.response.rect;
     let clip = ui.clip_rect();
     let painter = ui.painter();
-    let caret_row = selection
-        .linear
-        .map(|r| galley.layout_from_cursor(r.primary).row);
 
+    let mut bg_shapes = Vec::new();
     let mut next_char = 0usize;
-    // (char, byte) position reached while converting row starts, so the text is walked once.
-    let mut walked = (0usize, 0usize);
-    let text = galley.text();
 
-    for (ri, row) in galley.rows.iter().enumerate() {
+    for row in &galley.rows {
         let start = next_char;
         let n = row.glyphs.len();
         let end = start + n;
@@ -836,103 +892,36 @@ pub(super) fn paint_find_hits(
             continue;
         }
 
-        let fill_cols = |col0: usize, col1: usize, color: Color32| {
-            if col0 < col1 {
-                let rect = Rect::from_min_max(
-                    pos2(base.x + row_x_for_col(row, col0), base.y),
-                    pos2(base.x + row_x_for_col(row, col1), bottom),
-                );
-                painter.rect_filled(rect, CornerRadius::ZERO, color);
-            }
-        };
-        let fill_chars = |c0: usize, c1: usize, color: Color32| {
-            fill_cols(
-                c0.clamp(start, end) - start,
-                c1.clamp(start, end) - start,
-                color,
-            );
-        };
-
-        let row_rect = Rect::from_min_max(
-            pos2(editor_rect.left(), base.y),
-            pos2(editor_rect.right(), bottom),
-        );
-        painter.rect_filled(row_rect, CornerRadius::ZERO, NEON_ROW);
-
         for (i, m) in find.matches.iter().enumerate().skip(first) {
             if m.c0 >= end {
                 break;
             }
-            let color = if find.current == Some(i) {
-                CURRENT_BG
-            } else {
-                MATCH_BG
-            };
-            fill_chars(m.c0, m.c1, color);
-        }
-        if let Some(range) = selection.linear {
-            let (a, b) = (range.primary.index.0, range.secondary.index.0);
-            let sel = (a.min(b), a.max(b));
-            // The current hit is selected too; leave it in its own color.
-            if find.current_match().is_none_or(|m| (m.c0, m.c1) != sel) {
-                fill_chars(sel.0, sel.1, SELECTION_BG);
+            let col0 = m.c0.clamp(start, end) - start;
+            let col1 = m.c1.clamp(start, end) - start;
+            if col0 >= col1 {
+                continue;
             }
-        }
-        if let Some(rect_sel) = selection.rect {
-            let (r0, r1) = rect_sel.row_range();
-            let (c0, c1) = rect_sel.col_range();
-            if (r0..=r1).contains(&ri) {
-                fill_cols(c0.min(n), c1.min(n), SELECTION_BG);
-            }
-        }
-        if let Some(multi) = selection.multi {
-            for span in multi.spans() {
-                fill_chars(span.min(), span.max(), SELECTION_BG);
-            }
-        }
+            let rect = Rect::from_min_max(
+                pos2(base.x + row_x_for_col(row, col0), base.y),
+                pos2(base.x + row_x_for_col(row, col1), bottom),
+            );
+            let is_current = find.current == Some(i);
+            let fill = match_fill_color(palette, is_current);
+            let stroke_color = match_stroke_color(palette, is_current);
+            let radius = CornerRadius::same(3);
 
-        // Redraw the row's text without syntax colors, keeping fonts (and so glyph positions).
-        let bytes_of = |from: usize, chars: usize| {
-            text[from..]
-                .chars()
-                .take(chars)
-                .map(char::len_utf8)
-                .sum::<usize>()
-        };
-        let row_b0 = walked.1 + bytes_of(walked.1, start - walked.0);
-        let row_b1 = row_b0 + bytes_of(row_b0, n);
-        walked = (end, row_b1);
-
-        let mut job = LayoutJob::default();
-        job.wrap.max_width = f32::INFINITY;
-        job.break_on_newline = false;
-        let sections = &galley.job.sections;
-        let first_section = sections.partition_point(|s| s.byte_range.end.0 <= row_b0);
-        for section in &sections[first_section..] {
-            let (s0, s1) = (section.byte_range.start.0, section.byte_range.end.0);
-            if s0 >= row_b1 {
-                break;
-            }
-            let mut format = section.format.clone();
-            format.color = HIT_TEXT;
-            format.background = Color32::TRANSPARENT;
-            let leading = if s0 >= row_b0 {
-                section.leading_space
-            } else {
-                0.0
-            };
-            job.append(&text[s0.max(row_b0)..s1.min(row_b1)], leading, format);
+            bg_shapes.push(egui::Shape::rect_filled(rect, radius, fill));
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(if is_current { 1.25 } else { 1.0 }, stroke_color),
+                StrokeKind::Inside,
+            );
         }
-        let row_galley = ui.fonts_mut(|f| f.layout_job(job));
-        painter.galley(base, row_galley, HIT_TEXT);
+    }
 
-        if caret_row == Some(ri)
-            && let Some(range) = selection.linear
-        {
-            let col = range.primary.index.0.clamp(start, end) - start;
-            let x = (base.x + row_x_for_col(row, col)).round() + 0.5;
-            painter.vline(x, base.y..=bottom, Stroke::new(1.5, HIT_TEXT));
-        }
+    if !bg_shapes.is_empty() {
+        painter.set(bg_shape_idx, egui::Shape::Vec(bg_shapes));
     }
 }
 
@@ -1073,53 +1062,61 @@ mod tests {
         }
     }
 
-    fn neon_rows(shapes: &[Shape]) -> usize {
-        shapes
-            .iter()
-            .filter(|s| matches!(s, Shape::Rect(r) if r.fill == NEON_ROW))
-            .count()
-    }
-
-    #[test]
-    fn every_hit_row_is_neon_and_closing_clears_it() {
-        let mut h = Harness::new("foo foo\nbar\n`foo` baz\nnone", "foo", "");
-        let (_, shapes) = h.frame(vec![]);
-        assert_eq!(neon_rows(&shapes), 2);
-        let overlay = shapes.iter().any(|s| {
-            matches!(s, Shape::Text(t) if t.galley.text() == "`foo` baz"
-                && t.galley.job.sections.iter().all(|s| s.format.color == HIT_TEXT))
-        });
-        assert!(overlay, "hit row text is redrawn dark");
-        assert!(h.ed.find_wants_escape(&h.ctx));
-        h.ed.close_find();
-        assert_eq!(neon_rows(&h.frame(vec![]).1), 0);
-    }
-
-    #[test]
-    fn overlay_text_lines_up_with_the_editor_row() {
-        let mut h = Harness::new("# Big **foo** `x`\n\tfoo 日本 foo", "foo", "");
-        let (_, shapes) = h.frame(vec![]);
-        let galley = h.ed.cached_galley_for(&h.text).unwrap();
-        let origin = h.ed.last_galley_pos.unwrap();
-        for row in &galley.rows {
-            let overlay = shapes
-                .iter()
-                .find_map(|s| match s {
-                    Shape::Text(t)
-                        if t.pos == origin + row.pos.to_vec2()
-                            && t.galley.rows.len() == 1
-                            && t.galley.rows[0].glyphs.len() == row.glyphs.len() =>
-                    {
-                        Some(&t.galley)
+    fn count_hit_rects(shapes: &[Shape], palette: &ThemePalette) -> (usize, usize) {
+        let cur_fill = match_fill_color(palette, true);
+        let other_fill = match_fill_color(palette, false);
+        let mut cur = 0;
+        let mut other = 0;
+        fn walk(
+            shape: &Shape,
+            cur_fill: Color32,
+            other_fill: Color32,
+            cur: &mut usize,
+            other: &mut usize,
+        ) {
+            match shape {
+                Shape::Rect(r) => {
+                    if r.fill == cur_fill {
+                        *cur += 1;
+                    } else if r.fill == other_fill {
+                        *other += 1;
                     }
-                    _ => None,
-                })
-                .expect("overlay for hit row");
-            for (a, b) in overlay.rows[0].glyphs.iter().zip(&row.glyphs) {
-                assert_eq!(a.chr, b.chr);
-                assert!((a.pos - b.pos).length() < 0.6, "{:?} {:?}", a.pos, b.pos);
+                }
+                Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, cur_fill, other_fill, cur, other);
+                    }
+                }
+                _ => {}
             }
         }
+        for s in shapes {
+            walk(s, cur_fill, other_fill, &mut cur, &mut other);
+        }
+        (cur, other)
+    }
+
+    #[test]
+    fn every_hit_is_theme_highlighted_and_closing_clears_it() {
+        let palette = dummy_palette();
+        let mut h = Harness::new("foo foo\nbar\n`foo` baz\nnone", "foo", "");
+        let (_, shapes) = h.frame(vec![]);
+        let (cur, other) = count_hit_rects(&shapes, &palette);
+        assert_eq!(cur, 1, "one current match highlight");
+        assert_eq!(other, 2, "two other match highlights");
+        assert!(h.ed.find_wants_escape(&h.ctx));
+        h.ed.close_find();
+        let (cur2, other2) = count_hit_rects(&h.frame(vec![]).1, &palette);
+        assert_eq!((cur2, other2), (0, 0));
+    }
+
+    #[test]
+    fn find_starts_collapsed_and_expands_for_replace() {
+        let mut h = Harness::new("foo bar foo", "foo", "baz");
+        assert!(!h.ed.find.replace_expanded, "Ctrl+F starts compact");
+        h.ed.open_find(&h.text.clone(), FindField::Replacement);
+        h.frame(vec![]);
+        assert!(h.ed.find.replace_expanded, "Ctrl+H expands replace row");
     }
 
     #[test]

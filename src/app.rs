@@ -51,9 +51,10 @@ use crate::theme::{self, ThemeRegistry};
 use crate::toolbar::{
     AboutModalAction, AboutTab, DiskConflictAction, FontPickerState, LICENSE_TEXT, ModalAction,
     PendingAction, THIRD_PARTY_NOTICES_TEXT, ToastLevel, ToastNotification, ToolbarAction,
-    UpdateToastAction, render_about_modal, render_dirty_modal, render_disk_conflict_banner,
-    render_large_file_modal, render_outline_panel, render_status_bar, render_toasts,
-    render_top_toolbar, render_update_notes_modal, render_update_toast,
+    UpdateToastAction, ZenHudAction, render_about_modal, render_dirty_modal,
+    render_disk_conflict_banner, render_large_file_modal, render_outline_panel, render_status_bar,
+    render_toasts, render_top_toolbar, render_update_notes_modal, render_update_toast,
+    render_zen_hud_pill,
 };
 use crate::updater::{CURRENT_VERSION, UpdateNotice, UpdaterController, launch_msi_installer};
 
@@ -136,6 +137,77 @@ pub struct MyMdApp {
     pending_compare_clipboard: bool,
     knowledge: Knowledge,
     pending_jump: Option<PendingJump>,
+    zen_mode: bool,
+    zen_entered_at: Option<Instant>,
+}
+
+/// Overlay / modal guards that take priority over `Escape` exiting Zen Mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ZenEscapeGuards {
+    has_modal: bool,
+    compare_open: bool,
+    find_or_goto_open: bool,
+    autocomplete_open: bool,
+    editor_selection_overlay: bool,
+    egui_popup_open: bool,
+}
+
+impl ZenEscapeGuards {
+    fn blocks_zen_exit(self) -> bool {
+        self.has_modal
+            || self.compare_open
+            || self.find_or_goto_open
+            || self.autocomplete_open
+            || self.editor_selection_overlay
+            || self.egui_popup_open
+    }
+}
+
+fn handle_zen_toggle_shortcut(
+    zen_mode: &mut bool,
+    entered_at: &mut Option<Instant>,
+    has_blocking_modal: bool,
+    ctx: &egui::Context,
+) -> bool {
+    if has_blocking_modal {
+        return false;
+    }
+    let toggled = ctx.input_mut(|i| {
+        i.consume_shortcut(&KeyboardShortcut::new(Modifiers::NONE, Key::F11))
+            || i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::Z,
+            ))
+    });
+    if toggled {
+        if *zen_mode {
+            *zen_mode = false;
+            *entered_at = None;
+        } else {
+            *zen_mode = true;
+            *entered_at = Some(Instant::now());
+        }
+        ctx.request_repaint();
+    }
+    toggled
+}
+
+fn handle_zen_escape_transition(
+    zen_mode: &mut bool,
+    entered_at: &mut Option<Instant>,
+    guards: ZenEscapeGuards,
+    ctx: &egui::Context,
+) -> bool {
+    if !*zen_mode || guards.blocks_zen_exit() {
+        return false;
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        *zen_mode = false;
+        *entered_at = None;
+        ctx.request_repaint();
+        return true;
+    }
+    false
 }
 
 /// Where to put the caret once `path` is the open document (after launch or link navigation).
@@ -357,6 +429,8 @@ impl MyMdApp {
             pending_compare_clipboard: false,
             knowledge: Knowledge::spawn(cc.egui_ctx.clone()),
             pending_jump: None,
+            zen_mode: false,
+            zen_entered_at: None,
         };
 
         app.ensure_active_hydrated();
@@ -1416,6 +1490,49 @@ impl MyMdApp {
         }
     }
 
+    fn has_blocking_modal(&self) -> bool {
+        self.pending_dirty_action.is_some()
+            || self.pending_large_file.is_some()
+            || self.show_about_modal
+            || self.show_mermaid_style_modal
+            || self.updater.show_notes_modal()
+            || self.expanded_mermaid.is_some()
+    }
+
+    fn enter_zen_mode(&mut self, ctx: &egui::Context) {
+        self.zen_mode = true;
+        self.zen_entered_at = Some(Instant::now());
+        ctx.request_repaint();
+    }
+
+    fn exit_zen_mode(&mut self, ctx: &egui::Context) {
+        self.zen_mode = false;
+        self.zen_entered_at = None;
+        ctx.request_repaint();
+    }
+
+    fn toggle_zen_mode(&mut self, ctx: &egui::Context) {
+        if self.zen_mode {
+            self.exit_zen_mode(ctx);
+        } else {
+            self.enter_zen_mode(ctx);
+        }
+    }
+
+    fn zen_escape_guards(&self, ctx: &egui::Context) -> ZenEscapeGuards {
+        let editor_visible = !self.active_doc().file_type().supports_preview()
+            || self.config.view_mode != ViewMode::PreviewOnly;
+        let editor = &self.active_tab().editor;
+        ZenEscapeGuards {
+            has_modal: self.has_blocking_modal(),
+            compare_open: self.compare.is_some(),
+            find_or_goto_open: editor_visible && (editor.is_find_open() || editor.is_goto_line_open()),
+            autocomplete_open: editor_visible && editor.is_popup_open(),
+            editor_selection_overlay: editor_visible && editor.has_selection_overlay(),
+            egui_popup_open: egui::Popup::is_any_open(ctx),
+        }
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         if self.pending_dirty_action.is_some()
             || self.pending_large_file.is_some()
@@ -1429,6 +1546,16 @@ impl MyMdApp {
         // Keep global egui scale at 1.0 since MyMD handles content zoom via ZoomState.
         if (ctx.zoom_factor() - 1.0).abs() > 1e-4 {
             ctx.set_zoom_factor(1.0);
+        }
+
+        // Zen / Fullscreen Mode toggle (F11 or Ctrl+Shift+Z)
+        if handle_zen_toggle_shortcut(
+            &mut self.zen_mode,
+            &mut self.zen_entered_at,
+            self.expanded_mermaid.is_some(),
+            ctx,
+        ) {
+            return;
         }
 
         // Tab navigation & management shortcuts (intercepted before editor focus lock captures Tab).
@@ -1582,6 +1709,17 @@ impl MyMdApp {
         // After Ctrl+Shift+F, which Ctrl+F would otherwise also match.
         self.handle_find_shortcuts(ctx);
 
+        // Escape exits Zen Mode ONLY when no higher-priority overlay is open.
+        if self.zen_mode {
+            let guards = self.zen_escape_guards(ctx);
+            handle_zen_escape_transition(
+                &mut self.zen_mode,
+                &mut self.zen_entered_at,
+                guards,
+                ctx,
+            );
+        }
+
         let export_pdf = ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(
                 Modifiers::COMMAND | Modifiers::SHIFT,
@@ -1724,6 +1862,29 @@ impl MyMdApp {
         }
         if modified {
             self.enforce_undo_budget();
+        }
+    }
+
+    fn insert_mermaid_block(&mut self, ctx: &egui::Context, template_id: &str) {
+        let Some(tmpl) = find_mermaid_template(template_id) else {
+            return;
+        };
+        self.ensure_editor_visible();
+        let mut modified = false;
+        {
+            let tab = self.active_tab_mut();
+            let doc = match &mut tab.content {
+                crate::tab::TabContent::Loaded(d) => d,
+                _ => unreachable!(),
+            };
+            if tab.editor.insert_mermaid_block(&mut doc.content, tmpl.source) {
+                doc.mark_modified();
+                modified = true;
+            }
+        }
+        if modified {
+            self.enforce_undo_budget();
+            ctx.request_repaint();
         }
     }
 
@@ -2369,6 +2530,9 @@ impl MyMdApp {
                         self.load_mermaid_source(ctx, tmpl.source, tmpl.name);
                     }
                 }
+                ToolbarAction::InsertMermaidBlock(id) => {
+                    self.insert_mermaid_block(ctx, id);
+                }
                 ToolbarAction::SelectMermaidTheme(preset) => {
                     self.config.mermaid_style.theme = preset;
                     if !self.config.mermaid_style.custom_enabled {
@@ -2402,6 +2566,9 @@ impl MyMdApp {
                 ToolbarAction::SetViewMode(mode) => {
                     self.config.view_mode = mode;
                     self.compare = None;
+                }
+                ToolbarAction::ToggleZenMode => {
+                    self.toggle_zen_mode(ctx);
                 }
                 ToolbarAction::ToggleOutline => {
                     self.config.show_outline = !self.config.show_outline;
@@ -3473,6 +3640,7 @@ impl MyMdApp {
             scroll_sync: self.config.scroll_sync,
             load_remote_images: self.config.load_remote_images,
         };
+        let zen_mode = self.zen_mode;
         let palette = &self.active_palette;
         let i18n = &self.i18n;
         let tab = &mut self.tabs[self.active_tab];
@@ -3498,21 +3666,67 @@ impl MyMdApp {
 
         let pane_scope = ui.scope(|ui| {
             apply_preview_font_to_style(ui.style_mut(), &preview_family);
+            // Center prose inside a comfortable reading measure in PreviewOnly on wide viewports,
+            // with extra vertical & horizontal breathing margins in Zen Mode.
+            let max_readable_w = (820.0 * zoom.factor).round();
+            let base_horiz: i8 = if zen_mode { 32 } else { 24 };
+            let vert_margin: i8 = if zen_mode {
+                if menu_ctx.view_mode == ViewMode::PreviewOnly {
+                    36
+                } else {
+                    28
+                }
+            } else {
+                20
+            };
+            let horiz_margin = if menu_ctx.view_mode == ViewMode::PreviewOnly
+                && avail.width() > max_readable_w + (base_horiz as f32) * 2.0
+            {
+                ((avail.width() - max_readable_w) * 0.5)
+                    .round()
+                    .clamp(base_horiz as f32, i8::MAX as f32) as i8
+            } else {
+                base_horiz
+            };
+            let extra_side_pad = if menu_ctx.view_mode == ViewMode::PreviewOnly
+                && avail.width() > max_readable_w + 254.0
+            {
+                ((avail.width() - max_readable_w) * 0.5 - horiz_margin as f32).max(0.0)
+            } else {
+                0.0
+            };
             let scroll_output = scroll_area.show(ui, |ui| {
                 Frame::new()
-                    .inner_margin(Margin::symmetric(24, 18))
+                    .inner_margin(Margin::symmetric(horiz_margin, vert_margin))
                     .show(ui, |ui| {
-                        caches.preview.set_load_remote_images(menu_ctx.load_remote_images);
-                        caches.preview.render(
-                            ui,
-                            &doc.content,
-                            doc.revision,
-                            doc.base_dir(),
-                            preview_diff.as_deref(),
-                            palette,
-                            zoom,
-                            i18n,
-                        )
+                        let mut render_inner = |ui: &mut egui::Ui| {
+                            caches.preview.set_load_remote_images(menu_ctx.load_remote_images);
+                            caches.preview.render(
+                                ui,
+                                &doc.content,
+                                doc.revision,
+                                doc.base_dir(),
+                                preview_diff.as_deref(),
+                                palette,
+                                zoom,
+                                i18n,
+                            )
+                        };
+                        if extra_side_pad > 0.5 {
+                            let content_w = (ui.available_width() - extra_side_pad * 2.0).max(240.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(extra_side_pad);
+                                ui.allocate_ui_with_layout(
+                                    vec2(content_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    render_inner,
+                                )
+                                .inner
+                            })
+                            .inner
+                        } else {
+                            render_inner(ui)
+                        }
                     })
                     .inner
             });
@@ -3595,104 +3809,107 @@ impl eframe::App for MyMdApp {
         let mut toolbar_actions = Vec::new();
         let mut tab_bar_actions = Vec::new();
 
-        // 1. Top Toolbar
-        let detected_csv_delim = self
-            .active_tab()
-            .caches
-            .as_ref()
-            .and_then(|c| c.structured_preview.detected_csv_delimiter());
-        let active_is_dirty = self.active_doc().is_dirty();
-        let active_csv_delim = self.active_tab().csv_delimiter;
-        let active_csv_header = self.active_tab().csv_has_header;
-        egui::Panel::top("mymd_top_toolbar")
-            .frame(
-                Frame::new()
-                    .fill(self.active_palette.ui.bg_toolbar.to_color32())
-                    .inner_margin(Margin::ZERO),
-            )
-            .show_separator_line(true)
-            .show(ui, |ui| {
-                toolbar_actions.extend(render_top_toolbar(
-                    ui,
-                    file_type,
-                    &self.config,
-                    &self.themes,
-                    &self.locales,
-                    self.fonts.catalog(),
-                    self.fonts.is_scanning(),
-                    &mut self.font_picker_state,
-                    &self.active_palette,
-                    &self.i18n,
-                    active_is_dirty,
-                    self.file_assoc_registered,
-                    self.updater.state(),
-                    edit_caps,
-                    structured_mode,
-                    active_csv_delim,
-                    detected_csv_delim,
-                    active_csv_header,
-                ));
-            });
-
-        // 1b. Multi-File Tab Bar
-        egui::Panel::top("mymd_tab_bar")
-            .frame(Frame::new().fill(self.active_palette.ui.bg_panel.to_color32()))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                tab_bar_actions = render_tab_bar(
-                    ui,
-                    &self.tabs,
-                    self.active_tab,
-                    !self.recently_closed.is_empty(),
-                    &mut self.tab_bar_state,
-                    &self.active_palette,
-                    &self.i18n,
-                );
-            });
-
-        // 2. Bottom Status Bar
-        let indent = self.current_indent();
-        let structured_status = if file_type == FileType::Mermaid {
-            self.active_tab()
+        if !self.zen_mode {
+            // 1. Top Toolbar
+            let detected_csv_delim = self
+                .active_tab()
                 .caches
                 .as_ref()
-                .and_then(|c| {
-                    c.mermaid_preview
-                        .status_summary()
-                        .map(|s| (s, c.mermaid_preview.has_error()))
-                })
-        } else if file_type.supports_preview() && file_type != FileType::Markdown {
-            self.active_tab()
-                .caches
-                .as_ref()
-                .and_then(|c| {
-                    c.structured_preview
-                        .status_summary()
-                        .map(|s| (s, c.structured_preview.has_error()))
-                })
-        } else {
-            None
-        };
-        egui::Panel::bottom("mymd_status_bar")
-            .frame(
-                Frame::new()
-                    .fill(self.active_palette.ui.bg_toolbar.to_color32())
-                    .inner_margin(Margin::symmetric(12, 6)),
-            )
-            .show_separator_line(true)
-            .show(ui, |ui| {
-                toolbar_actions.extend(render_status_bar(
-                    ui,
-                    self.active_doc(),
-                    self.active_tab().line_col,
-                    &self.active_palette,
-                    self.config.zoom,
-                    structured_status,
-                    indent,
-                    self.updater.state(),
-                    &self.i18n,
-                ));
-            });
+                .and_then(|c| c.structured_preview.detected_csv_delimiter());
+            let active_is_dirty = self.active_doc().is_dirty();
+            let active_csv_delim = self.active_tab().csv_delimiter;
+            let active_csv_header = self.active_tab().csv_has_header;
+            egui::Panel::top("mymd_top_toolbar")
+                .frame(
+                    Frame::new()
+                        .fill(self.active_palette.ui.bg_toolbar.to_color32())
+                        .inner_margin(Margin::ZERO),
+                )
+                .show_separator_line(true)
+                .show(ui, |ui| {
+                    toolbar_actions.extend(render_top_toolbar(
+                        ui,
+                        file_type,
+                        &self.config,
+                        &self.themes,
+                        &self.locales,
+                        self.fonts.catalog(),
+                        self.fonts.is_scanning(),
+                        &mut self.font_picker_state,
+                        &self.active_palette,
+                        &self.i18n,
+                        active_is_dirty,
+                        self.file_assoc_registered,
+                        self.updater.state(),
+                        edit_caps,
+                        structured_mode,
+                        active_csv_delim,
+                        detected_csv_delim,
+                        active_csv_header,
+                        self.compare.is_some(),
+                    ));
+                });
+
+            // 1b. Multi-File Tab Bar
+            egui::Panel::top("mymd_tab_bar")
+                .frame(Frame::new().fill(self.active_palette.ui.bg_app.to_color32()))
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    tab_bar_actions = render_tab_bar(
+                        ui,
+                        &self.tabs,
+                        self.active_tab,
+                        !self.recently_closed.is_empty(),
+                        &mut self.tab_bar_state,
+                        &self.active_palette,
+                        &self.i18n,
+                    );
+                });
+
+            // 2. Bottom Status Bar
+            let indent = self.current_indent();
+            let structured_status = if file_type == FileType::Mermaid {
+                self.active_tab()
+                    .caches
+                    .as_ref()
+                    .and_then(|c| {
+                        c.mermaid_preview
+                            .status_summary()
+                            .map(|s| (s, c.mermaid_preview.has_error()))
+                    })
+            } else if file_type.supports_preview() && file_type != FileType::Markdown {
+                self.active_tab()
+                    .caches
+                    .as_ref()
+                    .and_then(|c| {
+                        c.structured_preview
+                            .status_summary()
+                            .map(|s| (s, c.structured_preview.has_error()))
+                    })
+            } else {
+                None
+            };
+            egui::Panel::bottom("mymd_status_bar")
+                .frame(
+                    Frame::new()
+                        .fill(self.active_palette.ui.bg_toolbar.to_color32())
+                        .inner_margin(Margin::symmetric(12, 6)),
+                )
+                .show_separator_line(true)
+                .show(ui, |ui| {
+                    toolbar_actions.extend(render_status_bar(
+                        ui,
+                        self.active_doc(),
+                        self.active_tab().line_col,
+                        &self.active_palette,
+                        self.config.zoom,
+                        structured_status,
+                        indent,
+                        self.updater.state(),
+                        &self.i18n,
+                    ));
+                });
+        }
 
         // 3. Left sidebar: Files, Outline and (with the MyMagni engine) Backlinks / Related tabs.
         let backlinks_tab_available = self.knowledge.engine_available();
@@ -3703,8 +3920,9 @@ impl eframe::App for MyMdApp {
         {
             self.config.side_panel_tab = SidePanelTab::Files;
         }
-        let files_visible =
-            self.config.show_outline && self.config.side_panel_tab == SidePanelTab::Files;
+        let files_visible = !self.zen_mode
+            && self.config.show_outline
+            && self.config.side_panel_tab == SidePanelTab::Files;
         self.file_tree.set_active(&ctx, files_visible);
         if files_visible {
             let active_path = self.active_doc().path.clone();
@@ -3714,7 +3932,7 @@ impl eframe::App for MyMdApp {
         let mut tree_actions = Vec::new();
         let mut backlink_click: Option<(PathBuf, usize, usize)> = None;
         let mut related_click: Option<(PathBuf, Option<usize>)> = None;
-        if self.config.show_outline {
+        if !self.zen_mode && self.config.show_outline {
             egui::Panel::left("mymd_outline_panel")
                 .resizable(true)
                 .default_size(240.0)
@@ -3794,6 +4012,7 @@ impl eframe::App for MyMdApp {
                             if let Some(act) = render_outline_panel(
                                 ui,
                                 &active_doc.headings,
+                                self.active_tab().line_col.0,
                                 palette,
                                 &self.i18n,
                             ) {
@@ -3928,19 +4147,70 @@ impl eframe::App for MyMdApp {
                         };
                         let base_dir = doc.path.as_deref().and_then(Path::parent);
                         tab.editor.set_word_wrap(self.config.word_wrap);
-                        let ed_out = tab.editor.show_for_file_type(
-                            ui,
-                            &mut doc.content,
-                            file_type,
-                            csv_delimiter,
-                            csv_has_header,
-                            base_dir,
-                            &doc.headings,
-                            &self.active_palette,
-                            self.config.zoom,
-                            self.config.show_line_numbers,
-                            &self.i18n,
-                        );
+                        let ed_out = if self.zen_mode {
+                            ui.painter().rect_filled(
+                                avail,
+                                CornerRadius::ZERO,
+                                self.active_palette.editor.bg.to_color32(),
+                            );
+                            let max_editor_w = match file_type {
+                                FileType::Markdown | FileType::PlainText => {
+                                    (880.0 * self.config.zoom.factor).round()
+                                }
+                                _ => (1080.0 * self.config.zoom.factor).round(),
+                            };
+                            let pad_x = if avail.width() > max_editor_w + 64.0 {
+                                ((avail.width() - max_editor_w) * 0.5).floor()
+                            } else if avail.width() > 480.0 {
+                                24.0
+                            } else {
+                                0.0
+                            };
+                            let pad_y = if avail.height() > 240.0 { 16.0 } else { 0.0 };
+                            let zen_rect = Rect::from_min_max(
+                                pos2(avail.left() + pad_x, avail.top() + pad_y),
+                                pos2(avail.right() - pad_x, avail.bottom() - pad_y),
+                            );
+                            let out = ui
+                                .scope_builder(
+                                    UiBuilder::new()
+                                        .id_salt("mymd_zen_editor")
+                                        .max_rect(zen_rect),
+                                    |ui| {
+                                        ui.set_clip_rect(zen_rect);
+                                        tab.editor.show_for_file_type(
+                                            ui,
+                                            &mut doc.content,
+                                            file_type,
+                                            csv_delimiter,
+                                            csv_has_header,
+                                            base_dir,
+                                            &doc.headings,
+                                            &self.active_palette,
+                                            self.config.zoom,
+                                            self.config.show_line_numbers,
+                                            &self.i18n,
+                                        )
+                                    },
+                                )
+                                .inner;
+                            ui.advance_cursor_after_rect(avail);
+                            out
+                        } else {
+                            tab.editor.show_for_file_type(
+                                ui,
+                                &mut doc.content,
+                                file_type,
+                                csv_delimiter,
+                                csv_has_header,
+                                base_dir,
+                                &doc.headings,
+                                &self.active_palette,
+                                self.config.zoom,
+                                self.config.show_line_numbers,
+                                &self.i18n,
+                            )
+                        };
                         if ed_out.changed {
                             doc.mark_modified();
                             editor_modified_doc = true;
@@ -4065,16 +4335,18 @@ impl eframe::App for MyMdApp {
                             (jumped, editor_moved, editor_drove_sync)
                         };
 
-                        // Center: Draggable 6px Splitter
+                        // Center: Draggable 6px Splitter (double-click resets 50/50)
                         let splitter_resp = ui.interact(
                             splitter_rect,
                             ui.scope_id().with("mymd_split_divider"),
-                            Sense::drag(),
+                            Sense::click_and_drag(),
                         );
                         if splitter_resp.hovered() || splitter_resp.dragged() {
                             ui.set_cursor_icon(CursorIcon::ResizeHorizontal);
                         }
-                        if splitter_resp.dragged() {
+                        if splitter_resp.double_clicked() {
+                            self.config.split_ratio = 0.5;
+                        } else if splitter_resp.dragged() {
                             if let Some(pointer) = splitter_resp.interact_pointer_pos() {
                                 let new_ratio =
                                     ((pointer.x - avail.left()) / usable_w).clamp(0.2, 0.8);
@@ -4084,7 +4356,7 @@ impl eframe::App for MyMdApp {
 
                         let active_splitter = splitter_resp.hovered() || splitter_resp.dragged();
                         let splitter_bg = if active_splitter {
-                            self.active_palette.ui.accent.to_color32().gamma_multiply(0.35)
+                            self.active_palette.ui.accent.to_color32().gamma_multiply(0.25)
                         } else {
                             self.active_palette.ui.bg_toolbar.to_color32()
                         };
@@ -4100,6 +4372,17 @@ impl eframe::App for MyMdApp {
                             splitter_rect.top()..=splitter_rect.bottom(),
                             Stroke::new(1.0, line_color),
                         );
+                        if active_splitter {
+                            let grip = Rect::from_center_size(
+                                splitter_rect.center(),
+                                vec2(3.0, 28.0),
+                            );
+                            ui.painter().rect_filled(
+                                grip,
+                                CornerRadius::same(2),
+                                self.active_palette.ui.accent.to_color32(),
+                            );
+                        }
 
                         // Right: Preview pane
                         let pane = ui
@@ -4358,14 +4641,32 @@ impl eframe::App for MyMdApp {
             }
         }
 
+        // Floating Zen Mode HUD pill (anchored top-right, auto-fading)
+        let any_modal_open = self.has_blocking_modal();
+        if self.zen_mode
+            && !any_modal_open
+            && let Some(hud_action) = render_zen_hud_pill(
+                &ctx,
+                self.zen_entered_at,
+                &self.active_palette,
+                &self.i18n,
+            )
+        {
+            match hud_action {
+                ZenHudAction::ToggleThemeMode => {
+                    let target = self
+                        .themes
+                        .toggle_mode_target(&self.config.theme_id)
+                        .to_owned();
+                    self.config.theme_id = target;
+                    self.sync_theme_visuals(&ctx);
+                }
+                ZenHudAction::ExitZen => self.exit_zen_mode(&ctx),
+            }
+        }
+
         // Floating interactive update toast card (anchored bottom-right above status bar)
         let mut toast_bottom_offset = 0.0_f32;
-        let any_modal_open = self.pending_dirty_action.is_some()
-            || self.pending_large_file.is_some()
-            || self.show_about_modal
-            || self.updater.show_notes_modal()
-            || self.show_mermaid_style_modal
-            || self.expanded_mermaid.is_some();
         if !any_modal_open && self.updater.should_show_update_toast() {
             let (toast_action, card_h) = render_update_toast(
                 &ctx,
@@ -4407,6 +4708,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Sidebar list of notes linking to the current document. Returns a clicked (path, line, col).
+fn blend_tint(base: Color32, tint: Color32, alpha: u8) -> Color32 {
+    let a = alpha as u16;
+    let inv = 255 - a;
+    Color32::from_rgb(
+        ((base.r() as u16 * inv + tint.r() as u16 * a) / 255) as u8,
+        ((base.g() as u16 * inv + tint.g() as u16 * a) / 255) as u8,
+        ((base.b() as u16 * inv + tint.b() as u16 * a) / 255) as u8,
+    )
+}
+
 /// MyMagni tags (accent) and file tags (muted) as chips, plus the file note; read-only.
 fn render_annotations(
     ui: &mut egui::Ui,
@@ -4419,6 +4730,11 @@ fn render_annotations(
         return;
     }
     let muted = palette.ui.text_muted.to_color32();
+    let accent_pill_bg = blend_tint(
+        palette.ui.bg_panel.to_color32(),
+        palette.ui.accent.to_color32(),
+        36,
+    );
     let hint = i18n.t("backlinks.annotations_hint");
     ui.add_space(6.0);
     if has_tags {
@@ -4436,16 +4752,16 @@ fn render_annotations(
                 );
                 for (tag, user) in chips {
                     let (fill, fg) = if user {
-                        (palette.ui.selection_bg.to_color32(), palette.ui.accent.to_color32())
+                        (accent_pill_bg, palette.ui.accent.to_color32())
                     } else {
                         (palette.ui.hover_bg.to_color32(), muted)
                     };
                     Frame::new()
                         .fill(fill)
-                        .corner_radius(3.0)
-                        .inner_margin(Margin::symmetric(5, 1))
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(format!("#{tag}")).size(11.5).color(fg));
+                            ui.label(egui::RichText::new(format!("#{tag}")).size(11.0).color(fg));
                         });
                 }
             })
@@ -4520,17 +4836,23 @@ fn render_backlinks_panel(
     }
 
     let mut clicked = None;
+    let card_border = palette.ui.border.to_color32().gamma_multiply(0.5);
+    let card_hover_bg = palette.ui.hover_bg.to_color32();
+    let card_bg = palette.ui.bg_elevated.to_color32().gamma_multiply(0.55);
     ScrollArea::vertical()
         .id_salt("mymd_backlinks_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             let mut last_source: Option<&str> = None;
-            for b in &resp.backlinks {
+            for (idx, b) in resp.backlinks.iter().enumerate() {
                 if last_source != Some(b.source_full_path.as_str()) {
                     last_source = Some(b.source_full_path.as_str());
-                    ui.add_space(6.0);
+                    if idx > 0 {
+                        ui.add_space(4.0);
+                    }
                     let title = egui::RichText::new(&b.source_title)
-                        .size(12.8)
+                        .size(12.5)
                         .strong()
                         .color(palette.ui.accent.to_color32());
                     let r = ui
@@ -4547,24 +4869,54 @@ fn render_backlinks_panel(
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                 }
-                let line = egui::RichText::new(format!("{}  {}", b.link.line, b.link.context))
-                    .size(11.8)
-                    .color(palette.ui.text_primary.to_color32());
-                let r = ui
-                    .add(egui::Label::new(line).wrap().sense(Sense::click()))
+                let card_id = ui.make_persistent_id(("mymd_backlink_card", idx));
+                let was_hovered = ui.ctx().data(|d| d.get_temp::<bool>(card_id)).unwrap_or(false);
+                let frame_resp = Frame::new()
+                    .fill(if was_hovered { card_hover_bg } else { card_bg })
+                    .stroke(Stroke::new(1.0, card_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width((ui.available_width()).max(40.0));
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            &format!("L{}  ", b.link.line),
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::monospace(11.0),
+                                color: muted,
+                                ..Default::default()
+                            },
+                        );
+                        job.append(
+                            &b.link.context,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(11.8),
+                                color: palette.ui.text_primary.to_color32(),
+                                ..Default::default()
+                            },
+                        );
+                        ui.add(egui::Label::new(job).wrap().selectable(false));
+                    })
+                    .response;
+                let click_resp = ui
+                    .interact(frame_resp.rect, card_id, Sense::click())
                     .on_hover_text(i18n.tf(
                         "backlinks.line_tooltip",
                         &[("line", &b.link.line.to_string())],
                     ));
-                if r.clicked() {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(card_id, click_resp.hovered()));
+                if click_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if click_resp.clicked() {
                     clicked = Some((
                         PathBuf::from(&b.source_full_path),
                         b.link.line as usize,
                         b.link.col as usize,
                     ));
-                }
-                if r.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
             }
         });
@@ -4656,96 +5008,115 @@ fn render_related_panel(
     }
 
     let mut clicked = None;
+    let card_border = palette.ui.border.to_color32().gamma_multiply(0.5);
+    let card_hover_bg = palette.ui.hover_bg.to_color32();
+    let card_bg = palette.ui.bg_elevated.to_color32().gamma_multiply(0.55);
+    let accent_pill_bg = blend_tint(
+        palette.ui.bg_panel.to_color32(),
+        palette.ui.accent.to_color32(),
+        36,
+    );
     ScrollArea::vertical()
         .id_salt("mymd_related_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for item in &resp.items {
-                ui.add_space(7.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for (idx, item) in resp.items.iter().enumerate() {
                 let display_name = Path::new(&item.full_path)
                     .file_stem()
                     .or_else(|| Path::new(&item.full_path).file_name())
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| item.rel_path.clone());
-                let title = egui::RichText::new(&display_name)
-                    .size(12.8)
-                    .strong()
-                    .color(palette.ui.accent.to_color32());
-                let r = ui
-                    .add(egui::Label::new(title).sense(Sense::click()))
+                let card_id = ui.make_persistent_id(("mymd_related_card", idx));
+                let was_hovered = ui.ctx().data(|d| d.get_temp::<bool>(card_id)).unwrap_or(false);
+                let frame_resp = Frame::new()
+                    .fill(if was_hovered { card_hover_bg } else { card_bg })
+                    .stroke(Stroke::new(1.0, card_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width((ui.available_width()).max(40.0));
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let title = egui::RichText::new(&display_name)
+                            .size(12.5)
+                            .strong()
+                            .color(palette.ui.accent.to_color32());
+                        ui.add(egui::Label::new(title).truncate().selectable(false));
+
+                        // Reason pills + anchor
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                            for reason in &item.reasons {
+                                let (label, accent) = match reason {
+                                    magni_proto::RelatedReason::Similar => {
+                                        let text = match item.similarity {
+                                            Some(sim) => format!(
+                                                "{} ~{}%",
+                                                i18n.t("related.reason_similar"),
+                                                (sim.clamp(0.0, 1.0) * 100.0).round() as u32
+                                            ),
+                                            None => i18n.t("related.reason_similar").to_string(),
+                                        };
+                                        (text, true)
+                                    }
+                                    magni_proto::RelatedReason::LinksTo => {
+                                        (i18n.t("related.reason_links_to").to_string(), false)
+                                    }
+                                    magni_proto::RelatedReason::LinkedFrom => {
+                                        (i18n.t("related.reason_linked_from").to_string(), false)
+                                    }
+                                };
+                                let (fill, fg) = if accent {
+                                    (accent_pill_bg, palette.ui.accent.to_color32())
+                                } else {
+                                    (palette.ui.hover_bg.to_color32(), muted)
+                                };
+                                Frame::new()
+                                    .fill(fill)
+                                    .corner_radius(4.0)
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label).size(10.8).color(fg),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                            }
+                            if let Some(anchor) = item.anchor.as_deref().filter(|a| !a.is_empty()) {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("· {anchor}"))
+                                            .size(11.0)
+                                            .color(muted),
+                                    )
+                                    .selectable(false),
+                                );
+                            }
+                        });
+
+                        if let Some(snippet) = item.snippet.as_deref().filter(|s| !s.is_empty()) {
+                            let text = egui::RichText::new(snippet)
+                                .size(11.6)
+                                .color(palette.ui.text_primary.to_color32());
+                            ui.add(egui::Label::new(text).wrap().selectable(false));
+                        }
+                    })
+                    .response;
+                let click_resp = ui
+                    .interact(frame_resp.rect, card_id, Sense::click())
                     .on_hover_text(&item.full_path);
-                if r.clicked() {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(card_id, click_resp.hovered()));
+                if click_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if click_resp.clicked() {
                     clicked = Some((
                         PathBuf::from(&item.full_path),
                         item.line.map(|l| l as usize),
                     ));
-                }
-                if r.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-
-                // Reason pills + anchor
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                    for reason in &item.reasons {
-                        let (label, accent) = match reason {
-                            magni_proto::RelatedReason::Similar => {
-                                let text = match item.similarity {
-                                    Some(sim) => format!(
-                                        "{} ~{}%",
-                                        i18n.t("related.reason_similar"),
-                                        (sim.clamp(0.0, 1.0) * 100.0).round() as u32
-                                    ),
-                                    None => i18n.t("related.reason_similar").to_string(),
-                                };
-                                (text, true)
-                            }
-                            magni_proto::RelatedReason::LinksTo => {
-                                (i18n.t("related.reason_links_to").to_string(), false)
-                            }
-                            magni_proto::RelatedReason::LinkedFrom => {
-                                (i18n.t("related.reason_linked_from").to_string(), false)
-                            }
-                        };
-                        let (fill, fg) = if accent {
-                            (
-                                palette.ui.selection_bg.to_color32(),
-                                palette.ui.accent.to_color32(),
-                            )
-                        } else {
-                            (palette.ui.hover_bg.to_color32(), muted)
-                        };
-                        Frame::new()
-                            .fill(fill)
-                            .corner_radius(3.0)
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(label).size(10.8).color(fg));
-                            });
-                    }
-                    if let Some(anchor) = item.anchor.as_deref().filter(|a| !a.is_empty()) {
-                        ui.label(
-                            egui::RichText::new(format!("· {anchor}"))
-                                .size(11.0)
-                                .color(muted),
-                        );
-                    }
-                });
-
-                if let Some(snippet) = item.snippet.as_deref().filter(|s| !s.is_empty()) {
-                    let text = egui::RichText::new(snippet)
-                        .size(11.6)
-                        .color(palette.ui.text_primary.to_color32());
-                    let sr = ui.add(egui::Label::new(text).wrap().sense(Sense::click()));
-                    if sr.clicked() {
-                        clicked = Some((
-                            PathBuf::from(&item.full_path),
-                            item.line.map(|l| l as usize),
-                        ));
-                    }
-                    if sr.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
                 }
             }
         });
@@ -4812,5 +5183,147 @@ mod related_tests {
         }
         assert!(is_rich_external_doc(Path::new("C:/vault/report.pdf")));
         assert!(!is_rich_external_doc(Path::new("C:/vault/cat_fr.md")));
+    }
+
+    #[test]
+    fn zen_mode_toggles_via_f11_and_ctrl_shift_z_and_respects_escape_priority() {
+        let ctx = egui::Context::default();
+        let mut zen_mode = false;
+        let mut entered_at: Option<Instant> = None;
+
+        let press_key = |ctx: &egui::Context,
+                         key: Key,
+                         modifiers: Modifiers,
+                         f: &mut dyn FnMut(&egui::Context)| {
+            let raw = egui::RawInput {
+                events: vec![
+                    Event::ModifiersChanged(modifiers),
+                    Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| f(ui.ctx()));
+            out.textures_delta.clear();
+        };
+
+        // 1. F11 enters Zen Mode and sets initial HUD timestamp.
+        press_key(&ctx, Key::F11, Modifiers::NONE, &mut |c| {
+            assert!(handle_zen_toggle_shortcut(
+                &mut zen_mode,
+                &mut entered_at,
+                false,
+                c
+            ));
+        });
+        assert!(zen_mode);
+        assert!(entered_at.is_some());
+
+        // 2. Ctrl+Shift+Z exits Zen Mode and clears timestamp.
+        press_key(
+            &ctx,
+            Key::Z,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            &mut |c| {
+                assert!(handle_zen_toggle_shortcut(
+                    &mut zen_mode,
+                    &mut entered_at,
+                    false,
+                    c
+                ));
+            },
+        );
+        assert!(!zen_mode);
+        assert!(entered_at.is_none());
+
+        // 3. Blocking modal prevents toggling Zen Mode.
+        press_key(&ctx, Key::F11, Modifiers::NONE, &mut |c| {
+            assert!(!handle_zen_toggle_shortcut(
+                &mut zen_mode,
+                &mut entered_at,
+                true,
+                c
+            ));
+        });
+        assert!(!zen_mode);
+
+        // 4. Re-enter via Ctrl+Shift+Z.
+        press_key(
+            &ctx,
+            Key::Z,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            &mut |c| {
+                assert!(handle_zen_toggle_shortcut(
+                    &mut zen_mode,
+                    &mut entered_at,
+                    false,
+                    c
+                ));
+            },
+        );
+        assert!(zen_mode);
+
+        // 5. Escape must NOT exit Zen Mode (and must NOT consume Escape) while any higher-priority
+        //    overlay is active (modal, Compare, Find/Replace, autocomplete popup, selection overlay,
+        //    or egui popup).
+        let blocking_cases = [
+            ZenEscapeGuards {
+                has_modal: true,
+                ..Default::default()
+            },
+            ZenEscapeGuards {
+                compare_open: true,
+                ..Default::default()
+            },
+            ZenEscapeGuards {
+                find_or_goto_open: true,
+                ..Default::default()
+            },
+            ZenEscapeGuards {
+                autocomplete_open: true,
+                ..Default::default()
+            },
+            ZenEscapeGuards {
+                editor_selection_overlay: true,
+                ..Default::default()
+            },
+            ZenEscapeGuards {
+                egui_popup_open: true,
+                ..Default::default()
+            },
+        ];
+        for guards in blocking_cases {
+            press_key(&ctx, Key::Escape, Modifiers::NONE, &mut |c| {
+                assert!(!handle_zen_escape_transition(
+                    &mut zen_mode,
+                    &mut entered_at,
+                    guards,
+                    c
+                ));
+                // Verify Escape remains unconsumed for the higher-priority overlay.
+                assert!(c.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)));
+            });
+            assert!(
+                zen_mode,
+                "Zen Mode must stay active when Escape is blocked by {guards:?}"
+            );
+        }
+
+        // 6. With no higher-priority overlay open, Escape exits Zen Mode cleanly.
+        press_key(&ctx, Key::Escape, Modifiers::NONE, &mut |c| {
+            assert!(handle_zen_escape_transition(
+                &mut zen_mode,
+                &mut entered_at,
+                ZenEscapeGuards::default(),
+                c
+            ));
+        });
+        assert!(!zen_mode);
+        assert!(entered_at.is_none());
     }
 }

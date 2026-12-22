@@ -52,6 +52,9 @@ mermaid_export_svg_tooltip = "描画された Mermaid 図を SVG としてエク
 mermaid_templates = "テンプレート"
 mermaid_templates_tooltip = "Mermaid 図のテンプレートを挿入（全 24 種類対応）"
 mermaid_theme_tooltip = "組み込みの Mermaid テーマまたはカスタムスタイルを選択"
+insert_mermaid = "Mermaid"
+insert_mermaid_tooltip = "Mermaid 図を挿入"
+zen_mode_tooltip = "Zen モード (F11 / Ctrl+Shift+Z)"
 csv_header = "ヘッダー"
 csv_header_tooltip = "先頭行を列ヘッダーとして扱う"
 csv_delim_prefix = "区切り: {value}"
@@ -679,3 +682,7 @@ save_as_utf8_hint = "このファイルを UTF-8（BOM なし）に変換して�
 tooltip = "エンコード: {encoding}。クリックすると別のエンコードで開き直すか、UTF-8 に変換できます。"
 cant_save_title = "このエンコードでは保存できません"
 cant_save_body = "このファイルは {encoding} で保存されていますが、文字「{char}」を保存できません。代わりに UTF-8 で保存しますか？\n\n［いいえ］を選ぶと保存を中止します。"
+
+[zen]
+exit_button = "Zen 終了 (Esc)"
+exit_tooltip = "Zen モードを終了 (Esc / F11 / Ctrl+Shift+Z)"
