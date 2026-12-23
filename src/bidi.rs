@@ -95,6 +95,12 @@ fn is_rtl_script_block_char(ch: char) -> bool {
         )
 }
 
+/// Returns `true` if `ch` belongs to a right-to-left script block, including its combining marks
+/// and digits, which are not strong RTL characters.
+pub(crate) fn is_rtl_script_char(ch: char) -> bool {
+    is_rtl_script_block_char(ch) || is_strong_rtl_char(ch)
+}
+
 #[inline]
 fn is_bidi_control(ch: char) -> bool {
     matches!(
@@ -385,23 +391,24 @@ fn emit_odd_neutral_sections(job: &mut LayoutJob, neutral: &str, format: &TextFo
 }
 
 /// Push a slice that reads left to right. `harfrust` guesses right-to-left for a run of
-/// Arabic-Indic or Persian digits on their own (their script is Arabic), so each digit run gets its
-/// own section with its characters reversed, and the shaper's reversal restores the order.
+/// Arabic-Indic or Persian digits on their own (their script is Arabic), so each such digit gets its
+/// own section: a one-character run has nothing to reorder, and `job.text` (which is what egui copies)
+/// keeps the digits in logical order.
 fn push_ltr_sections(job: &mut LayoutJob, text: &str, format: &TextFormat) {
-    let mut rest = text;
-    while let Some(first) = rest.chars().next() {
-        let digits = is_arabic_indic_digit(first);
-        let end = rest
-            .find(|ch| is_arabic_indic_digit(ch) != digits)
-            .unwrap_or(rest.len());
-        let (run, tail) = rest.split_at(end);
-        if digits {
-            let reversed: String = run.chars().rev().collect();
-            push_section(job, &reversed, format.clone());
-        } else {
-            push_section(job, run, format.clone());
+    let mut plain_start = 0;
+    for (start, ch) in text.char_indices() {
+        if !is_arabic_indic_digit(ch) {
+            continue;
         }
-        rest = tail;
+        let end = start + ch.len_utf8();
+        if plain_start < start {
+            push_section(job, &text[plain_start..start], format.clone());
+        }
+        push_section(job, &text[start..end], format.clone());
+        plain_start = end;
+    }
+    if plain_start < text.len() {
+        push_section(job, &text[plain_start..], format.clone());
     }
 }
 

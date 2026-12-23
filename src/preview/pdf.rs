@@ -1770,7 +1770,7 @@ impl<'a> PdfLayouter<'a> {
                         continue;
                     }
                     for seg in split_edge_punctuation(text) {
-                        let key = if pdf_looks_like_url(seg) {
+                        let key = if pdf_is_ltr_atom(seg) {
                             bidi::ltr_isolate(seg)
                         } else {
                             seg.to_owned()
@@ -2038,34 +2038,157 @@ fn mirror_odd_neutral_text(text: &str) -> String {
         .collect()
 }
 
-/// Split leading and trailing punctuation off a word, one part per character, so each takes its
-/// own UAX #9 level and can be mirrored without touching the word itself.
+/// Split the punctuation that wraps a word off it, one part per character, so each takes its own
+/// UAX #9 level and can be mirrored without touching the word itself.
+///
+/// A bracket whose partner is inside the word, as in `f(x)` or a Wikipedia URL, stays attached.
+/// Right-to-left letters end such a stretch, so both brackets in `و(Rust)` are split off.
 fn split_edge_punctuation(word: &str) -> Vec<&str> {
-    let is_punct = |c: char| {
-        matches!(
-            c,
-            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ':' | ';' | '.'
-                | '!' | '?' | '\u{060C}' | '\u{061B}' | '\u{061F}' | '\u{00AB}' | '\u{00BB}'
-                | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{2026}'
-        )
-    };
-    let core = word.trim_matches(is_punct);
-    if core.len() == word.len() {
-        return vec![word];
+    let chars: Vec<(usize, char)> = word.char_indices().collect();
+    let mut split = vec![false; chars.len()];
+    let is_rtl_letter = |c: char| !is_word_punctuation(c) && bidi::is_rtl_script_char(c);
+    let mut start = 0;
+    while start < chars.len() {
+        if is_rtl_letter(chars[start].1) {
+            start += 1;
+            continue;
+        }
+        let end = chars[start..]
+            .iter()
+            .position(|&(_, c)| is_rtl_letter(c))
+            .map_or(chars.len(), |len| start + len);
+        mark_wrapping_punctuation(
+            &chars[start..end],
+            start == 0,
+            end == chars.len(),
+            &mut split[start..end],
+        );
+        start = end;
     }
-    let start = word.len() - word.trim_start_matches(is_punct).len();
-    let chars = |range: std::ops::Range<usize>| {
-        let base = range.start;
-        word[range]
-            .char_indices()
-            .map(move |(i, c)| &word[base + i..base + i + c.len_utf8()])
-    };
-    let mut parts: Vec<&str> = chars(0..start).collect();
-    if !core.is_empty() {
-        parts.push(core);
+
+    let mut parts = Vec::new();
+    let mut kept_from = 0;
+    for (&(at, c), split) in chars.iter().zip(split) {
+        if split {
+            if kept_from < at {
+                parts.push(&word[kept_from..at]);
+            }
+            kept_from = at + c.len_utf8();
+            parts.push(&word[at..kept_from]);
+        }
     }
-    parts.extend(chars(start + core.len()..word.len()));
+    if kept_from < word.len() || parts.is_empty() {
+        parts.push(&word[kept_from..]);
+    }
     parts
+}
+
+/// Mark the punctuation to split off one stretch of a word that has no right-to-left letters. A
+/// side is peeled when it is an edge of the word, or when the stretch holds a bracket.
+fn mark_wrapping_punctuation(
+    stretch: &[(usize, char)],
+    at_word_start: bool,
+    at_word_end: bool,
+    split: &mut [bool],
+) {
+    let mut partner = vec![None; stretch.len()];
+    let mut open: Vec<usize> = Vec::new();
+    let mut has_bracket = false;
+    for (i, &(_, c)) in stretch.iter().enumerate() {
+        if closing_bracket(c).is_some() {
+            open.push(i);
+            has_bracket = true;
+        } else if let Some(depth) = open
+            .iter()
+            .rposition(|&o| closing_bracket(stretch[o].1) == Some(c))
+        {
+            partner[i] = Some(open[depth]);
+            partner[open[depth]] = Some(i);
+            open.truncate(depth);
+        } else {
+            has_bracket |= matches!(c, ')' | ']' | '}' | '>' | '\u{00BB}');
+        }
+    }
+
+    let peel_start = at_word_start || has_bracket;
+    let peel_end = at_word_end || has_bracket;
+    let (mut lo, mut hi) = (0, stretch.len());
+    loop {
+        let before = (lo, hi);
+        if peel_start && lo < hi && is_word_punctuation(stretch[lo].1) {
+            match partner[lo] {
+                None => {
+                    split[lo] = true;
+                    lo += 1;
+                }
+                Some(other) if other + 1 == hi => {
+                    split[lo] = true;
+                    split[other] = true;
+                    lo += 1;
+                    hi -= 1;
+                }
+                Some(_) => {}
+            }
+        }
+        if peel_end
+            && lo < hi
+            && is_word_punctuation(stretch[hi - 1].1)
+            && partner[hi - 1].is_none()
+        {
+            split[hi - 1] = true;
+            hi -= 1;
+        }
+        if before == (lo, hi) {
+            break;
+        }
+    }
+}
+
+fn is_word_punctuation(c: char) -> bool {
+    closing_bracket(c).is_some()
+        || matches!(
+            c,
+            ')' | ']'
+                | '}'
+                | '>'
+                | '"'
+                | '\''
+                | ','
+                | ':'
+                | ';'
+                | '.'
+                | '!'
+                | '?'
+                | '\u{060C}'
+                | '\u{061B}'
+                | '\u{061F}'
+                | '\u{00BB}'
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '\u{2026}'
+        )
+}
+
+fn closing_bracket(c: char) -> Option<char> {
+    match c {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '<' => Some('>'),
+        '\u{00AB}' => Some('\u{00BB}'),
+        _ => None,
+    }
+}
+
+/// Whether a part must keep its own left-to-right order inside an RTL line: a URL, or Latin text
+/// that opens with a bracket it did not lose, such as `(a)(b)`.
+fn pdf_is_ltr_atom(part: &str) -> bool {
+    pdf_looks_like_url(part)
+        || (part.starts_with(|c: char| closing_bracket(c).is_some())
+            && part.chars().any(char::is_alphanumeric)
+            && !bidi::contains_rtl_char(part))
 }
 
 fn shaped_text_width(text: &str, style: PdfInlineStyle) -> Option<f32> {
@@ -4206,6 +4329,65 @@ flowchart LR
         let words = rtl_page_words("هذا رابط [GitHub](https://github.com) هنا");
         assert_eq!(word_texts(&words), vec!["هنا", "GitHub", "رابط", "هذا"]);
         assert_word_gaps(&words, &[(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn rtl_pdf_keeps_bare_urls_with_brackets_intact() {
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        for url in [wiki, "https://example.com/a(b)"] {
+            let words = rtl_page_words(&format!("انظر {url} هنا"));
+            assert_eq!(word_texts(&words), vec!["هنا", url, "انظر"]);
+            assert_word_gaps(&words, &[(0, 1), (1, 2)]);
+
+            // Punctuation around the URL still belongs to the right-to-left sentence.
+            let words = rtl_page_words(&format!("انظر ({url}). هنا"));
+            assert_eq!(
+                word_texts(&words),
+                vec!["هنا", ".", "(", url, ")", "انظر"]
+            );
+        }
+    }
+
+    #[test]
+    fn rtl_pdf_keeps_both_brackets_of_a_word_with_an_attached_bracket() {
+        let words = rtl_page_words("هذا و(Rust) هنا");
+        // Read left to right: "(Rust)" and then the letter it is attached to.
+        assert_eq!(
+            word_texts(&words),
+            vec!["هنا", "(", "Rust", ")", "و", "هذا"]
+        );
+        assert_word_gaps(&words, &[(0, 1), (4, 5)]);
+    }
+
+    #[test]
+    fn edge_punctuation_split_keeps_balanced_brackets_inside_atoms() {
+        for atom in [
+            "f(x)",
+            "main()",
+            "arr[0]",
+            "(a)(b)",
+            "https://example.com/a(b)",
+        ] {
+            assert_eq!(split_edge_punctuation(atom), vec![atom]);
+        }
+        assert_eq!(
+            split_edge_punctuation("(https://example.com/a(b))."),
+            vec!["(", "https://example.com/a(b)", ")", "."]
+        );
+        assert_eq!(split_edge_punctuation("(f(x)"), vec!["(", "f(x)"]);
+        assert_eq!(
+            split_edge_punctuation("و(Rust)"),
+            vec!["و", "(", "Rust", ")"]
+        );
+        assert_eq!(
+            split_edge_punctuation("وَ(f(x))،"),
+            vec!["وَ", "(", "f(x)", ")", "،"]
+        );
+        assert_eq!(
+            split_edge_punctuation("Rust(و)"),
+            vec!["Rust", "(", "و", ")"]
+        );
+        assert_eq!(split_edge_punctuation("هنا.Rust"), vec!["هنا.Rust"]);
     }
 
     #[test]

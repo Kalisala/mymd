@@ -508,3 +508,83 @@ fn arabic_indic_and_persian_digits_paint_left_to_right() {
     // Control: shaped without the BiDi builder, a lone digit run comes out backwards.
     assert_eq!(painted_digits(&probe.ctx, "۱۴۰۳", None), "۳۰۴۱");
 }
+
+/// Drag across the preview label holding the only painted `needle`, press Copy, and return what
+/// lands on the clipboard.
+fn drag_copy_preview(probe: &Probe, markdown: &str, needle: &str) -> String {
+    let mut cache = PreviewCache::new();
+    cache.set_fonts(
+        probe.fonts.preview_family.clone(),
+        probe.fonts.preview_bold_family.clone(),
+        probe.fonts.preview_inline_code_scale,
+        probe.fonts.generation,
+    );
+    let mut frame = 0;
+    let mut run = |events: Vec<egui::Event>| {
+        frame += 1;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            time: Some(f64::from(frame) * 0.1),
+            events,
+            ..Default::default()
+        };
+        let mut output = probe.ctx.run_ui(input, |ui| {
+            cache.render(
+                ui,
+                markdown,
+                1,
+                None,
+                None,
+                &probe.palette,
+                ZoomState::default(),
+                &probe.i18n,
+            );
+        });
+        output.textures_delta.clear();
+        output
+    };
+    let mut painted = Vec::new();
+    for _ in 0..4 {
+        painted.clear();
+        for clipped in &run(Vec::new()).shapes {
+            collect_text(&clipped.shape, clipped.clip_rect, &mut painted);
+        }
+    }
+    let rect = find(&painted, needle).rect;
+    let start = Pos2::new(rect.left() + 0.5, rect.center().y);
+    let end = Pos2::new(rect.right() + 20.0, rect.center().y);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    run(vec![egui::Event::PointerMoved(start)]);
+    run(vec![button(start, true)]);
+    run(vec![egui::Event::PointerMoved(end)]);
+    run(vec![button(end, false)]);
+    run(vec![egui::Event::Copy])
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn arabic_indic_and_persian_digits_copy_in_logical_order() {
+    for (text, needle) in [("Total price: ١٢٣ USD", "USD"), ("Year ۱۴۰۳ done", "done")] {
+        // A fresh context per string: egui's clock must not run backwards between them.
+        let probe = Probe::new("en");
+        let job = bidi::layout_ui_text(text, TextFormat::default(), TextDir::Ltr);
+        assert_eq!(job.text, text, "job.text of {text:?}");
+        assert_eq!(
+            drag_copy_preview(&probe, text, needle),
+            text,
+            "copy of {text:?}"
+        );
+    }
+}
