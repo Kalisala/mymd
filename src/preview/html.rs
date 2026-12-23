@@ -7,15 +7,21 @@
 //! keeps the block as raw HTML (shown as a code box), so unsupported markup never disappears.
 
 use super::ast::{Alignment, Block, HtmlImage, Inline};
+use crate::bidi::DirHint;
 
 /// What a raw HTML block turned into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HtmlBlockForm {
     /// Converted content. Empty when the block held only comments or whitespace.
     Blocks(Vec<Block>),
-    /// Only an opening wrapper tag such as `<div align="center">`: the Markdown blocks that
-    /// follow belong inside it, up to the matching [`HtmlBlockForm::CloseWrapper`].
-    OpenWrapper { tag: String, align: Alignment },
+    /// Only an opening wrapper tag such as `<div align="center">` or `<div dir="rtl">`: the
+    /// Markdown blocks that follow belong inside it, up to the matching
+    /// [`HtmlBlockForm::CloseWrapper`].
+    OpenWrapper {
+        tag: String,
+        align: Alignment,
+        dir: Option<DirHint>,
+    },
     /// Only a closing wrapper tag such as `</div>`.
     CloseWrapper { tag: String },
     /// Outside the supported subset: keep the block as raw HTML.
@@ -42,6 +48,7 @@ pub(crate) fn convert_html_block(
                 return HtmlBlockForm::OpenWrapper {
                     tag: name.clone(),
                     align: element_alignment(name, attrs),
+                    dir: element_dir(attrs),
                 };
             }
             Token::Close(name) if is_wrapper_tag(name) => {
@@ -190,9 +197,42 @@ fn wrap_inline(name: &str, attrs: &[(String, String)], children: Vec<Inline>) ->
             None => children,
         },
         "source" | "wbr" => Vec::new(),
-        // Transparent wrappers: keep the content, drop the tag.
-        _ => children,
+        "bdo" => match element_dir(attrs) {
+            Some(DirHint::Rtl) => wrap_bidi_controls(children, "\u{202E}", "\u{202C}"),
+            Some(DirHint::Ltr) => wrap_bidi_controls(children, "\u{202D}", "\u{202C}"),
+            _ => children,
+        },
+        "bdi" => match element_dir(attrs) {
+            Some(DirHint::Rtl) => wrap_bidi_controls(children, "\u{2067}", "\u{2069}"),
+            Some(DirHint::Ltr) => wrap_bidi_controls(children, "\u{2066}", "\u{2069}"),
+            None | Some(DirHint::Auto) => wrap_bidi_controls(children, "\u{2068}", "\u{2069}"),
+        },
+        // Transparent wrappers: preserve explicit `dir` / `style="direction: …"` via Unicode
+        // isolates so `bidi::push_visual_line_sections` resolves and strips them cleanly.
+        _ => match element_dir(attrs) {
+            Some(DirHint::Rtl) => wrap_bidi_controls(children, "\u{2067}", "\u{2069}"),
+            Some(DirHint::Ltr) => wrap_bidi_controls(children, "\u{2066}", "\u{2069}"),
+            Some(DirHint::Auto) => wrap_bidi_controls(children, "\u{2068}", "\u{2069}"),
+            None => children,
+        },
     }
+}
+
+fn wrap_bidi_controls(mut children: Vec<Inline>, open: &str, close: &str) -> Vec<Inline> {
+    if children.is_empty() {
+        return children;
+    }
+    if let Some(Inline::Text(first)) = children.first_mut() {
+        first.insert_str(0, open);
+    } else {
+        children.insert(0, Inline::Text(open.to_owned()));
+    }
+    if let Some(Inline::Text(last)) = children.last_mut() {
+        last.push_str(close);
+    } else {
+        children.push(Inline::Text(close.to_owned()));
+    }
+    children
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -518,11 +558,21 @@ impl Converter<'_> {
                             slug,
                             inlines,
                         };
-                        push_aligned(&mut out, element_alignment(name, attrs), vec![heading]);
+                        push_aligned(
+                            &mut out,
+                            element_alignment(name, attrs),
+                            element_dir(attrs),
+                            vec![heading],
+                        );
                     }
                     _ => {
                         let inner = self.blocks(children)?;
-                        push_aligned(&mut out, element_alignment(name, attrs), inner);
+                        push_aligned(
+                            &mut out,
+                            element_alignment(name, attrs),
+                            element_dir(attrs),
+                            inner,
+                        );
                     }
                 }
             } else {
@@ -560,16 +610,23 @@ impl Converter<'_> {
     }
 }
 
-fn push_aligned(out: &mut Vec<Block>, align: Alignment, inner: Vec<Block>) {
+fn push_aligned(
+    out: &mut Vec<Block>,
+    align: Alignment,
+    dir: Option<DirHint>,
+    inner: Vec<Block>,
+) {
     if inner.is_empty() {
         return;
     }
-    match align {
-        Alignment::Center | Alignment::Right => out.push(Block::Aligned {
+    if matches!(align, Alignment::Center | Alignment::Right) || dir.is_some() {
+        out.push(Block::Aligned {
             align,
+            dir,
             blocks: inner,
-        }),
-        Alignment::None | Alignment::Left => out.extend(inner),
+        });
+    } else {
+        out.extend(inner);
     }
 }
 
@@ -702,6 +759,34 @@ fn element_alignment(name: &str, attrs: &[(String, String)]) -> Alignment {
     }
 }
 
+fn element_dir(attrs: &[(String, String)]) -> Option<DirHint> {
+    let from_attr = attr(attrs, "dir").and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "rtl" => Some(DirHint::Rtl),
+            "ltr" => Some(DirHint::Ltr),
+            "auto" => Some(DirHint::Auto),
+            _ => None,
+        }
+    });
+    if from_attr.is_some() {
+        return from_attr;
+    }
+    attr(attrs, "style").and_then(|style| {
+        style.split(';').find_map(|decl| {
+            let (prop, value) = decl.split_once(':')?;
+            if !prop.trim().eq_ignore_ascii_case("direction") {
+                return None;
+            }
+            let token = value.trim().split_whitespace().next()?;
+            match token.to_ascii_lowercase().as_str() {
+                "rtl" => Some(DirHint::Rtl),
+                "ltr" => Some(DirHint::Ltr),
+                _ => None,
+            }
+        })
+    })
+}
+
 fn image_from_attrs(attrs: &[(String, String)]) -> Option<HtmlImage> {
     let src = attr(attrs, "src")
         .map(str::trim)
@@ -786,6 +871,8 @@ fn is_inline_tag(name: &str) -> bool {
             | "samp"
             | "a"
             | "span"
+            | "bdi"
+            | "bdo"
             | "u"
             | "ins"
             | "mark"
@@ -832,6 +919,7 @@ mod tests {
             form,
             HtmlBlockForm::Blocks(vec![Block::Aligned {
                 align: Alignment::Center,
+                dir: None,
                 blocks: vec![Block::Paragraph(vec![img(
                     "assets/icon.svg",
                     "MyMD logo",
@@ -846,6 +934,7 @@ mod tests {
             heading,
             HtmlBlockForm::Blocks(vec![Block::Aligned {
                 align: Alignment::Center,
+                dir: None,
                 blocks: vec![Block::Heading {
                     level: 1,
                     slug: "h1".to_owned(),
@@ -916,6 +1005,15 @@ mod tests {
             HtmlBlockForm::OpenWrapper {
                 tag: "div".to_owned(),
                 align: Alignment::Center,
+                dir: None,
+            }
+        );
+        assert_eq!(
+            convert("<div dir=\"rtl\">\n"),
+            HtmlBlockForm::OpenWrapper {
+                tag: "div".to_owned(),
+                align: Alignment::None,
+                dir: Some(DirHint::Rtl),
             }
         );
         assert_eq!(
@@ -923,6 +1021,81 @@ mod tests {
             HtmlBlockForm::CloseWrapper {
                 tag: "div".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn html_dir_attributes_inline_css_and_combined_align_dir_parse() {
+        assert_eq!(
+            convert("<p DIR=\"RTL\">مرحبا</p>"),
+            HtmlBlockForm::Blocks(vec![Block::Aligned {
+                align: Alignment::None,
+                dir: Some(DirHint::Rtl),
+                blocks: vec![Block::Paragraph(vec![Inline::Text("مرحبا".to_owned())])],
+            }])
+        );
+        assert_eq!(
+            convert("<p dir=\"ltr\">Hello</p>"),
+            HtmlBlockForm::Blocks(vec![Block::Aligned {
+                align: Alignment::None,
+                dir: Some(DirHint::Ltr),
+                blocks: vec![Block::Paragraph(vec![Inline::Text("Hello".to_owned())])],
+            }])
+        );
+        assert_eq!(
+            convert("<p dir=\"auto\">שלום</p>"),
+            HtmlBlockForm::Blocks(vec![Block::Aligned {
+                align: Alignment::None,
+                dir: Some(DirHint::Auto),
+                blocks: vec![Block::Paragraph(vec![Inline::Text("שלום".to_owned())])],
+            }])
+        );
+        assert_eq!(
+            convert("<div style=\"color: red; direction: rtl;\">مرحبا</div>"),
+            HtmlBlockForm::Blocks(vec![Block::Aligned {
+                align: Alignment::None,
+                dir: Some(DirHint::Rtl),
+                blocks: vec![Block::Paragraph(vec![Inline::Text("مرحبا".to_owned())])],
+            }])
+        );
+        assert_eq!(
+            convert("<h2 align=\"center\" dir=\"rtl\">عنوان</h2>"),
+            HtmlBlockForm::Blocks(vec![Block::Aligned {
+                align: Alignment::Center,
+                dir: Some(DirHint::Rtl),
+                blocks: vec![Block::Heading {
+                    level: 2,
+                    slug: "h1".to_owned(),
+                    inlines: vec![Inline::Text("عنوان".to_owned())],
+                }],
+            }])
+        );
+    }
+
+    #[test]
+    fn inline_dir_span_bdi_and_bdo_wrap_with_bidi_controls() {
+        let folded = fold_inline_html(vec![
+            Inline::HtmlInline("<span dir=\"rtl\">".to_owned()),
+            Inline::Text("مرحبا".to_owned()),
+            Inline::HtmlInline("</span>".to_owned()),
+            Inline::Text(" ".to_owned()),
+            Inline::HtmlInline("<bdi>".to_owned()),
+            Inline::Text("user".to_owned()),
+            Inline::HtmlInline("</bdi>".to_owned()),
+            Inline::Text(" ".to_owned()),
+            Inline::HtmlInline("<bdo dir=\"ltr\">".to_owned()),
+            Inline::Text("ABC".to_owned()),
+            Inline::HtmlInline("</bdo>".to_owned()),
+        ]);
+        assert_eq!(
+            folded,
+            vec![
+                Inline::Text("\u{2067}مرحبا\u{2069}".to_owned()),
+                Inline::Text(" ".to_owned()),
+                Inline::Text("\u{2068}user\u{2069}".to_owned()),
+                Inline::Text(" ".to_owned()),
+                Inline::Text("\u{202D}ABC\u{202C}".to_owned()),
+            ]
         );
     }
 

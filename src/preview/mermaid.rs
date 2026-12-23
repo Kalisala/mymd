@@ -326,6 +326,8 @@ fn load_core_system_fonts(db: &mut usvg::fontdb::Database) {
 fn load_extended_unicode_fonts(db: &mut usvg::fontdb::Database) {
     #[cfg(target_os = "windows")]
     let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
         r"C:\Windows\Fonts\msjh.ttc",
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\meiryo.ttc",
@@ -336,12 +338,22 @@ fn load_extended_unicode_fonts(db: &mut usvg::fontdb::Database) {
     ];
     #[cfg(target_os = "macos")]
     let candidates: &[&str] = &[
+        "/System/Library/Fonts/GeezaPro.ttc",
+        "/System/Library/Fonts/Supplemental/ArialHB.ttc",
+        "/System/Library/Fonts/ArialHB.ttc",
+        "/System/Library/Fonts/SFHebrew.ttf",
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/System/Library/Fonts/AppleSDGothicNeo.ttc",
     ];
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let candidates: &[&str] = &[
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+        "/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     ];
@@ -1199,8 +1211,14 @@ pub(crate) fn render_mermaid_block(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
 
-            // Header bar
-            ui.horizontal(|ui| {
+            // Header bar (mirrored with UI direction; diagram canvas below remains strictly LTR)
+            let ui_dir = ctx.i18n.direction();
+            let ui_rtl = ui_dir.is_rtl();
+            let btn_text_fmt = egui::TextFormat::simple(
+                egui::FontId::proportional(btn_font),
+                ctx.palette.ui.text_primary.to_color32(),
+            );
+            ui.with_layout(crate::bidi::row_layout(ui_rtl), |ui| {
                 ui.label(
                     RichText::new("mermaid")
                         .size(scaled_font(ctx.zoom, 12.0))
@@ -1226,15 +1244,15 @@ pub(crate) fn render_mermaid_block(
                         });
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(crate::bidi::opposite_row_layout(ui_rtl), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
 
                     let copy_btn = ui.add(
-                        Button::new(
-                            RichText::new(ctx.i18n.t("preview.copy_button"))
-                                .size(btn_font)
-                                .color(ctx.palette.ui.text_primary.to_color32()),
-                        )
+                        Button::new(crate::bidi::layout_ui_text(
+                            ctx.i18n.t("preview.copy_button"),
+                            btn_text_fmt.clone(),
+                            ui_dir,
+                        ))
                         .fill(ctx.palette.ui.bg_elevated.to_color32())
                         .stroke(Stroke::new(1.0, border)),
                     );
@@ -1244,11 +1262,11 @@ pub(crate) fn render_mermaid_block(
 
                     if let Some(asset) = &active_asset {
                         let export_btn = ui.add(
-                            Button::new(
-                                RichText::new(ctx.i18n.t("mermaid.export_svg"))
-                                    .size(btn_font)
-                                    .color(ctx.palette.ui.text_primary.to_color32()),
-                            )
+                            Button::new(crate::bidi::layout_ui_text(
+                                ctx.i18n.t("mermaid.export_svg"),
+                                btn_text_fmt.clone(),
+                                ui_dir,
+                            ))
                             .fill(ctx.palette.ui.bg_elevated.to_color32())
                             .stroke(Stroke::new(1.0, border)),
                         );
@@ -1263,11 +1281,11 @@ pub(crate) fn render_mermaid_block(
                         }
 
                         let expand_btn = ui.add(
-                            Button::new(
-                                RichText::new(ctx.i18n.t("mermaid.expand"))
-                                    .size(btn_font)
-                                    .color(ctx.palette.ui.text_primary.to_color32()),
-                            )
+                            Button::new(crate::bidi::layout_ui_text(
+                                ctx.i18n.t("mermaid.expand"),
+                                btn_text_fmt.clone(),
+                                ui_dir,
+                            ))
                             .fill(ctx.palette.ui.bg_elevated.to_color32())
                             .stroke(Stroke::new(1.0, border)),
                         );
@@ -1286,11 +1304,11 @@ pub(crate) fn render_mermaid_block(
                         ctx.i18n.t("mermaid.show_source")
                     };
                     let toggle_btn = ui.add(
-                        Button::new(
-                            RichText::new(toggle_label)
-                                .size(btn_font)
-                                .color(ctx.palette.ui.text_primary.to_color32()),
-                        )
+                        Button::new(crate::bidi::layout_ui_text(
+                            toggle_label,
+                            btn_text_fmt.clone(),
+                            ui_dir,
+                        ))
                         .fill(ctx.palette.ui.bg_elevated.to_color32())
                         .stroke(Stroke::new(1.0, border)),
                     );
@@ -1301,11 +1319,11 @@ pub(crate) fn render_mermaid_block(
                     // Inline zoom controls (when viewing diagram)
                     if !showing_source && active_asset.is_some() {
                         let fit_btn = ui.add(
-                            Button::new(
-                                RichText::new(ctx.i18n.t("diagram.btn_fit"))
-                                    .size(btn_font)
-                                    .color(ctx.palette.ui.text_primary.to_color32()),
-                            )
+                            Button::new(crate::bidi::layout_ui_text(
+                                ctx.i18n.t("diagram.btn_fit"),
+                                btn_text_fmt.clone(),
+                                ui_dir,
+                            ))
                             .fill(ctx.palette.ui.bg_elevated.to_color32())
                             .stroke(Stroke::new(1.0, border)),
                         );

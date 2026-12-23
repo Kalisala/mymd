@@ -6,6 +6,7 @@ use pulldown_cmark::{
 };
 
 use super::html::{convert_html_block, fold_inline_html, HtmlBlockForm};
+use crate::bidi::DirHint;
 use crate::model::slugify_heading;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,10 +163,11 @@ pub enum Block {
     },
     /// Raw HTML outside the supported subset, shown as source.
     HtmlBlock(String),
-    /// Blocks converted from raw HTML (`<p align="center">`, `<div>` around Markdown, …).
-    /// `Alignment::None` only groups blocks that came from one HTML block.
+    /// Blocks converted from raw HTML (`<p align="center">`, `<div dir="rtl">` around Markdown, …).
+    /// `Alignment::None` with `dir: None` only groups blocks that came from one HTML block.
     Aligned {
         align: Alignment,
+        dir: Option<DirHint>,
         blocks: Vec<Block>,
     },
 }
@@ -246,30 +248,36 @@ pub(crate) fn parse_markdown_with_offsets(markdown: &str) -> ParsedDocument {
     }
 }
 
-/// A `<div align="center">` (or similar) on its own, waiting for its close tag so the Markdown
-/// blocks in between can be grouped under it.
+/// A `<div align="center">` or `<div dir="rtl">` (or similar) on its own, waiting for its close
+/// tag so the Markdown blocks in between can be grouped under it.
 struct OpenHtmlWrapper {
     tag: String,
     align: Alignment,
+    dir: Option<DirHint>,
     first_block: usize,
     first_range: usize,
     start: usize,
 }
 
 /// One block for a run of blocks converted from HTML; `None` when there is nothing to show.
-fn group_html_blocks(align: Alignment, mut blocks: Vec<Block>) -> Option<Block> {
-    match align {
-        Alignment::Center | Alignment::Right if !blocks.is_empty() => {
-            Some(Block::Aligned { align, blocks })
-        }
-        _ => match blocks.len() {
-            0 => None,
-            1 => blocks.pop(),
-            _ => Some(Block::Aligned {
-                align: Alignment::None,
-                blocks,
-            }),
-        },
+fn group_html_blocks(
+    align: Alignment,
+    dir: Option<DirHint>,
+    mut blocks: Vec<Block>,
+) -> Option<Block> {
+    if blocks.is_empty() {
+        return None;
+    }
+    if matches!(align, Alignment::Center | Alignment::Right) || dir.is_some() {
+        return Some(Block::Aligned { align, dir, blocks });
+    }
+    match blocks.len() {
+        1 => blocks.pop(),
+        _ => Some(Block::Aligned {
+            align: Alignment::None,
+            dir: None,
+            blocks,
+        }),
     }
 }
 
@@ -389,10 +397,11 @@ impl<'a> ParserState<'a> {
                     flush_with_range(&mut loose_inlines, &mut loose_range, &mut blocks, &mut out_ranges);
                     let html = self.parse_html_block(iter);
                     match self.convert_html(&html, range.start) {
-                        HtmlBlockForm::OpenWrapper { tag, align } => {
+                        HtmlBlockForm::OpenWrapper { tag, align, dir } => {
                             open_wrappers.push(OpenHtmlWrapper {
                                 tag,
                                 align,
+                                dir,
                                 first_block: blocks.len(),
                                 first_range: out_ranges.as_deref().map_or(0, Vec::len),
                                 start: range.start,
@@ -407,7 +416,9 @@ impl<'a> ParserState<'a> {
                                 if let Some(r_vec) = out_ranges.as_deref_mut() {
                                     r_vec.truncate(wrapper.first_range);
                                 }
-                                if let Some(block) = group_html_blocks(wrapper.align, inner) {
+                                if let Some(block) =
+                                    group_html_blocks(wrapper.align, wrapper.dir, inner)
+                                {
                                     blocks.push(block);
                                     if let Some(r_vec) = out_ranges.as_deref_mut() {
                                         r_vec.push(wrapper.start..range.end);
@@ -416,7 +427,9 @@ impl<'a> ParserState<'a> {
                             }
                         }
                         HtmlBlockForm::Blocks(converted) => {
-                            if let Some(block) = group_html_blocks(Alignment::None, converted) {
+                            if let Some(block) =
+                                group_html_blocks(Alignment::None, None, converted)
+                            {
                                 blocks.push(block);
                                 if let Some(r_vec) = out_ranges.as_deref_mut() {
                                     r_vec.push(range);
@@ -583,7 +596,7 @@ impl<'a> ParserState<'a> {
                     let html = self.parse_html_block(iter);
                     match self.convert_html(&html, range.start) {
                         HtmlBlockForm::Blocks(converted) => {
-                            blocks.extend(group_html_blocks(Alignment::None, converted));
+                            blocks.extend(group_html_blocks(Alignment::None, None, converted));
                         }
                         // Wrappers around Markdown are only honoured at block level.
                         HtmlBlockForm::OpenWrapper { .. } | HtmlBlockForm::CloseWrapper { .. } => {}
@@ -2097,7 +2110,7 @@ Markdown was created in 2004[^1]. See also[^Note] and[^missing].
         assert_eq!(parsed.block_ranges.len(), parsed.blocks.len());
         assert!(matches!(
             &parsed.blocks[0],
-            Block::Aligned { align: Alignment::Center, blocks }
+            Block::Aligned { align: Alignment::Center, dir: None, blocks }
                 if matches!(blocks.as_slice(), [Block::Paragraph(i)] if matches!(i.as_slice(), [Inline::HtmlImage(img)] if img.width == Some(72)))
         ));
         assert!(matches!(
@@ -2115,15 +2128,29 @@ Markdown was created in 2004[^1]. See also[^Note] and[^missing].
         let parsed = parse_markdown_with_offsets(md);
         assert_eq!(parsed.blocks.len(), 3, "{:#?}", parsed.blocks);
         assert_eq!(parsed.block_ranges.len(), 3);
-        let Block::Aligned { align, blocks } = &parsed.blocks[1] else {
+        let Block::Aligned { align, dir, blocks } = &parsed.blocks[1] else {
             panic!("expected aligned wrapper: {:#?}", parsed.blocks[1]);
         };
         assert_eq!(*align, Alignment::Center);
+        assert_eq!(*dir, None);
         assert_eq!(blocks.len(), 2);
         let start = md.find("<div").unwrap();
         let end = md.find("</div>").unwrap() + "</div>".len();
         assert!(parsed.block_ranges[1].start == start && parsed.block_ranges[1].end >= end);
         assert!(matches!(&parsed.blocks[2], Block::Paragraph(_)));
+    }
+
+    #[test]
+    fn div_dir_rtl_wrapper_preserves_direction_without_align() {
+        let md = "<div dir=\"rtl\">\n\nمرحبا بالعالم\n\n</div>\n";
+        let parsed = parse_markdown_with_offsets(md);
+        assert_eq!(parsed.blocks.len(), 1, "{:#?}", parsed.blocks);
+        let Block::Aligned { align, dir, blocks } = &parsed.blocks[0] else {
+            panic!("expected aligned wrapper with dir: {:#?}", parsed.blocks[0]);
+        };
+        assert_eq!(*align, Alignment::None);
+        assert_eq!(*dir, Some(DirHint::Rtl));
+        assert_eq!(blocks.len(), 1);
     }
 
     #[test]

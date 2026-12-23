@@ -3,11 +3,13 @@
 
 use egui::{
     Button, Color32, ColorImage, CornerRadius, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
+    TextFormat, TextureHandle, TextureOptions, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use resvg::{tiny_skia, usvg};
 
+use crate::bidi::{self, TextDir};
 use crate::model::ThemePalette;
+use crate::ui_icons;
 
 const BUTTON_SIZE: f32 = 26.0;
 const ICON_SIZE: f32 = 16.0;
@@ -66,17 +68,35 @@ fn texture(ui: &Ui, icon: FindIcon, size: f32) -> Option<TextureHandle> {
     Some(handle)
 }
 
-pub(super) fn paint_icon(ui: &Ui, icon: FindIcon, center: Pos2, size: f32, color: Color32) {
+/// Directional find icons that should mirror horizontally in RTL UI.
+/// (`Search`, `Prev`, `Next`, `MatchCase`, `WholeWord`, and `Close` stay unmirrored.)
+pub(super) fn should_mirror_in_rtl(icon: FindIcon) -> bool {
+    matches!(icon, FindIcon::Replace | FindIcon::ReplaceAll)
+}
+
+pub(super) fn paint_icon_with_flip(
+    ui: &Ui,
+    icon: FindIcon,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    mirror_x: bool,
+) {
     if let Some(tex) = texture(ui, icon, size) {
         // Snap to physical pixels; a fractional offset would blur the strokes.
         let ppp = ui.ctx().pixels_per_point();
         let min = center - vec2(size, size) * 0.5;
         let min = pos2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
         let px_size = (size * ppp).round().max(1.0) / ppp;
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let uv = ui_icons::icon_uv(mirror_x);
         let rect = Rect::from_min_size(min, vec2(px_size, px_size));
         ui.painter().image(tex.id(), rect, uv, color);
     }
+}
+
+#[allow(dead_code)]
+pub(super) fn paint_icon(ui: &Ui, icon: FindIcon, center: Pos2, size: f32, color: Color32) {
+    paint_icon_with_flip(ui, icon, center, size, color, false);
 }
 
 /// Square icon-only button; `active` marks a toggle that is switched on.
@@ -125,23 +145,26 @@ pub(super) fn icon_button(
     resp.on_hover_text(tooltip)
 }
 
-/// Standard text button with a leading icon.
-pub(super) fn labeled_button(ui: &mut Ui, icon: FindIcon, label: &str, enabled: bool) -> Response {
-    // Reserve the icon's space as left padding so the tint can follow the button's state.
+/// Standard text button with a leading icon (mirrored to the right edge in RTL UI).
+pub(super) fn labeled_button_with_dir(
+    ui: &mut Ui,
+    icon: FindIcon,
+    label: &str,
+    enabled: bool,
+    ui_dir: TextDir,
+) -> Response {
+    let rtl = ui_dir.is_rtl();
     let pad = ui.spacing().button_padding;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let measure_job = bidi::layout_ui_text(label, TextFormat::simple(font.clone(), Color32::WHITE), ui_dir);
+    let label_w = ui.fonts_mut(|f| f.layout_job(measure_job)).size().x;
     let resp = ui
         .scope(|ui| {
             ui.spacing_mut().button_padding = vec2(pad.x + (ICON_SIZE + 6.0) * 0.5, pad.y);
             ui.add_enabled(
                 enabled,
                 Button::new("").min_size(vec2(
-                    {
-                        let font = egui::TextStyle::Button.resolve(ui.style());
-                        let galley =
-                            ui.painter()
-                                .layout_no_wrap(label.to_owned(), font, Color32::WHITE);
-                        pad.x * 2.0 + ICON_SIZE + 6.0 + galley.size().x
-                    },
+                    pad.x * 2.0 + ICON_SIZE + 6.0 + label_w,
                     BUTTON_SIZE,
                 )),
             )
@@ -153,16 +176,35 @@ pub(super) fn labeled_button(ui: &mut Ui, icon: FindIcon, label: &str, enabled: 
         color = color.gamma_multiply(0.4);
     }
     let rect = resp.rect;
-    let icon_center = pos2(rect.left() + pad.x + ICON_SIZE * 0.5, rect.center().y);
-    paint_icon(ui, icon, icon_center, ICON_SIZE, color);
-    ui.painter().text(
-        pos2(icon_center.x + ICON_SIZE * 0.5 + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::TextStyle::Button.resolve(ui.style()),
-        color,
+    let icon_center = pos2(
+        bidi::inline_start_x(rect, pad.x + ICON_SIZE * 0.5, rtl),
+        rect.center().y,
     );
+    paint_icon_with_flip(
+        ui,
+        icon,
+        icon_center,
+        ICON_SIZE,
+        color,
+        rtl && should_mirror_in_rtl(icon),
+    );
+    let paint_job = bidi::layout_ui_text(label, TextFormat::simple(font, color), ui_dir);
+    let galley = ui.fonts_mut(|f| f.layout_job(paint_job));
+    let galley_size = galley.size();
+    let text_x = if rtl {
+        icon_center.x - ICON_SIZE * 0.5 - 6.0 - galley_size.x
+    } else {
+        icon_center.x + ICON_SIZE * 0.5 + 6.0
+    };
+    let text_pos = pos2(text_x, rect.center().y - galley_size.y * 0.5);
+    ui.painter().galley(text_pos, galley, color);
     resp
+}
+
+/// Standard text button with a leading icon (LTR default, preserves existing signature).
+#[allow(dead_code)]
+pub(super) fn labeled_button(ui: &mut Ui, icon: FindIcon, label: &str, enabled: bool) -> Response {
+    labeled_button_with_dir(ui, icon, label, enabled, TextDir::Ltr)
 }
 
 #[cfg(test)]
@@ -181,6 +223,10 @@ mod tests {
             FindIcon::Replace,
             FindIcon::ReplaceAll,
         ] {
+            assert_eq!(
+                should_mirror_in_rtl(icon),
+                matches!(icon, FindIcon::Replace | FindIcon::ReplaceAll)
+            );
             for px in [16u32, 20, 24, 32] {
                 let image = rasterize(icon, px).expect("valid svg");
                 let inked = image.pixels.iter().filter(|p| p.a() > 128).count();

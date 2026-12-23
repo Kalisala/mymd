@@ -2,25 +2,42 @@
 
 use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Area, Button, Color32, CornerRadius, CursorIcon, EventFilter, Frame, Id, Key, LayerId, Margin,
-    Modifiers, Order, Pos2, Rect, RichText, Stroke, StrokeKind, TextEdit, pos2, vec2,
+    Area, Button, Color32, CornerRadius, CursorIcon, EventFilter, FontId, Frame, Id, Key, LayerId,
+    Margin, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, TextFormat, pos2,
+    vec2,
 };
 
-use super::find_icons::{FindIcon, icon_button, labeled_button, paint_icon};
+use super::find_icons::{
+    FindIcon, icon_button, labeled_button_with_dir, paint_icon_with_flip, should_mirror_in_rtl,
+};
 use super::multi_select::row_x_for_col;
 use super::undo::{EditKind, TextPatch};
 use super::{EditorState, hash_str};
+use crate::bidi;
 use crate::i18n::I18n;
 use crate::model::ThemePalette;
 use crate::ui_icons::{self, UiIcon};
 
-/// Leaves room on the left for [`field_icon`].
+/// Leaves room on the start edge for [`field_icon`].
 const FIELD_MARGIN: Margin = Margin {
     left: 28,
     right: 6,
     top: 4,
     bottom: 4,
 };
+
+fn field_margin(rtl: bool) -> Margin {
+    if rtl {
+        Margin {
+            left: 6,
+            right: 28,
+            top: 4,
+            bottom: 4,
+        }
+    } else {
+        FIELD_MARGIN
+    }
+}
 
 const MAX_PREFILL_CHARS: usize = 200;
 
@@ -474,6 +491,8 @@ impl EditorState {
         };
         ui.allocate_exact_size(vec2(bar_width, height), egui::Sense::hover());
 
+        let ui_dir = i18n.direction();
+        let rtl = ui_dir.is_rtl();
         let has_hits = !self.find.matches.is_empty();
         let status = if self.find.query.is_empty() {
             String::new()
@@ -482,7 +501,12 @@ impl EditorState {
         } else if has_hits {
             let current = self.find.current.map_or(0, |i| i + 1).to_string();
             let total = self.find.matches.len().to_string();
-            i18n.tf("find.count", &[("current", &current), ("total", &total)])
+            let raw = i18n.tf("find.count", &[("current", &current), ("total", &total)]);
+            if rtl && !bidi::contains_rtl_char(&raw) {
+                bidi::ltr_isolate(&raw)
+            } else {
+                raw
+            }
         } else {
             i18n.t("find.no_results").to_owned()
         };
@@ -511,19 +535,21 @@ impl EditorState {
                             tab: true,
                             escape: false,
                         };
+                        let hint_fmt = TextFormat::simple(
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            ui.visuals().weak_text_color(),
+                        );
+                        let row_size = vec2(inner_w, ui.spacing().interact_size.y);
 
-                        ui.horizontal_wrapped(|ui| {
-                            let toggle_icon = if self.find.replace_expanded {
-                                UiIcon::ChevronDown
-                            } else {
-                                UiIcon::ChevronRight
-                            };
-                            let toggle_resp = ui_icons::ghost_button(
+                        ui.allocate_ui_with_layout(
+                            row_size,
+                            bidi::row_layout(rtl).with_main_wrap(true),
+                            |ui| {
+                            let toggle_resp = find_toggle_button(
                                 ui,
-                                toggle_icon,
-                                12.0,
-                                vec2(22.0, 22.0),
+                                self.find.replace_expanded,
                                 palette,
+                                rtl,
                             )
                             .on_hover_text(i18n.t("find.replace"));
                             if toggle_resp.clicked() {
@@ -535,15 +561,19 @@ impl EditorState {
 
                             let mut query_edit = TextEdit::singleline(&mut self.find.query)
                                 .id(query_id)
-                                .hint_text(i18n.t("find.find_hint"))
-                                .margin(FIELD_MARGIN)
+                                .hint_text(bidi::layout_ui_text(
+                                    i18n.t("find.find_hint"),
+                                    hint_fmt.clone(),
+                                    ui_dir,
+                                ))
+                                .margin(field_margin(rtl))
                                 .event_filter(filter)
                                 .desired_width(field_w);
                             if no_results {
                                 query_edit = query_edit.text_color(ui.visuals().error_fg_color);
                             }
                             let resp = ui.add(query_edit);
-                            field_icon(ui, FindIcon::Search, resp.rect);
+                            field_icon(ui, FindIcon::Search, resp.rect, rtl);
                             query_edited |= resp.changed();
 
                             if !status.is_empty() {
@@ -552,11 +582,11 @@ impl EditorState {
                                 } else {
                                     palette.ui.text_muted.to_color32()
                                 };
-                                ui.label(
-                                    RichText::new(&status)
-                                        .size(11.5)
-                                        .color(status_color),
+                                let status_fmt = TextFormat::simple(
+                                    FontId::proportional(11.5),
+                                    status_color,
                                 );
+                                ui.label(bidi::layout_ui_text(&status, status_fmt, ui_dir));
                             }
 
                             for (icon, tip, step) in [
@@ -598,17 +628,24 @@ impl EditorState {
                         });
 
                         if self.find.replace_expanded {
-                            ui.horizontal_wrapped(|ui| {
+                            ui.allocate_ui_with_layout(
+                                row_size,
+                                bidi::row_layout(rtl).with_main_wrap(true),
+                                |ui| {
                                 ui.add_space(26.0);
                                 let resp = ui.add(
                                     TextEdit::singleline(&mut self.find.replacement)
                                         .id(replacement_id)
-                                        .hint_text(i18n.t("find.replace_hint"))
-                                        .margin(FIELD_MARGIN)
+                                        .hint_text(bidi::layout_ui_text(
+                                            i18n.t("find.replace_hint"),
+                                            hint_fmt,
+                                            ui_dir,
+                                        ))
+                                        .margin(field_margin(rtl))
                                         .event_filter(filter)
                                         .desired_width(field_w),
                                 );
-                                field_icon(ui, FindIcon::Replace, resp.rect);
+                                field_icon(ui, FindIcon::Replace, resp.rect, rtl);
                                 for (icon, label, act) in [
                                     (FindIcon::Replace, "find.replace", FindCommand::Replace),
                                     (
@@ -617,7 +654,15 @@ impl EditorState {
                                         FindCommand::ReplaceAll,
                                     ),
                                 ] {
-                                    if labeled_button(ui, icon, i18n.t(label), has_hits).clicked() {
+                                    if labeled_button_with_dir(
+                                        ui,
+                                        icon,
+                                        i18n.t(label),
+                                        has_hits,
+                                        ui_dir,
+                                    )
+                                    .clicked()
+                                    {
                                         cmd = Some(act);
                                         clicked = true;
                                     }
@@ -747,6 +792,8 @@ impl EditorState {
                 });
         }
 
+        let ui_dir = i18n.direction();
+        let rtl = ui_dir.is_rtl();
         let hovered = self.find.hovered.filter(|h| Some(*h) != self.find.current);
         let mut clicked: Option<usize> = None;
         for (area_id, idx) in [(current_area, self.find.current), (hover_area, hovered)] {
@@ -760,7 +807,13 @@ impl EditorState {
                 continue;
             };
             let (pivot, pos) = if anchor.bottom() + 24.0 <= viewport.bottom() {
-                (egui::Align2::LEFT_TOP, anchor.left_bottom())
+                if rtl {
+                    (egui::Align2::RIGHT_TOP, anchor.right_bottom())
+                } else {
+                    (egui::Align2::LEFT_TOP, anchor.left_bottom())
+                }
+            } else if rtl {
+                (egui::Align2::RIGHT_BOTTOM, anchor.right_top())
             } else {
                 (egui::Align2::LEFT_BOTTOM, anchor.left_top())
             };
@@ -774,7 +827,12 @@ impl EditorState {
                     ui.spacing_mut().button_padding = vec2(6.0, 1.0);
                     let bg = palette.ui.warning.to_color32();
                     let fg = palette.ui.accent_text.to_color32();
-                    let label = RichText::new(i18n.t("find.replace")).small().color(fg);
+                    let small_font = egui::TextStyle::Small.resolve(ui.style());
+                    let label = bidi::layout_ui_text(
+                        i18n.t("find.replace"),
+                        TextFormat::simple(small_font, fg),
+                        ui_dir,
+                    );
                     let button = Button::new(label)
                         .fill(bg)
                         .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
@@ -802,11 +860,56 @@ impl EditorState {
     }
 }
 
-/// Icon inside the left margin of a text field.
-fn field_icon(ui: &egui::Ui, icon: FindIcon, field: Rect) {
+/// Compact ghost button for expanding/collapsing the replace row, mirroring the collapsed
+/// chevron horizontally in RTL UI.
+fn find_toggle_button(
+    ui: &mut egui::Ui,
+    expanded: bool,
+    palette: &ThemePalette,
+    rtl: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let (fill, stroke, tint) = if pressed {
+            (
+                palette.ui.selection_bg.to_color32(),
+                Stroke::new(1.0, palette.ui.border.to_color32()),
+                palette.ui.text_primary.to_color32(),
+            )
+        } else if hovered {
+            (
+                palette.ui.hover_bg.to_color32(),
+                Stroke::new(1.0, palette.ui.border.to_color32().gamma_multiply(0.6)),
+                palette.ui.text_primary.to_color32(),
+            )
+        } else {
+            (
+                Color32::TRANSPARENT,
+                Stroke::NONE,
+                palette.ui.text_muted.to_color32(),
+            )
+        };
+        if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+            ui.painter()
+                .rect(rect, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
+        }
+        let (icon, mirror) = if expanded {
+            (UiIcon::ChevronDown, false)
+        } else {
+            (UiIcon::ChevronRight, rtl)
+        };
+        ui_icons::paint_with_flip(ui, icon, rect.center(), 12.0, tint, mirror);
+    }
+    response
+}
+
+/// Icon inside the start margin of a text field (right margin in RTL, left margin in LTR).
+fn field_icon(ui: &egui::Ui, icon: FindIcon, field: Rect, rtl: bool) {
     let color = ui.visuals().weak_text_color();
-    let center = pos2(field.left() + 15.0, field.center().y);
-    paint_icon(ui, icon, center, 14.0, color);
+    let center = pos2(bidi::inline_start_x(field, 15.0, rtl), field.center().y);
+    paint_icon_with_flip(ui, icon, center, 14.0, color, rtl && should_mirror_in_rtl(icon));
 }
 
 /// Screen rectangles of a hit, one per visual row it spans.
@@ -1236,5 +1339,69 @@ mod tests {
         h.frame(vec![]);
         assert_eq!(h.ed.find.matches.len(), 2);
         assert_eq!(h.ed.find.replacement, "bar");
+    }
+
+    #[test]
+    fn find_bar_mirrors_chrome_in_rtl_locale_without_reordering_editor_text() {
+        use crate::i18n::LocaleRegistry;
+
+        let locales = LocaleRegistry::new_with_builtins();
+        let ar = locales.build_i18n("ar");
+        let palette = dummy_palette();
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::new();
+        let mut text = "alpha beta alpha".to_owned();
+
+        assert_eq!(field_margin(false).left, 28);
+        assert_eq!(field_margin(false).right, 6);
+        assert_eq!(field_margin(true).left, 6);
+        assert_eq!(field_margin(true).right, 28);
+
+        ed.find.query = "alpha".to_owned();
+        ed.find.replacement = "gamma".to_owned();
+        ed.open_find(&text, FindField::Replacement);
+
+        let mut last_shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 400.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ed.show_for_file_type(
+                        ui,
+                        &mut text,
+                        FileType::Markdown,
+                        CsvDelimiter::Auto,
+                        true,
+                        None,
+                        &[],
+                        &palette,
+                        ZoomState::default(),
+                        true,
+                        &ar,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+
+        // Editor text remains untouched and Arabic match counter renders in natural RTL order
+        // (visual L->R: "2 من 1" so it reads R->L as "1 من 2").
+        assert_eq!(text, "alpha beta alpha");
+        assert_eq!(ed.find.matches.len(), 2);
+        let texts: Vec<String> = last_shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Text(ts) => Some(ts.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "2 من 1"),
+            "RTL find match counter must shape in natural RTL order '2 من 1', got: {texts:?}"
+        );
     }
 }

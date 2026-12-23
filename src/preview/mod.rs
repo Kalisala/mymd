@@ -15,6 +15,7 @@ use std::path::Path;
 use egui::text::LayoutJob;
 use egui::{Button, FontFamily};
 
+use crate::bidi::{DirHint, TextDir};
 use crate::editor::diff::SourceDiffIndex;
 use crate::i18n::I18n;
 use crate::model::{PreviewAction, ThemePalette, ViewMode, ZoomState};
@@ -96,11 +97,11 @@ pub struct PreviewCache {
     footnote_offsets: HashMap<String, f32>,
     syntax: SyntaxHighlighter,
     mermaid: MermaidRenderCache,
-    layout_key: Option<(u64, u32, u32, String, String)>,
+    layout_key: Option<(u64, u32, u32, String, String, TextDir, DirHint)>,
     block_heights: Vec<Option<f32>>,
     block_y_offsets: Vec<Option<f32>>,
     block_jobs: HashMap<u64, LayoutJob>,
-    table_metrics_key: Option<(u64, String)>,
+    table_metrics_key: Option<(u64, String, TextDir, DirHint)>,
     table_base_metrics: HashMap<usize, (Vec<f32>, Vec<f32>)>,
     highlighted_block: Option<usize>,
     pending_reveal_block: Option<usize>,
@@ -112,6 +113,8 @@ pub struct PreviewCache {
     preview_inline_code_scale: f32,
     font_generation: u64,
     load_remote_images: bool,
+    /// Document-level content direction hint (`Auto`, `Ltr`, or `Rtl`), decoupled from UI locale.
+    pub content_direction: DirHint,
 }
 
 impl PreviewCache {
@@ -127,6 +130,19 @@ impl PreviewCache {
         if self.load_remote_images != enabled {
             self.load_remote_images = enabled;
             self.layout_key = None;
+        }
+    }
+
+    /// Sets the document-level content direction hint and invalidates cached layout metrics.
+    pub fn set_content_direction(&mut self, dir: DirHint) {
+        if self.content_direction != dir {
+            self.content_direction = dir;
+            self.layout_key = None;
+            self.table_metrics_key = None;
+            self.block_heights.clear();
+            self.block_y_offsets.clear();
+            self.block_jobs.clear();
+            self.table_base_metrics.clear();
         }
     }
 
@@ -253,13 +269,19 @@ impl PreviewCache {
         let avail_w_px = ui.available_width().max(1.0).round() as u32;
         let zoom_pct = zoom.percent();
         let locale_id = i18n.locale_id();
-        let needs_layout_reset = self.layout_key.as_ref().is_none_or(|(rev, w, z, tid, lid)| {
-            *rev != revision
-                || *w != avail_w_px
-                || *z != zoom_pct
-                || tid != &palette.id
-                || lid != locale_id
-        });
+        let ui_dir = i18n.direction();
+        let content_dir = self.content_direction;
+        let needs_layout_reset = self.layout_key.as_ref().is_none_or(
+            |(rev, w, z, tid, lid, udir, cdir)| {
+                *rev != revision
+                    || *w != avail_w_px
+                    || *z != zoom_pct
+                    || tid != &palette.id
+                    || lid != locale_id
+                    || *udir != ui_dir
+                    || *cdir != content_dir
+            },
+        );
         if needs_layout_reset {
             self.layout_key = Some((
                 revision,
@@ -267,6 +289,8 @@ impl PreviewCache {
                 zoom_pct,
                 palette.id.clone(),
                 locale_id.to_owned(),
+                ui_dir,
+                content_dir,
             ));
             self.block_heights = vec![None; self.blocks.len()];
             self.block_y_offsets = vec![None; self.blocks.len()];
@@ -280,12 +304,13 @@ impl PreviewCache {
             }
         }
 
-        let needs_table_reset = self
-            .table_metrics_key
-            .as_ref()
-            .is_none_or(|(rev, tid)| *rev != revision || tid != &palette.id);
+        let needs_table_reset = self.table_metrics_key.as_ref().is_none_or(
+            |(rev, tid, udir, cdir)| {
+                *rev != revision || tid != &palette.id || *udir != ui_dir || *cdir != content_dir
+            },
+        );
         if needs_table_reset {
-            self.table_metrics_key = Some((revision, palette.id.clone()));
+            self.table_metrics_key = Some((revision, palette.id.clone(), ui_dir, content_dir));
             self.table_base_metrics.clear();
         }
 
@@ -331,6 +356,9 @@ impl PreviewCache {
             hovered_target: &mut hovered_target,
             diff: diff.filter(|d| !d.is_empty()),
             load_remote_images: self.load_remote_images,
+            ui_dir,
+            current_dir: content_dir,
+            explicit_align: None,
         };
 
         render_blocks(ui, &self.blocks, &mut ctx);

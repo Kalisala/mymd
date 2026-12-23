@@ -8,6 +8,7 @@ use egui::epaint::text::VariationCoords;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Sense, Stroke, Vec2};
 
+use crate::bidi::{self, DirHint, StyledSpan, TextDir};
 use crate::editor::diff::{
     LineDiffKind, SourceDiffIndex, blend_diff_bg, diff_bg_pattern_shape, paint_diff_bar,
     paint_diff_deletion_ribbon,
@@ -16,7 +17,7 @@ use crate::i18n::I18n;
 use crate::model::{path_to_file_uri, FileType, PreviewAction, ThemeMode, ThemePalette, ZoomState};
 use crate::preview::ast::{
     Alignment, Block, CalloutKind, FootnoteDef, HtmlImage, Inline, ListItem,
-    collect_blocks_plain_text, lookup_footnote,
+    collect_blocks_plain_text, collect_plain_text, lookup_footnote,
 };
 use crate::preview::math::{
     is_math_lang, measure_inline_math_width, render_display_math_block, render_inline_math,
@@ -34,6 +35,145 @@ fn hash_value<T: Hash>(val: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     val.hash(&mut hasher);
     hasher.finish()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    Default,
+    Hebrew,
+    Arabic,
+}
+
+fn contains_hebrew_char(text: &str) -> bool {
+    text.chars()
+        .any(|ch| matches!(ch as u32, 0x0590..=0x05FF | 0xFB1D..=0xFB4F))
+}
+
+fn detect_script_kind(text: &str) -> ScriptKind {
+    if bidi::contains_arabic_char(text) {
+        ScriptKind::Arabic
+    } else if contains_hebrew_char(text) {
+        ScriptKind::Hebrew
+    } else {
+        ScriptKind::Default
+    }
+}
+
+fn apply_script_typography(
+    fmt: &mut TextFormat,
+    text: &str,
+    script: ScriptKind,
+    font_size: f32,
+) {
+    if bidi::contains_arabic_char(text) {
+        // Never add extra letter spacing to Arabic runs — it detaches cursive joins/ligatures.
+        fmt.extra_letter_spacing = 0.0;
+    }
+    let mult = match script {
+        ScriptKind::Arabic => {
+            if font_size >= 18.0 {
+                1.42
+            } else {
+                1.72
+            }
+        }
+        ScriptKind::Hebrew => {
+            if font_size >= 18.0 {
+                1.38
+            } else {
+                1.62
+            }
+        }
+        ScriptKind::Default => return,
+    };
+    fmt.line_height = Some((font_size * mult).round());
+}
+
+fn is_url_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("mailto:")
+        || looks_like_www_url(tok)
+}
+
+fn isolate_raw_urls(text: &str) -> String {
+    if !(text.contains("://") || text.contains("www.") || text.contains("mailto:")) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 12);
+    for tok in split_preserving_trailing_space(text) {
+        let trimmed = tok.trim_end_matches(' ');
+        let trailing = &tok[trimmed.len()..];
+        if is_url_token(trimmed) {
+            out.push_str(&bidi::ltr_isolate(trimmed));
+            out.push_str(trailing);
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
+fn detect_blocks_dir(blocks: &[Block], ctx: &RenderContext<'_>) -> TextDir {
+    let plain = collect_blocks_plain_text(blocks);
+    bidi::detect_paragraph_dir(&plain, ctx.current_dir, TextDir::Ltr)
+}
+
+fn detect_table_dir(
+    headers: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    ctx: &RenderContext<'_>,
+) -> TextDir {
+    match ctx.current_dir {
+        DirHint::Rtl => return TextDir::Rtl,
+        DirHint::Ltr => return TextDir::Ltr,
+        DirHint::Auto => {}
+    }
+    let mut rtl_votes = 0usize;
+    let mut ltr_votes = 0usize;
+    let cells: &[Vec<Inline>] = if !headers.is_empty() {
+        headers
+    } else if let Some(first_row) = rows.first() {
+        first_row
+    } else {
+        &[]
+    };
+    for cell in cells {
+        let plain = collect_plain_text(cell);
+        let d_rtl = bidi::detect_paragraph_dir(&plain, DirHint::Auto, TextDir::Rtl);
+        let d_ltr = bidi::detect_paragraph_dir(&plain, DirHint::Auto, TextDir::Ltr);
+        if d_rtl == d_ltr {
+            if d_rtl.is_rtl() {
+                rtl_votes += 1;
+            } else {
+                ltr_votes += 1;
+            }
+        }
+    }
+    if rtl_votes > ltr_votes {
+        TextDir::Rtl
+    } else {
+        TextDir::Ltr
+    }
+}
+
+fn detect_block_dir(block: &Block, ctx: &RenderContext<'_>) -> TextDir {
+    match block {
+        Block::Aligned {
+            dir: Some(d),
+            blocks,
+            ..
+        } => bidi::detect_paragraph_dir(&collect_blocks_plain_text(blocks), *d, TextDir::Ltr),
+        Block::CodeBlock { .. } => TextDir::Ltr,
+        Block::Table { headers, rows, .. } => detect_table_dir(headers, rows, ctx),
+        _ => bidi::detect_paragraph_dir(
+            &collect_blocks_plain_text(std::slice::from_ref(block)),
+            ctx.current_dir,
+            TextDir::Ltr,
+        ),
+    }
 }
 
 fn align_tag(align: Align) -> u8 {
@@ -291,6 +431,12 @@ pub(crate) struct RenderContext<'a> {
     pub diff: Option<&'a SourceDiffIndex>,
     /// Whether `http(s)` images are fetched; when off they show as a placeholder.
     pub load_remote_images: bool,
+    /// Active UI chrome direction from the locale (`i18n.direction()`).
+    pub ui_dir: TextDir,
+    /// Active content direction hint (from `PreviewCache::content_direction` or HTML `dir`).
+    pub current_dir: DirHint,
+    /// Explicit horizontal alignment override from `Block::Aligned` or table column alignment.
+    pub explicit_align: Option<Align>,
 }
 
 fn paint_preview_deletion_line(
@@ -307,6 +453,8 @@ fn paint_preview_deletion_line(
 pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut RenderContext<'_>) {
     let avail_w = ui.available_width().max(1.0);
     let left_x = ui.cursor().left();
+    let right_x = left_x + avail_w;
+    let doc_gutter_rtl = ctx.ui_dir.is_rtl() || ctx.current_dir == DirHint::Rtl;
     ui.set_min_width(avail_w);
     let clip = ui.clip_rect();
     let cull_top = clip.top() - 250.0;
@@ -348,12 +496,17 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
                 } else {
                     (block_top - 3.0).max(ctx.origin_top)
                 };
+                let tri_x = if doc_gutter_rtl {
+                    right_x + 10.5
+                } else {
+                    left_x - 10.5
+                };
                 paint_preview_deletion_line(
                     ui.painter(),
                     left_x,
-                    left_x + avail_w,
+                    right_x,
                     del_y,
-                    left_x - 10.5,
+                    tri_x,
                     ctx.palette,
                 );
             }
@@ -416,6 +569,8 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
             egui::pos2(left_x + avail_w, block_bottom.max(block_top + 1.0)),
         );
 
+        let block_gutter_rtl = ctx.ui_dir.is_rtl() || detect_block_dir(block, ctx).is_rtl();
+
         if use_block_diff_highlight
             && let (Some(diff), Some(range)) = (ctx.diff, block_range.as_ref())
         {
@@ -432,34 +587,54 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
                 }
             }
             if status.kind != LineDiffKind::Unchanged {
-                let bar_left = if ctx.highlighted_block == Some(block_idx) {
-                    left_x - 16.0
+                let (bar_min_x, bar_max_x) = if block_gutter_rtl {
+                    let start = if ctx.highlighted_block == Some(block_idx) {
+                        right_x + 11.0
+                    } else {
+                        right_x + 6.0
+                    };
+                    (start, start + 5.0)
                 } else {
-                    left_x - 11.0
+                    let bar_left = if ctx.highlighted_block == Some(block_idx) {
+                        left_x - 16.0
+                    } else {
+                        left_x - 11.0
+                    };
+                    (bar_left, bar_left + 5.0)
                 };
                 let bar = egui::Rect::from_min_max(
-                    egui::pos2(bar_left, block_top),
-                    egui::pos2(bar_left + 5.0, block_bottom.max(block_top + 4.0)),
+                    egui::pos2(bar_min_x, block_top),
+                    egui::pos2(bar_max_x, block_bottom.max(block_top + 4.0)),
                 );
                 paint_diff_bar(ui.painter(), bar, anchor, status.kind, ctx.palette);
             }
             if status.has_deleted {
                 let del_y = block_bottom.max(block_top + 4.0);
+                let tri_x = if block_gutter_rtl {
+                    right_x + 11.5
+                } else {
+                    left_x - 11.5
+                };
                 paint_preview_deletion_line(
                     ui.painter(),
                     left_x,
-                    left_x + avail_w,
+                    right_x,
                     del_y,
-                    left_x - 11.5,
+                    tri_x,
                     ctx.palette,
                 );
             }
         }
 
         if ctx.highlighted_block == Some(block_idx) {
+            let (bar_min_x, bar_max_x) = if block_gutter_rtl {
+                (right_x + 6.0, right_x + 10.0)
+            } else {
+                (left_x - 10.0, left_x - 6.0)
+            };
             let bar = egui::Rect::from_min_max(
-                egui::pos2(left_x - 10.0, block_top),
-                egui::pos2(left_x - 6.0, block_bottom.max(block_top + 4.0)),
+                egui::pos2(bar_min_x, block_top),
+                egui::pos2(bar_max_x, block_bottom.max(block_top + 4.0)),
             );
             ui.painter().rect_filled(
                 bar,
@@ -483,12 +658,17 @@ pub(crate) fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], ctx: &mut Rende
         if diff.has_deletion_at_or_after(after_line) {
             let del_y = ui.cursor().top() + 3.0;
             if del_y >= cull_top && del_y <= cull_bottom {
+                let tri_x = if doc_gutter_rtl {
+                    right_x + 10.5
+                } else {
+                    left_x - 10.5
+                };
                 paint_preview_deletion_line(
                     ui.painter(),
                     left_x,
-                    left_x + avail_w,
+                    right_x,
                     del_y,
-                    left_x - 10.5,
+                    tri_x,
                     ctx.palette,
                 );
             }
@@ -645,8 +825,13 @@ fn render_block(
             let link_color = ctx.palette.preview.link.to_color32();
             let muted = ctx.palette.ui.text_muted.to_color32();
             let label_size = scaled_font(ctx.zoom, 13.5);
+            let is_rtl = detect_blocks_dir(blocks, ctx).is_rtl();
+            let row_w = ui.available_width().max(1.0);
 
-            ui.horizontal_top(|ui| {
+            ui.with_layout(bidi::row_layout_top(is_rtl), |ui| {
+                if is_rtl {
+                    ui.set_min_width(row_w);
+                }
                 if let Some((ref_block_idx, ref_byte_offset)) = ref_target {
                     let lbl_resp = ui.add(
                         egui::Label::new(
@@ -680,22 +865,47 @@ fn render_block(
                             .strong(),
                     );
                 }
-                ui.vertical(|ui| {
-                    for (i, inner) in blocks.iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(ctx.zoom.scaled(4.0));
+                let content_w = ui.available_width().max(1.0);
+                ui.with_layout(
+                    egui::Layout::top_down(bidi::start_align(is_rtl)),
+                    |ui| {
+                        ui.set_min_width(content_w);
+                        for (i, inner) in blocks.iter().enumerate() {
+                            if i > 0 {
+                                ui.add_space(ctx.zoom.scaled(4.0));
+                            }
+                            let sub_id = hash_value(&(block_idx, depth, i)) as usize;
+                            render_block(ui, inner, sub_id, ctx, depth + 1);
                         }
-                        let sub_id = hash_value(&(block_idx, depth, i)) as usize;
-                        render_block(ui, inner, sub_id, ctx, depth + 1);
-                    }
-                });
+                    },
+                );
             });
         }
-        Block::Aligned { align, blocks } => {
+        Block::Aligned { align, dir, blocks } => {
+            let prev_dir = ctx.current_dir;
+            let prev_align = ctx.explicit_align;
+            if let Some(d) = dir {
+                ctx.current_dir = *d;
+            }
+            if *align != Alignment::None {
+                ctx.explicit_align = Some(match align {
+                    Alignment::Center => Align::Center,
+                    Alignment::Right => Align::Max,
+                    Alignment::Left => Align::Min,
+                    Alignment::None => unreachable!(),
+                });
+            }
             let cross = match align {
                 Alignment::Center => Align::Center,
                 Alignment::Right => Align::Max,
-                Alignment::None | Alignment::Left => Align::Min,
+                Alignment::Left => Align::Min,
+                Alignment::None => {
+                    if ctx.current_dir == DirHint::Rtl {
+                        Align::Max
+                    } else {
+                        Align::Min
+                    }
+                }
             };
             ui.with_layout(egui::Layout::top_down(cross), |ui| {
                 for (i, inner) in blocks.iter().enumerate() {
@@ -706,6 +916,8 @@ fn render_block(
                     render_block(ui, inner, sub_id, ctx, depth + 1);
                 }
             });
+            ctx.current_dir = prev_dir;
+            ctx.explicit_align = prev_align;
         }
         Block::HtmlBlock(html) => {
             let trimmed = html.trim();
@@ -762,10 +974,13 @@ fn render_list(
     let indent = ctx.zoom.scaled(18.0);
     let body_size = scaled_font(ctx.zoom, 15.0);
     let marker_color = ctx.palette.ui.text_muted.to_color32();
-    let list_left = ui.cursor().left();
-    let list_w = ui.available_width().max(1.0);
+    let list_rect = ui.available_rect_before_wrap();
+    let list_left = list_rect.left();
+    let list_w = list_rect.width().max(1.0);
+    let list_right = list_left + list_w;
 
     ui.vertical(|ui| {
+        ui.set_min_width(list_w);
         let mut prev_item_end_line: Option<usize> = None;
 
         for (idx, item) in items.iter().enumerate() {
@@ -774,6 +989,8 @@ fn render_list(
                 ui.add_space(ctx.zoom.scaled(4.0));
             }
             let item_top = ui.cursor().top();
+            let item_rtl = detect_blocks_dir(&item.blocks, ctx).is_rtl();
+            let pad_x = indent * (depth.min(1) as f32 + 0.35);
 
             if let Some(diff) = ctx.diff {
                 let (item_start_line, item_end_line) =
@@ -782,15 +999,25 @@ fn render_list(
                     && diff.has_deletion_in_line_range(prev_end + 1, item_start_line)
                 {
                     let del_y = (gap_top + item_top) * 0.5;
-                    let pad_x = indent * (depth.min(1) as f32 + 0.35);
-                    paint_preview_deletion_line(
-                        ui.painter(),
-                        list_left + pad_x,
-                        list_left + list_w,
-                        del_y,
-                        list_left + pad_x - 8.0,
-                        ctx.palette,
-                    );
+                    if item_rtl {
+                        paint_preview_deletion_line(
+                            ui.painter(),
+                            list_left,
+                            list_right - pad_x,
+                            del_y,
+                            list_right - pad_x + 8.0,
+                            ctx.palette,
+                        );
+                    } else {
+                        paint_preview_deletion_line(
+                            ui.painter(),
+                            list_left + pad_x,
+                            list_right,
+                            del_y,
+                            list_left + pad_x - 8.0,
+                            ctx.palette,
+                        );
+                    }
                 }
                 prev_item_end_line = Some(item_end_line);
             }
@@ -806,8 +1033,10 @@ fn render_list(
             };
 
             let mut own_content_bottom = item_top;
-            let pad_x = indent * (depth.min(1) as f32 + 0.35);
-            ui.horizontal_top(|ui| {
+            ui.with_layout(bidi::row_layout_top(item_rtl), |ui| {
+                if item_rtl {
+                    ui.set_min_width(list_w);
+                }
                 ui.add_space(pad_x);
                 if let Some(checked) = item.checked {
                     let mut value = checked;
@@ -826,26 +1055,39 @@ fn render_list(
                             _ => "▪".to_owned(),
                         },
                     };
-                    ui.label(
-                        egui::RichText::new(marker)
-                            .size(body_size)
-                            .color(marker_color),
-                    );
+                    if item_rtl {
+                        let fmt = TextFormat::simple(
+                            FontId::new(body_size, ctx.preview_font_family.clone()),
+                            marker_color,
+                        );
+                        ui.label(bidi::layout_ui_text(&marker, fmt, TextDir::Rtl));
+                    } else {
+                        ui.label(
+                            egui::RichText::new(marker)
+                                .size(body_size)
+                                .color(marker_color),
+                        );
+                    }
                 }
 
-                ui.vertical(|ui| {
-                    for (b_idx, block) in item.blocks.iter().enumerate() {
-                        if b_idx > 0 {
-                            ui.add_space(ctx.zoom.scaled(4.0));
+                let content_w = ui.available_width().max(1.0);
+                ui.with_layout(
+                    egui::Layout::top_down(bidi::start_align(item_rtl)),
+                    |ui| {
+                        ui.set_min_width(content_w);
+                        for (b_idx, block) in item.blocks.iter().enumerate() {
+                            if b_idx > 0 {
+                                ui.add_space(ctx.zoom.scaled(4.0));
+                            }
+                            let is_nested_list = matches!(block, Block::List { .. });
+                            let sub_id = hash_value(&(block_idx, depth, idx, b_idx)) as usize;
+                            render_block(ui, block, sub_id, ctx, depth + 1);
+                            if !is_nested_list {
+                                own_content_bottom = own_content_bottom.max(ui.cursor().top());
+                            }
                         }
-                        let is_nested_list = matches!(block, Block::List { .. });
-                        let sub_id = hash_value(&(block_idx, depth, idx, b_idx)) as usize;
-                        render_block(ui, block, sub_id, ctx, depth + 1);
-                        if !is_nested_list {
-                            own_content_bottom = own_content_bottom.max(ui.cursor().top());
-                        }
-                    }
-                });
+                    },
+                );
             });
 
             let item_bottom = if own_content_bottom > item_top {
@@ -858,31 +1100,59 @@ fn render_list(
                 let anchor = egui::pos2(list_left, ctx.origin_top);
                 if status.kind != LineDiffKind::Unchanged {
                     if let Some(bg_idx) = diff_bg_idx {
-                        let bg_rect = egui::Rect::from_min_max(
-                            egui::pos2(list_left + pad_x - 4.0, item_top - 1.0),
-                            egui::pos2(list_left + list_w, item_bottom + 1.0),
-                        );
+                        let bg_rect = if item_rtl {
+                            egui::Rect::from_min_max(
+                                egui::pos2(list_left, item_top - 1.0),
+                                egui::pos2(list_right - pad_x + 4.0, item_bottom + 1.0),
+                            )
+                        } else {
+                            egui::Rect::from_min_max(
+                                egui::pos2(list_left + pad_x - 4.0, item_top - 1.0),
+                                egui::pos2(list_right, item_bottom + 1.0),
+                            )
+                        };
                         if let Some(shape) =
                             diff_bg_pattern_shape(ui.ctx(), bg_rect, anchor, status.kind, ctx.palette)
                         {
                             ui.painter().set(bg_idx, shape);
                         }
                     }
-                    let bar = egui::Rect::from_min_max(
-                        egui::pos2(list_left + pad_x - 9.5, item_top),
-                        egui::pos2(list_left + pad_x - 5.0, item_bottom.max(item_top + 4.0)),
-                    );
+                    let bar = if item_rtl {
+                        egui::Rect::from_min_max(
+                            egui::pos2(list_right - pad_x + 5.0, item_top),
+                            egui::pos2(
+                                list_right - pad_x + 9.5,
+                                item_bottom.max(item_top + 4.0),
+                            ),
+                        )
+                    } else {
+                        egui::Rect::from_min_max(
+                            egui::pos2(list_left + pad_x - 9.5, item_top),
+                            egui::pos2(list_left + pad_x - 5.0, item_bottom.max(item_top + 4.0)),
+                        )
+                    };
                     paint_diff_bar(ui.painter(), bar, anchor, status.kind, ctx.palette);
                 }
                 if status.has_deleted {
-                    paint_preview_deletion_line(
-                        ui.painter(),
-                        list_left + pad_x,
-                        list_left + list_w,
-                        item_bottom.max(item_top + 4.0),
-                        list_left + pad_x - 9.5,
-                        ctx.palette,
-                    );
+                    if item_rtl {
+                        paint_preview_deletion_line(
+                            ui.painter(),
+                            list_left,
+                            list_right - pad_x,
+                            item_bottom.max(item_top + 4.0),
+                            list_right - pad_x + 9.5,
+                            ctx.palette,
+                        );
+                    } else {
+                        paint_preview_deletion_line(
+                            ui.painter(),
+                            list_left + pad_x,
+                            list_right,
+                            item_bottom.max(item_top + 4.0),
+                            list_left + pad_x - 9.5,
+                            ctx.palette,
+                        );
+                    }
                 }
             }
         }
@@ -904,25 +1174,50 @@ fn render_blockquote(
     let pad_h = ctx.zoom.scaled(14.0).round() as i8;
     let pad_v = ctx.zoom.scaled(10.0).round() as i8;
     let bar_width = ctx.zoom.scaled(4.0).max(2.0);
+    let is_rtl = detect_blocks_dir(blocks, ctx).is_rtl();
 
-    let frame_resp = egui::Frame::NONE
-        .fill(bg_color)
-        .corner_radius(CornerRadius::same(radius))
-        .inner_margin(Margin {
+    let inner_margin = if is_rtl {
+        Margin {
+            left: pad_h,
+            right: pad_h + bar_width as i8,
+            top: pad_v,
+            bottom: pad_v,
+        }
+    } else {
+        Margin {
             left: pad_h + bar_width as i8,
             right: pad_h,
             top: pad_v,
             bottom: pad_v,
-        })
+        }
+    };
+
+    let frame_resp = egui::Frame::NONE
+        .fill(bg_color)
+        .corner_radius(CornerRadius::same(radius))
+        .inner_margin(inner_margin)
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            let inner_w = ui.available_width().max(1.0);
+            ui.set_min_width(inner_w);
             if let Some(kind) = callout {
-                ui.label(
-                    egui::RichText::new(kind.localized_label(ctx.i18n))
-                        .size(scaled_font(ctx.zoom, 14.0))
-                        .color(accent_color)
-                        .strong(),
+                let title_text = kind.localized_label(ctx.i18n);
+                let title_size = scaled_font(ctx.zoom, 14.0);
+                let mut title_fmt = TextFormat {
+                    font_id: FontId::new(title_size, ctx.preview_bold_font_family.clone()),
+                    color: accent_color,
+                    ..Default::default()
+                };
+                apply_script_typography(
+                    &mut title_fmt,
+                    title_text,
+                    detect_script_kind(title_text),
+                    title_size,
                 );
+                let title_job = bidi::layout_ui_text(title_text, title_fmt, ctx.ui_dir);
+                ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.label(title_job);
+                });
                 if !blocks.is_empty() {
                     ui.add_space(ctx.zoom.scaled(4.0));
                 }
@@ -937,10 +1232,17 @@ fn render_blockquote(
         });
 
     let rect = frame_resp.response.rect;
-    let bar_rect = egui::Rect::from_min_max(
-        rect.left_top(),
-        egui::pos2(rect.left() + bar_width, rect.bottom()),
-    );
+    let bar_rect = if is_rtl {
+        egui::Rect::from_min_max(
+            egui::pos2(rect.right() - bar_width, rect.top()),
+            rect.right_bottom(),
+        )
+    } else {
+        egui::Rect::from_min_max(
+            rect.left_top(),
+            egui::pos2(rect.left() + bar_width, rect.bottom()),
+        )
+    };
     ui.painter()
         .rect_filled(bar_rect, CornerRadius::same(radius), accent_color);
 }
@@ -966,7 +1268,8 @@ fn render_code_block(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
 
-            ui.horizontal(|ui| {
+            let ui_rtl = ctx.ui_dir.is_rtl();
+            ui.with_layout(bidi::row_layout(ui_rtl), |ui| {
                 let label = lang.unwrap_or("text");
                 ui.label(
                     egui::RichText::new(label)
@@ -974,13 +1277,17 @@ fn render_code_block(
                         .color(ctx.palette.ui.text_muted.to_color32())
                         .monospace(),
                 );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(bidi::opposite_row_layout(ui_rtl), |ui| {
+                    let copy_fmt = TextFormat::simple(
+                        FontId::proportional(scaled_font(ctx.zoom, 12.0)),
+                        ctx.palette.ui.text_primary.to_color32(),
+                    );
                     let copy_btn = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(ctx.i18n.t("preview.copy_button"))
-                                .size(scaled_font(ctx.zoom, 12.0))
-                                .color(ctx.palette.ui.text_primary.to_color32()),
-                        )
+                        egui::Button::new(bidi::layout_ui_text(
+                            ctx.i18n.t("preview.copy_button"),
+                            copy_fmt,
+                            ctx.ui_dir,
+                        ))
                         .fill(ctx.palette.ui.bg_elevated.to_color32())
                         .stroke(Stroke::new(1.0, border)),
                     );
@@ -1158,12 +1465,21 @@ fn render_table(
         ctx,
     );
     let table_w: f32 = col_widths.iter().sum();
+    let table_rtl = detect_table_dir(headers, rows, ctx).is_rtl();
 
-    let mut col_x = Vec::with_capacity(col_count);
-    let mut acc_x = 0.0_f32;
-    for &w in &col_widths {
-        col_x.push(acc_x);
-        acc_x += w;
+    let mut col_x = vec![0.0_f32; col_count];
+    if table_rtl {
+        let mut acc_x = table_w;
+        for col in 0..col_count {
+            acc_x -= col_widths[col];
+            col_x[col] = acc_x;
+        }
+    } else {
+        let mut acc_x = 0.0_f32;
+        for col in 0..col_count {
+            col_x[col] = acc_x;
+            acc_x += col_widths[col];
+        }
     }
 
     let total_rows = usize::from(!headers.is_empty()) + rows.len();
@@ -1209,6 +1525,7 @@ fn render_table(
                     true,
                     visual_row_idx + 1 == total_rows,
                     true,
+                    table_rtl,
                     ctx,
                 );
                 if let Some(s) = hdr_status
@@ -1254,6 +1571,7 @@ fn render_table(
                     visual_row_idx == 0,
                     visual_row_idx + 1 == total_rows,
                     false,
+                    table_rtl,
                     ctx,
                 );
                 if let Some(s) = row_status
@@ -1300,10 +1618,17 @@ fn render_table(
                 {
                     ui.painter().add(shape);
                 }
-                let bar_rect = egui::Rect::from_min_max(
-                    egui::pos2(table_left, y0),
-                    egui::pos2(table_left + 4.5, y1),
-                );
+                let bar_rect = if table_rtl {
+                    egui::Rect::from_min_max(
+                        egui::pos2(table_left + table_w - 4.5, y0),
+                        egui::pos2(table_left + table_w, y1),
+                    )
+                } else {
+                    egui::Rect::from_min_max(
+                        egui::pos2(table_left, y0),
+                        egui::pos2(table_left + 4.5, y1),
+                    )
+                };
                 paint_diff_bar(ui.painter(), bar_rect, table_anchor, kind, ctx.palette);
             }
             for del_y in row_del_ys {
@@ -1318,10 +1643,12 @@ fn render_table(
             }
 
             // Internal vertical column dividers
-            for &offset_x in col_x.iter().skip(1) {
-                let x = table_left + offset_x;
-                ui.painter()
-                    .vline(x, table_rect.top()..=table_rect.bottom(), grid_stroke);
+            for &offset_x in &col_x {
+                if offset_x > 0.5 && offset_x < table_w - 0.5 {
+                    let x = table_left + offset_x;
+                    ui.painter()
+                        .vline(x, table_rect.top()..=table_rect.bottom(), grid_stroke);
+                }
             }
 
             // Outer table border
@@ -1490,10 +1817,17 @@ fn measure_inlines_widths(
         if run.footnote_ref.is_some() {
             run_style.font_size = (run_style.font_size * 0.72).round().max(8.0);
         }
-        let fmt = text_format_for_style(run_style, is_link, ctx);
-        line_job.append(&run.text, 0.0, fmt.clone());
+        let mut fmt = text_format_for_style(run_style, is_link, ctx);
+        let cleaned = bidi::strip_bidi_controls(&run.text);
+        apply_script_typography(
+            &mut fmt,
+            &cleaned,
+            detect_script_kind(&cleaned),
+            run_style.font_size,
+        );
+        line_job.append(&cleaned, 0.0, fmt.clone());
 
-        for word in run.text.split_whitespace() {
+        for word in cleaned.split_whitespace() {
             let mut word_job = LayoutJob::default();
             word_job.wrap.max_width = f32::INFINITY;
             word_job.append(word, 0.0, fmt.clone());
@@ -1529,6 +1863,7 @@ fn render_table_row(
     is_first_row: bool,
     is_last_row: bool,
     is_header: bool,
+    table_rtl: bool,
     ctx: &mut RenderContext<'_>,
 ) -> f32 {
     let row_top = ui.cursor().top();
@@ -1547,9 +1882,16 @@ fn render_table_row(
         let inner_w = (cell_w - 2.0 * pad_x).max(16.0);
         let align = alignments.get(col).copied().unwrap_or(Alignment::None);
         let egui_align = match align {
-            Alignment::None | Alignment::Left => Align::LEFT,
+            Alignment::Left => Align::LEFT,
             Alignment::Center => Align::Center,
             Alignment::Right => Align::RIGHT,
+            Alignment::None => {
+                if table_rtl {
+                    Align::RIGHT
+                } else {
+                    Align::LEFT
+                }
+            }
         };
 
         let inner_max_rect = egui::Rect::from_min_max(
@@ -1578,7 +1920,21 @@ fn render_table_row(
             style.bold = true;
             style.color = ctx.palette.preview.heading.to_color32();
         }
+        let prev_align = ctx.explicit_align;
+        ctx.explicit_align = match align {
+            Alignment::Left => Some(Align::LEFT),
+            Alignment::Center => Some(Align::Center),
+            Alignment::Right => Some(Align::RIGHT),
+            Alignment::None => {
+                if table_rtl {
+                    Some(Align::RIGHT)
+                } else {
+                    None
+                }
+            }
+        };
         render_inlines(&mut cell_ui, cell_inlines, style, None, ctx);
+        ctx.explicit_align = prev_align;
 
         max_content_bottom = max_content_bottom.max(cell_ui.min_rect().bottom());
     }
@@ -1590,15 +1946,25 @@ fn render_table_row(
             egui::pos2(table_left + col_x[col], row_top),
             egui::pos2(table_left + col_x[col] + col_widths[col], row_bottom),
         );
+        let is_leftmost = if table_rtl { col == last_col } else { col == 0 };
+        let is_rightmost = if table_rtl { col == 0 } else { col == last_col };
         let cell_rounding = CornerRadius {
-            nw: if is_first_row && col == 0 { corner_r } else { 0 },
-            ne: if is_first_row && col == last_col {
+            nw: if is_first_row && is_leftmost {
                 corner_r
             } else {
                 0
             },
-            sw: if is_last_row && col == 0 { corner_r } else { 0 },
-            se: if is_last_row && col == last_col {
+            ne: if is_first_row && is_rightmost {
+                corner_r
+            } else {
+                0
+            },
+            sw: if is_last_row && is_leftmost {
+                corner_r
+            } else {
+                0
+            },
+            se: if is_last_row && is_rightmost {
                 corner_r
             } else {
                 0
@@ -1814,6 +2180,22 @@ struct InlineRun {
     footnote_ref: Option<String>,
 }
 
+fn place_galley_aligned(
+    ui: &mut egui::Ui,
+    galley: std::sync::Arc<egui::Galley>,
+    effective_align: Align,
+) {
+    if effective_align != ui.layout().horizontal_placement() {
+        let w = ui.available_width().max(1.0);
+        ui.with_layout(egui::Layout::top_down(effective_align), |ui| {
+            ui.set_min_width(w);
+            ui.add(egui::Label::new(egui::WidgetText::Galley(galley)).selectable(true));
+        });
+    } else {
+        ui.add(egui::Label::new(egui::WidgetText::Galley(galley)).selectable(true));
+    }
+}
+
 fn render_inlines(
     ui: &mut egui::Ui,
     inlines: &[Inline],
@@ -1825,17 +2207,26 @@ fn render_inlines(
         return;
     }
 
+    let plain = collect_plain_text(inlines);
+    let para_dir = bidi::detect_paragraph_dir(&plain, ctx.current_dir, TextDir::Ltr);
+    let script = detect_script_kind(&plain);
+    let effective_align = ctx
+        .explicit_align
+        .unwrap_or_else(|| bidi::start_align(para_dir.is_rtl()));
+
     if let Some(base_key) = cache_key {
         if !has_interactive_inlines(inlines) {
-            let halign = ui.layout().horizontal_placement();
             let avail_w = ui.available_width().max(1.0);
-            let full_key = hash_value(&(base_key, avail_w.round() as u32, align_tag(halign)));
+            let full_key = hash_value(&(
+                base_key,
+                avail_w.round() as u32,
+                align_tag(effective_align),
+                para_dir,
+                ctx.current_dir,
+            ));
             if let Some(cached_job) = ctx.block_jobs.get(&full_key) {
                 let galley = ui.fonts_mut(|f| f.layout_job(cached_job.clone()));
-                ui.add(
-                    egui::Label::new(egui::WidgetText::Galley(galley))
-                        .selectable(true),
-                );
+                place_galley_aligned(ui, galley, effective_align);
                 return;
             }
         }
@@ -1852,39 +2243,61 @@ fn render_inlines(
     });
 
     if !has_interactive {
-        let halign = ui.layout().horizontal_placement();
         let avail_w = ui.available_width().max(1.0);
-        let mut job = LayoutJob {
-            halign,
-            ..Default::default()
-        };
-        job.wrap.max_width = avail_w;
+        let para_needs_bidi = para_dir.is_rtl()
+            || bidi::contains_rtl_char(&plain)
+            || bidi::contains_bidi_control(&plain);
+        let mut spans: Vec<StyledSpan> = Vec::with_capacity(runs.len());
         for run in &runs {
+            let mut fmt = text_format_for_style(run.style, false, ctx);
             if run.hard_break {
-                job.append("\n", 0.0, text_format_for_style(run.style, false, ctx));
+                apply_script_typography(&mut fmt, "", script, run.style.font_size);
+                spans.push(StyledSpan::new("\n", fmt));
             } else if !run.text.is_empty() {
-                job.append(&run.text, 0.0, text_format_for_style(run.style, false, ctx));
+                apply_script_typography(&mut fmt, &run.text, script, run.style.font_size);
+                let text = if para_needs_bidi {
+                    if run.style.code {
+                        bidi::ltr_isolate(&run.text)
+                    } else {
+                        isolate_raw_urls(&run.text)
+                    }
+                } else {
+                    run.text.clone()
+                };
+                spans.push(StyledSpan::new(text, fmt));
             }
         }
-        if !job.text.is_empty() {
-            if let Some(base_key) = cache_key {
-                let full_key = hash_value(&(base_key, avail_w.round() as u32, align_tag(halign)));
-                ctx.block_jobs.insert(full_key, job.clone());
+
+        if !spans.is_empty() {
+            let job = ui.fonts_mut(|f| {
+                bidi::build_bidi_layout_job(
+                    f,
+                    &spans,
+                    avail_w,
+                    ctx.current_dir,
+                    TextDir::Ltr,
+                    Some(effective_align),
+                )
+            });
+            if !job.text.is_empty() {
+                if let Some(base_key) = cache_key {
+                    let full_key = hash_value(&(
+                        base_key,
+                        avail_w.round() as u32,
+                        align_tag(effective_align),
+                        para_dir,
+                        ctx.current_dir,
+                    ));
+                    ctx.block_jobs.insert(full_key, job.clone());
+                }
                 let galley = ui.fonts_mut(|f| f.layout_job(job));
-                ui.add(egui::Label::new(egui::WidgetText::Galley(galley)).selectable(true));
-            } else {
-                ui.add(
-                    egui::Label::new(job)
-                        .halign(halign)
-                        .wrap()
-                        .selectable(true),
-                );
+                place_galley_aligned(ui, galley, effective_align);
             }
         }
         return;
     }
 
-    // Split into lines on HardBreak so each line wraps cleanly inside `horizontal_wrapped`.
+    // Split into lines on HardBreak so each line wraps cleanly.
     let mut line_start = 0;
     for idx in 0..=runs.len() {
         let at_break = idx == runs.len() || runs[idx].hard_break;
@@ -1892,14 +2305,40 @@ fn render_inlines(
             continue;
         }
         let line_runs = &runs[line_start..idx];
-        render_inline_line_wrapped(ui, line_runs, ctx);
+        render_inline_line_wrapped(ui, line_runs, para_dir, effective_align, script, ctx);
         line_start = idx + 1;
     }
+}
+
+enum BidiInlinePiece {
+    Text {
+        text: String,
+        style: InlineStyle,
+        link_url: Option<String>,
+        link_title: String,
+        force_ltr: bool,
+    },
+    Image {
+        image: ImageRun,
+        link_url: Option<String>,
+    },
+    Math {
+        latex: String,
+        is_display: bool,
+        style: InlineStyle,
+    },
+    FootnoteRef {
+        label: String,
+        style: InlineStyle,
+    },
 }
 
 fn render_inline_line_wrapped(
     ui: &mut egui::Ui,
     runs: &[InlineRun],
+    para_dir: TextDir,
+    effective_align: Align,
+    script: ScriptKind,
     ctx: &mut RenderContext<'_>,
 ) {
     if runs.is_empty() {
@@ -1907,10 +2346,22 @@ fn render_inline_line_wrapped(
         return;
     }
 
+    let line_needs_bidi = para_dir.is_rtl()
+        || runs
+            .iter()
+            .any(|r| bidi::contains_rtl_char(&r.text) || bidi::contains_bidi_control(&r.text));
+
+    if line_needs_bidi {
+        render_inline_line_wrapped_bidi(ui, runs, para_dir, effective_align, script, ctx);
+        return;
+    }
+
     // `horizontal_wrapped` always starts rows at the left edge. Inside centered or right-aligned
     // HTML, indent the row by the slack measured on the previous frame. A row that wraps fills
     // the width, so it gets no indent.
-    let halign = ui.layout().horizontal_placement();
+    let halign = ctx
+        .explicit_align
+        .unwrap_or_else(|| ui.layout().horizontal_placement());
     let measure_id = (halign != Align::Min)
         .then(|| ui.scope_id().with(("mymd_aligned_line", line_fingerprint(runs))));
     let avail_w = ui.available_width();
@@ -1940,6 +2391,252 @@ fn render_inline_line_wrapped(
             }
         }
     });
+}
+
+fn render_inline_line_wrapped_bidi(
+    ui: &mut egui::Ui,
+    runs: &[InlineRun],
+    para_dir: TextDir,
+    effective_align: Align,
+    script: ScriptKind,
+    ctx: &mut RenderContext<'_>,
+) {
+    let avail_w = ui.available_width().max(1.0);
+    let mut logical_items: Vec<(String, BidiInlinePiece, f32)> = Vec::new();
+
+    for run in runs {
+        if let Some(image) = &run.image {
+            let est_w = image
+                .width
+                .map(|w| ctx.zoom.scaled(w as f32))
+                .unwrap_or_else(|| {
+                    if !image.alt.is_empty() && !ctx.load_remote_images {
+                        let fmt = TextFormat::simple(
+                            FontId::proportional(scaled_font(ctx.zoom, 12.0)),
+                            ctx.palette.ui.text_muted.to_color32(),
+                        );
+                        ui.fonts_mut(|f| f.layout_job(bidi::layout_ui_text(&image.alt, fmt, para_dir)))
+                            .size()
+                            .x
+                            + ctx.zoom.scaled(12.0)
+                    } else {
+                        ctx.zoom.scaled(64.0)
+                    }
+                })
+                .min(avail_w);
+            logical_items.push((
+                "\u{FFFC}".to_owned(),
+                BidiInlinePiece::Image {
+                    image: image.clone(),
+                    link_url: run.link_url.clone(),
+                },
+                est_w,
+            ));
+            continue;
+        }
+        if let Some((latex, is_display)) = &run.math {
+            let fs = if *is_display {
+                run.style.font_size * 1.15
+            } else {
+                run.style.font_size
+            };
+            let w = measure_inline_math_width(ui, latex, fs, run.style.color, ctx.palette.mode);
+            logical_items.push((
+                bidi::ltr_isolate("x"),
+                BidiInlinePiece::Math {
+                    latex: latex.clone(),
+                    is_display: *is_display,
+                    style: run.style,
+                },
+                w,
+            ));
+            continue;
+        }
+        if let Some(label) = &run.footnote_ref {
+            let sup_size = (run.style.font_size * 0.72).round().max(8.0);
+            let display = format!("[{label}]");
+            let w = ui
+                .fonts_mut(|f| {
+                    f.layout_no_wrap(
+                        display.clone(),
+                        FontId::new(sup_size, ctx.preview_font_family.clone()),
+                        ctx.palette.preview.link.to_color32(),
+                    )
+                })
+                .size()
+                .x
+                + ctx.zoom.scaled(1.5).max(1.5);
+            logical_items.push((
+                bidi::ltr_isolate(&display),
+                BidiInlinePiece::FootnoteRef {
+                    label: label.clone(),
+                    style: run.style,
+                },
+                w,
+            ));
+            continue;
+        }
+        if run.text.is_empty() {
+            continue;
+        }
+
+        let is_link = run.link_url.is_some();
+        if run.style.code {
+            let mut fmt = text_format_for_style(run.style, is_link, ctx);
+            apply_script_typography(&mut fmt, &run.text, script, run.style.font_size);
+            let w = ui
+                .fonts_mut(|f| f.layout_job(bidi::layout_ui_text(&run.text, fmt, TextDir::Ltr)))
+                .size()
+                .x;
+            logical_items.push((
+                bidi::ltr_isolate(&run.text),
+                BidiInlinePiece::Text {
+                    text: run.text.clone(),
+                    style: run.style,
+                    link_url: run.link_url.clone(),
+                    link_title: run.link_title.clone(),
+                    force_ltr: true,
+                },
+                w,
+            ));
+            continue;
+        }
+
+        for token in split_preserving_trailing_space(&run.text) {
+            if token.is_empty() {
+                continue;
+            }
+            let trimmed = token.trim_end_matches(' ');
+            let trailing = &token[trimmed.len()..];
+            let force_ltr = is_url_token(trimmed);
+            let bidi_text = if force_ltr {
+                format!("{}{}", bidi::ltr_isolate(trimmed), trailing)
+            } else {
+                token.to_owned()
+            };
+            let mut fmt = text_format_for_style(run.style, is_link, ctx);
+            apply_script_typography(&mut fmt, token, script, run.style.font_size);
+            let measure_dir = if force_ltr { TextDir::Ltr } else { para_dir };
+            let w = ui
+                .fonts_mut(|f| f.layout_job(bidi::layout_ui_text(token, fmt, measure_dir)))
+                .size()
+                .x;
+            logical_items.push((
+                bidi_text,
+                BidiInlinePiece::Text {
+                    text: token.to_owned(),
+                    style: run.style,
+                    link_url: run.link_url.clone(),
+                    link_title: run.link_title.clone(),
+                    force_ltr,
+                },
+                w,
+            ));
+        }
+    }
+
+    // Wrap atomic inline pieces in LOGICAL order before per-line UAX #9 visual reordering.
+    let mut wrapped_lines: Vec<Vec<(String, (BidiInlinePiece, f32))>> = Vec::new();
+    let mut cur_line: Vec<(String, (BidiInlinePiece, f32))> = Vec::new();
+    let mut cur_w = 0.0_f32;
+    for (bidi_text, piece, w) in logical_items {
+        if !cur_line.is_empty() && cur_w + w > avail_w {
+            wrapped_lines.push(std::mem::take(&mut cur_line));
+            cur_w = 0.0;
+        }
+        cur_w += w;
+        cur_line.push((bidi_text, (piece, w)));
+    }
+    if !cur_line.is_empty() {
+        wrapped_lines.push(cur_line);
+    }
+
+    for (line_idx, line_items) in wrapped_lines.into_iter().enumerate() {
+        if line_idx > 0 {
+            ui.add_space(ctx.zoom.scaled(2.0));
+        }
+        let visual = bidi::reorder_visual_items(line_items, para_dir);
+        let line_w: f32 = visual.iter().map(|(_, (_, w), _)| *w).sum();
+        let lead = match effective_align {
+            Align::Max => (avail_w - line_w).max(0.0).floor(),
+            Align::Center => ((avail_w - line_w) * 0.5).max(0.0).floor(),
+            Align::Min => 0.0,
+        };
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, ctx.zoom.scaled(3.0));
+            if lead > 0.0 {
+                ui.add_space(lead);
+            }
+            for (_bidi_text, (piece, _w), item_is_rtl) in visual {
+                match piece {
+                    BidiInlinePiece::Image { image, link_url } => {
+                        render_image(ui, &image, link_url.as_deref(), ctx);
+                    }
+                    BidiInlinePiece::Math {
+                        latex,
+                        is_display,
+                        style,
+                    } => {
+                        let fs = if is_display {
+                            style.font_size * 1.15
+                        } else {
+                            style.font_size
+                        };
+                        render_inline_math(ui, &latex, fs, style.color, ctx.palette);
+                    }
+                    BidiInlinePiece::FootnoteRef { label, style } => {
+                        render_footnote_ref(ui, &label, style, ctx);
+                    }
+                    BidiInlinePiece::Text {
+                        text,
+                        style,
+                        link_url,
+                        link_title,
+                        force_ltr,
+                    } => {
+                        let is_link = link_url.is_some();
+                        let mut fmt = text_format_for_style(style, is_link, ctx);
+                        apply_script_typography(&mut fmt, &text, script, style.font_size);
+                        let shape_dir = if force_ltr {
+                            TextDir::Ltr
+                        } else if item_is_rtl {
+                            TextDir::Rtl
+                        } else {
+                            TextDir::Ltr
+                        };
+                        let job = bidi::layout_ui_text(&text, fmt, shape_dir);
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        if let Some(url) = &link_url {
+                            let resp = ui.add(
+                                egui::Label::new(egui::WidgetText::Galley(galley))
+                                    .sense(Sense::click()),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                *ctx.hovered_target = PreviewContextTarget::Link {
+                                    url: url.clone(),
+                                    block_byte_offset: ctx.active_block_byte_offset,
+                                };
+                            }
+                            let resp = if !link_title.is_empty() {
+                                resp.on_hover_text(&link_title)
+                            } else {
+                                resp.on_hover_text(url)
+                            };
+                            if resp.clicked() {
+                                emit_link_action(url, ctx);
+                            }
+                        } else {
+                            ui.add(
+                                egui::Label::new(egui::WidgetText::Galley(galley)).selectable(true),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn line_fingerprint(runs: &[InlineRun]) -> u64 {
@@ -2136,7 +2833,7 @@ fn take_chars_budget<'a>(text: &'a str, budget: &mut usize, truncated: &mut bool
 }
 
 fn append_tooltip_inlines(
-    job: &mut LayoutJob,
+    spans: &mut Vec<StyledSpan>,
     inlines: &[Inline],
     base_style: InlineStyle,
     palette: &ThemePalette,
@@ -2145,17 +2842,18 @@ fn append_tooltip_inlines(
 ) {
     let mut runs = Vec::new();
     flatten_inlines(inlines, base_style, None, "", &mut runs);
+    let plain = collect_plain_text(inlines);
+    let script = detect_script_kind(&plain);
+    let needs_bidi = bidi::contains_rtl_char(&plain) || bidi::contains_bidi_control(&plain);
     for run in &runs {
         if *budget == 0 {
             *truncated = true;
             break;
         }
         if run.hard_break {
-            job.append(
-                "\n",
-                0.0,
-                text_format_for_palette(run.style, false, palette),
-            );
+            let mut fmt = text_format_for_palette(run.style, false, palette);
+            apply_script_typography(&mut fmt, "", script, run.style.font_size);
+            spans.push(StyledSpan::new("\n", fmt));
             continue;
         }
         if let Some((latex, _)) = &run.math {
@@ -2163,11 +2861,15 @@ fn append_tooltip_inlines(
             if !slice.is_empty() {
                 let mut math_style = run.style;
                 math_style.code = true;
-                job.append(
-                    slice,
-                    0.0,
+                let text = if needs_bidi {
+                    bidi::ltr_isolate(slice)
+                } else {
+                    slice.to_owned()
+                };
+                spans.push(StyledSpan::new(
+                    text,
                     text_format_for_palette(math_style, false, palette),
-                );
+                ));
             }
             continue;
         }
@@ -2181,11 +2883,9 @@ fn append_tooltip_inlines(
             if !slice.is_empty() {
                 let mut img_style = run.style;
                 img_style.italic = true;
-                job.append(
-                    slice,
-                    0.0,
-                    text_format_for_palette(img_style, false, palette),
-                );
+                let mut fmt = text_format_for_palette(img_style, false, palette);
+                apply_script_typography(&mut fmt, slice, script, img_style.font_size);
+                spans.push(StyledSpan::new(slice, fmt));
             }
             continue;
         }
@@ -2201,7 +2901,38 @@ fn append_tooltip_inlines(
         if run.footnote_ref.is_some() {
             style.font_size = (style.font_size * 0.80).round().max(8.0);
         }
-        job.append(slice, 0.0, text_format_for_palette(style, is_link, palette));
+        let mut fmt = text_format_for_palette(style, is_link, palette);
+        apply_script_typography(&mut fmt, slice, script, style.font_size);
+        let text = if needs_bidi && style.code {
+            bidi::ltr_isolate(slice)
+        } else if needs_bidi {
+            isolate_raw_urls(slice)
+        } else {
+            slice.to_owned()
+        };
+        spans.push(StyledSpan::new(text, fmt));
+    }
+}
+
+fn paint_tooltip_spans(ui: &mut egui::Ui, spans: &[StyledSpan], max_w: f32) {
+    if spans.is_empty() {
+        return;
+    }
+    let job = ui.fonts_mut(|f| {
+        bidi::build_bidi_layout_job(f, spans, max_w, DirHint::Auto, TextDir::Ltr, None)
+    });
+    if job.text.is_empty() {
+        return;
+    }
+    let halign = job.halign;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    if halign == Align::RIGHT {
+        ui.with_layout(egui::Layout::top_down(Align::RIGHT), |ui| {
+            ui.set_min_width(ui.available_width().min(max_w));
+            ui.add(egui::Label::new(egui::WidgetText::Galley(galley)));
+        });
+    } else {
+        ui.add(egui::Label::new(egui::WidgetText::Galley(galley)));
     }
 }
 
@@ -2223,23 +2954,17 @@ fn render_tooltip_blocks(
         }
         match block {
             Block::Paragraph(inlines) => {
-                let mut job = LayoutJob::default();
-                job.wrap.max_width = max_w;
-                append_tooltip_inlines(&mut job, inlines, body_style, palette, budget, truncated);
-                if !job.text.is_empty() {
-                    ui.add(egui::Label::new(job).wrap());
-                }
+                let mut spans = Vec::new();
+                append_tooltip_inlines(&mut spans, inlines, body_style, palette, budget, truncated);
+                paint_tooltip_spans(ui, &spans, max_w);
             }
             Block::Heading { inlines, .. } => {
                 let mut h_style = body_style;
                 h_style.bold = true;
                 h_style.color = palette.preview.heading.to_color32();
-                let mut job = LayoutJob::default();
-                job.wrap.max_width = max_w;
-                append_tooltip_inlines(&mut job, inlines, h_style, palette, budget, truncated);
-                if !job.text.is_empty() {
-                    ui.add(egui::Label::new(job).wrap());
-                }
+                let mut spans = Vec::new();
+                append_tooltip_inlines(&mut spans, inlines, h_style, palette, budget, truncated);
+                paint_tooltip_spans(ui, &spans, max_w);
             }
             Block::List { start, items } => {
                 for (idx, item) in items.iter().enumerate() {
@@ -2255,14 +2980,14 @@ fn render_tooltip_blocks(
                     let line = format!("{prefix}{item_text}");
                     let slice = take_chars_budget(&line, budget, truncated);
                     if !slice.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(slice)
-                                    .size(body_style.font_size)
-                                    .color(body_style.color),
-                            )
-                            .wrap(),
+                        let mut fmt = text_format_for_palette(body_style, false, palette);
+                        apply_script_typography(
+                            &mut fmt,
+                            slice,
+                            detect_script_kind(slice),
+                            body_style.font_size,
                         );
+                        paint_tooltip_spans(ui, &[StyledSpan::new(slice, fmt)], max_w);
                     }
                 }
             }
@@ -2308,14 +3033,14 @@ fn render_tooltip_blocks(
                 let plain = collect_blocks_plain_text(std::slice::from_ref(block));
                 let slice = take_chars_budget(&plain, budget, truncated);
                 if !slice.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(slice)
-                                .size(body_style.font_size)
-                                .color(body_style.color),
-                        )
-                        .wrap(),
+                    let mut fmt = text_format_for_palette(body_style, false, palette);
+                    apply_script_typography(
+                        &mut fmt,
+                        slice,
+                        detect_script_kind(slice),
+                        body_style.font_size,
                     );
+                    paint_tooltip_spans(ui, &[StyledSpan::new(slice, fmt)], max_w);
                 }
             }
         }
@@ -3227,6 +3952,9 @@ Markdown was created in 2004[^1].
                     hovered_target: &mut hovered_target,
                     diff: None,
                     load_remote_images: false,
+                    ui_dir: crate::bidi::TextDir::Ltr,
+                    current_dir: crate::bidi::DirHint::Auto,
+                    explicit_align: None,
                 };
                 render_blocks(ui, &blocks, &mut rctx);
             });
@@ -3323,6 +4051,7 @@ Markdown was created in 2004[^1].
         };
         let blocks = vec![Block::Aligned {
             align: Alignment::Center,
+            dir: None,
             blocks: vec![Block::Paragraph(vec![
                 badge("Version"),
                 Inline::Text(" ".to_owned()),
@@ -3383,6 +4112,9 @@ Markdown was created in 2004[^1].
                     hovered_target: &mut hovered_target,
                     diff: None,
                     load_remote_images: false,
+                    ui_dir: crate::bidi::TextDir::Ltr,
+                    current_dir: crate::bidi::DirHint::Auto,
+                    explicit_align: None,
                 };
                 render_blocks(ui, &blocks, &mut rctx);
             });
@@ -3483,5 +4215,141 @@ Markdown was created in 2004[^1].
         );
         assert_eq!(code_fmt.font_id.family, FontFamily::Monospace);
         assert_eq!(code_fmt.font_id.size, (16.0f32 * 0.72).round());
+    }
+
+    #[test]
+    fn rtl_preview_renders_arabic_blockquote_table_and_preserves_arabic_cursive_typography() {
+        use crate::i18n::LocaleRegistry;
+        use crate::model::ZoomState;
+        use crate::preview::PreviewCache;
+        use crate::theme::ThemeRegistry;
+
+        let md = "\
+# عنوان **عربي**
+
+مرحبا بكم مع `let x = 1;` والرابط [GitHub](https://github.com) الآن.
+
+> اقتباس عربي في الجهة اليمنى
+
+| العمود الأول | العمود الثاني |
+| --- | --- |
+| قيمة أ | قيمة ب |
+
+- عنصر أول
+- عنصر ثاني
+";
+        let ctx = egui::Context::default();
+        let mut cache = PreviewCache::new();
+        let locales = LocaleRegistry::new_with_builtins();
+        let i18n = locales.build_i18n("ar");
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("github_light");
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(720.0, 900.0));
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                cache.render(ui, md, 1, None, None, palette, ZoomState::default(), &i18n);
+            },
+        );
+        out.textures_delta.clear();
+
+        // 1. Arabic bold heading must have extra_letter_spacing == 0.0 and increased line height.
+        let mut saw_arabic_heading = false;
+        let mut col1_x: Option<f32> = None;
+        let mut col2_x: Option<f32> = None;
+        for cs in &out.shapes {
+            if let egui::Shape::Text(ts) = &cs.shape {
+                let text = ts.galley.text();
+                if text.contains("عنوان") {
+                    saw_arabic_heading = true;
+                    for sec in &ts.galley.job.sections {
+                        let s: usize = sec.byte_range.start.into();
+                        let e: usize = sec.byte_range.end.into();
+                        if crate::bidi::contains_arabic_char(&text[s..e]) {
+                            assert_eq!(sec.format.extra_letter_spacing, 0.0);
+                        }
+                        let lh = sec.format.line_height.unwrap_or(0.0);
+                        assert!(
+                            lh >= (sec.format.font_id.size * 1.40).floor(),
+                            "Arabic heading line height {lh} too tight for size {}",
+                            sec.format.font_id.size
+                        );
+                    }
+                }
+                if text.contains("الأول") {
+                    col1_x = Some(ts.pos.x);
+                }
+                if text.contains("الثاني") {
+                    col2_x = Some(ts.pos.x);
+                }
+            }
+        }
+        assert!(saw_arabic_heading, "expected Arabic heading text shape");
+        let (x1, x2) = (
+            col1_x.expect("column 1 header"),
+            col2_x.expect("column 2 header"),
+        );
+        assert!(
+            x1 > x2,
+            "RTL table column 0 ({x1}) must sit to the right of column 1 ({x2})"
+        );
+
+        // 2. RTL blockquote accent rail must be painted near the right edge.
+        let bq_accent = palette.preview.blockquote_border.to_color32();
+        let bq_bar = out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Rect(r) if r.fill == bq_accent && r.rect.width() <= 6.0 => Some(r.rect),
+            _ => None,
+        });
+        let bq_bar = bq_bar.expect("expected RTL blockquote accent bar");
+        assert!(
+            bq_bar.right() > screen.center().x,
+            "RTL blockquote accent bar ({bq_bar:?}) must sit on the right side"
+        );
+    }
+
+    #[test]
+    fn english_markdown_stays_ltr_even_under_arabic_ui_locale() {
+        use crate::i18n::LocaleRegistry;
+        use crate::model::ZoomState;
+        use crate::preview::PreviewCache;
+        use crate::theme::ThemeRegistry;
+
+        let md = "Hello English world.\n";
+        let ctx = egui::Context::default();
+        let mut cache = PreviewCache::new();
+        let locales = LocaleRegistry::new_with_builtins();
+        let ar_i18n = locales.build_i18n("ar");
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("github_light");
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(720.0, 400.0));
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                cache.render(ui, md, 1, None, None, palette, ZoomState::default(), &ar_i18n);
+            },
+        );
+        out.textures_delta.clear();
+
+        let eng_pos = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(ts) if ts.galley.text().contains("Hello English") => Some(ts.pos),
+                _ => None,
+            })
+            .expect("expected English paragraph shape");
+        assert!(
+            eng_pos.x < 80.0,
+            "English paragraph should stay left-aligned in Arabic UI, got x={}",
+            eng_pos.x
+        );
     }
 }

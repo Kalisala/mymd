@@ -1,8 +1,9 @@
 use egui::{
-    Align, Align2, Color32, CornerRadius, Event, FontId, Frame, Id, Key, LayerId, Layout, Margin,
-    Modifiers, Order, Rect, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2,
+    Align2, Color32, CornerRadius, Event, FontId, Frame, Id, Key, LayerId, Margin, Modifiers,
+    Order, Rect, ScrollArea, Sense, Stroke, TextFormat, Ui, pos2, vec2,
 };
 
+use crate::bidi::{self, DirHint, TextDir};
 use crate::i18n::I18n;
 use crate::model::{CompletionKind, CompletionResult, ThemePalette};
 
@@ -197,11 +198,13 @@ fn draw_completion_row(
 
         let (badge_text, badge_color) = kind_badge(item.kind, palette, i18n);
         let content_rect = rect.shrink2(vec2(6.0, 2.0));
+        let ui_dir = i18n.direction();
+        let rtl = ui_dir.is_rtl();
 
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(content_rect)
-                .layout(Layout::left_to_right(Align::Center)),
+                .layout(bidi::row_layout(rtl)),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -217,29 +220,40 @@ fn draw_completion_row(
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(5, 1))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(badge_text)
-                                .font(FontId::monospace(10.5))
-                                .color(badge_color)
-                                .strong(),
-                        );
+                        let badge_fmt = TextFormat::simple(FontId::monospace(10.5), badge_color);
+                        ui.label(bidi::layout_ui_text(badge_text, badge_fmt, ui_dir));
                     });
 
-                ui.label(
-                    RichText::new(&item.label)
-                        .font(FontId::proportional(13.0))
-                        .color(palette.popup.text.to_color32())
-                        .strong(),
+                let label_fmt = TextFormat::simple(
+                    FontId::proportional(13.0),
+                    palette.popup.text.to_color32(),
                 );
+                let label_job = match item.kind {
+                    CompletionKind::Note | CompletionKind::Heading => {
+                        let label_dir =
+                            bidi::detect_paragraph_dir(&item.label, DirHint::Auto, TextDir::Ltr);
+                        bidi::layout_ui_text(&item.label, label_fmt, label_dir)
+                    }
+                    _ => bidi::layout_ui_text(
+                        &bidi::ltr_isolate(&item.label),
+                        label_fmt,
+                        TextDir::Ltr,
+                    ),
+                };
+                ui.label(label_job);
 
                 if !item.detail.is_empty() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.with_layout(bidi::opposite_row_layout(rtl), |ui| {
+                        let detail_fmt = TextFormat::simple(
+                            FontId::proportional(11.5),
+                            palette.popup.detail_text.to_color32(),
+                        );
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(&item.detail)
-                                    .font(FontId::proportional(11.5))
-                                    .color(palette.popup.detail_text.to_color32()),
-                            )
+                            egui::Label::new(bidi::layout_ui_text(
+                                &item.detail,
+                                detail_fmt,
+                                ui_dir,
+                            ))
                             .truncate(),
                         );
                     });
@@ -249,4 +263,91 @@ fn draw_completion_row(
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::LocaleRegistry;
+    use crate::model::{CompletionItem, CompletionKind, CompletionResult};
+    use crate::theme::ThemeRegistry;
+
+    #[test]
+    fn completion_popup_mirrors_row_in_rtl_and_isolates_code_labels() {
+        let ctx = egui::Context::default();
+        let locales = LocaleRegistry::new_with_builtins();
+        let ar = locales.build_i18n("ar");
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("github_light");
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 480.0));
+
+        let result = CompletionResult {
+            trigger: String::new(),
+            items: vec![
+                CompletionItem {
+                    label: "rust".to_owned(),
+                    insert_text: "rust".to_owned(),
+                    detail: "لغة برمجة".to_owned(),
+                    kind: CompletionKind::Language,
+                    replace_start_char: 0,
+                    replace_end_char: 0,
+                    cursor_offset_chars: 4,
+                    score: 100,
+                },
+                CompletionItem {
+                    label: "ملاحظة عربية".to_owned(),
+                    insert_text: "ملاحظة عربية".to_owned(),
+                    detail: "notes/ar.md".to_owned(),
+                    kind: CompletionKind::Note,
+                    replace_start_char: 0,
+                    replace_end_char: 0,
+                    cursor_offset_chars: 12,
+                    score: 90,
+                },
+            ],
+        };
+        let mut selected = 0usize;
+        let mut last_shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_completion_popup(
+                        ui.ctx(),
+                        Id::unique("test_rtl_popup"),
+                        Rect::from_min_size(pos2(120.0, 80.0), vec2(2.0, 18.0)),
+                        &result,
+                        &mut selected,
+                        false,
+                        palette,
+                        &ar,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+
+        let mut rust_x: Option<f32> = None;
+        let mut detail_x: Option<f32> = None;
+        for cs in &last_shapes {
+            if let egui::Shape::Text(ts) = &cs.shape {
+                let t = ts.galley.text();
+                if t == "rust" {
+                    rust_x = Some(ts.pos.x);
+                } else if t.contains("برمجة") {
+                    detail_x = Some(ts.pos.x);
+                }
+            }
+        }
+        let rx = rust_x.expect("expected 'rust' label");
+        let dx = detail_x.expect("expected Arabic detail");
+        assert!(
+            rx > dx,
+            "In RTL popup row, label ({rx}) must sit to the right of detail ({dx})"
+        );
+    }
 }

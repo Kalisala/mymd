@@ -8,9 +8,11 @@ use image::codecs::jpeg::JpegEncoder;
 use image::ColorType;
 use resvg::{tiny_skia, usvg};
 
+use crate::bidi::{self, DirHint, TextDir};
 use crate::model::{CsvDelimiter, FileType, MermaidStyleConfig, ThemeMode, ThemePalette};
 use crate::preview::ast::{
-    Alignment, Block, CalloutKind, HtmlImage, Inline, ListItem, parse_markdown,
+    Alignment, Block, CalloutKind, HtmlImage, Inline, ListItem, collect_blocks_plain_text,
+    collect_plain_text, parse_markdown,
 };
 use crate::preview::math::{
     AccentKind, DelimKind, LimitsMode, MathAtomKind, MathFontStyle, MathNode, MatrixAlign,
@@ -32,8 +34,8 @@ const MARGIN_BOTTOM: f32 = 48.0;
 const RENDER_SCALE: f32 = 2.5;
 const JPEG_QUALITY: u8 = 92;
 
-const SANS_FAMILY: &str = "Segoe UI, Helvetica Neue, DejaVu Sans, Microsoft JhengHei, Microsoft YaHei, Meiryo, Malgun Gothic, Segoe UI Symbol, sans-serif";
-const MONO_FAMILY: &str = "Consolas, Menlo, DejaVu Sans Mono, Microsoft JhengHei, Microsoft YaHei, monospace";
+const SANS_FAMILY: &str = "Segoe UI, Arial, Tahoma, Helvetica Neue, Geeza Pro, Arial Hebrew, DejaVu Sans, Noto Sans Arabic, Noto Sans Hebrew, Microsoft JhengHei, Microsoft YaHei, Meiryo, Malgun Gothic, Segoe UI Symbol, sans-serif";
+const MONO_FAMILY: &str = "Consolas, Menlo, DejaVu Sans Mono, Arial, Tahoma, Geeza Pro, Arial Hebrew, Noto Sans Arabic, Noto Sans Hebrew, Microsoft JhengHei, Microsoft YaHei, monospace";
 const MATH_FAMILY: &str = "Cambria Math, Times New Roman, Segoe UI Symbol, DejaVu Serif, Microsoft JhengHei, serif";
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,8 @@ pub struct CalloutLabels {
     pub important: String,
     pub warning: String,
     pub caution: String,
+    pub ui_dir: TextDir,
+    pub content_direction: DirHint,
 }
 
 impl Default for CalloutLabels {
@@ -53,6 +57,8 @@ impl Default for CalloutLabels {
             important: "IMPORTANT".to_owned(),
             warning: "WARNING".to_owned(),
             caution: "CAUTION".to_owned(),
+            ui_dir: TextDir::Ltr,
+            content_direction: DirHint::Auto,
         }
     }
 }
@@ -65,6 +71,8 @@ impl CalloutLabels {
             important: i18n.t("callout.important").to_owned(),
             warning: i18n.t("callout.warning").to_owned(),
             caution: i18n.t("callout.caution").to_owned(),
+            ui_dir: i18n.direction(),
+            content_direction: DirHint::Auto,
         }
     }
 
@@ -152,6 +160,8 @@ struct PdfLayouter<'a> {
     cursor_y: f32,
     /// Text alignment for headings and paragraphs, set inside `Block::Aligned`.
     block_align: Alignment,
+    /// Direction hint for headings, paragraphs, lists, blockquotes, and tables.
+    block_dir: DirHint,
 }
 
 impl<'a> PdfLayouter<'a> {
@@ -164,10 +174,70 @@ impl<'a> PdfLayouter<'a> {
             page_w,
             page_h,
             cursor_y: MARGIN_TOP,
-            block_align: Alignment::Left,
+            block_align: Alignment::None,
+            block_dir: req.callout_labels.content_direction,
         };
         layouter.start_new_page();
         layouter
+    }
+
+    fn detect_inlines_dir(&self, inlines: &[Inline]) -> TextDir {
+        bidi::detect_paragraph_dir(&collect_plain_text(inlines), self.block_dir, TextDir::Ltr)
+    }
+
+    fn detect_blocks_dir(&self, blocks: &[Block]) -> TextDir {
+        bidi::detect_paragraph_dir(
+            &collect_blocks_plain_text(blocks),
+            self.block_dir,
+            TextDir::Ltr,
+        )
+    }
+
+    fn detect_table_dir(&self, headers: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]) -> TextDir {
+        match self.block_dir {
+            DirHint::Rtl => return TextDir::Rtl,
+            DirHint::Ltr => return TextDir::Ltr,
+            DirHint::Auto => {}
+        }
+        let mut rtl_votes = 0usize;
+        let mut ltr_votes = 0usize;
+        let cells: &[Vec<Inline>] = if !headers.is_empty() {
+            headers
+        } else if let Some(first_row) = rows.first() {
+            first_row
+        } else {
+            &[]
+        };
+        for cell in cells {
+            let plain = collect_plain_text(cell);
+            let d_rtl = bidi::detect_paragraph_dir(&plain, DirHint::Auto, TextDir::Rtl);
+            let d_ltr = bidi::detect_paragraph_dir(&plain, DirHint::Auto, TextDir::Ltr);
+            if d_rtl == d_ltr {
+                if d_rtl.is_rtl() {
+                    rtl_votes += 1;
+                } else {
+                    ltr_votes += 1;
+                }
+            }
+        }
+        if rtl_votes > ltr_votes {
+            TextDir::Rtl
+        } else {
+            TextDir::Ltr
+        }
+    }
+
+    fn effective_align(&self, para_dir: TextDir) -> Alignment {
+        match self.block_align {
+            Alignment::None => {
+                if para_dir.is_rtl() {
+                    Alignment::Right
+                } else {
+                    Alignment::Left
+                }
+            }
+            other => other,
+        }
     }
 
     fn content_left(&self) -> f32 {
@@ -441,7 +511,9 @@ impl<'a> PdfLayouter<'a> {
                     bold: true,
                     ..PdfInlineStyle::default()
                 };
-                self.render_inlines(inlines, style, left, width, self.block_align);
+                let para_dir = self.detect_inlines_dir(inlines);
+                let align = self.effective_align(para_dir);
+                self.render_inlines(inlines, style, left, width, align, para_dir);
 
                 if *level <= 2 {
                     self.cursor_y += 3.0;
@@ -469,15 +541,22 @@ impl<'a> PdfLayouter<'a> {
                     return;
                 }
                 let style = self.body_style();
-                self.render_inlines(inlines, style, left, width, self.block_align);
+                let para_dir = self.detect_inlines_dir(inlines);
+                let align = self.effective_align(para_dir);
+                self.render_inlines(inlines, style, left, width, align, para_dir);
             }
-            Block::Aligned { align, blocks } => {
-                let outer = self.block_align;
-                if matches!(align, Alignment::Center | Alignment::Right) {
+            Block::Aligned { align, dir, blocks } => {
+                let outer_align = self.block_align;
+                let outer_dir = self.block_dir;
+                if *align != Alignment::None {
                     self.block_align = *align;
                 }
+                if let Some(d) = dir {
+                    self.block_dir = *d;
+                }
                 self.render_blocks(blocks, left, width, depth);
-                self.block_align = outer;
+                self.block_align = outer_align;
+                self.block_dir = outer_dir;
             }
             Block::List { start, items } => {
                 self.render_list(*start, items, left, width, depth);
@@ -541,12 +620,23 @@ impl<'a> PdfLayouter<'a> {
                 let lbl = format!("[{label}]:");
                 let lbl_w = (estimate_text_width(&lbl, 9.5, true, false) + 6.0).max(24.0);
                 let base_y = self.cursor_y + 10.0;
-                let frag = format!(
-                    "<text x=\"{left:.2}\" y=\"{base_y:.2}\" font-family=\"{SANS_FAMILY}\" font-size=\"9.5\" font-weight=\"bold\" fill=\"{muted}\">{}</text>\n",
-                    xml_escape(&lbl)
-                );
-                self.push_svg(&frag);
-                self.render_blocks(blocks, left + lbl_w, (width - lbl_w).max(60.0), depth + 1);
+                let is_rtl = self.detect_blocks_dir(blocks).is_rtl();
+                if is_rtl {
+                    let frag = format!(
+                        "<text x=\"{:.2}\" y=\"{base_y:.2}\" text-anchor=\"end\" font-family=\"{SANS_FAMILY}\" font-size=\"9.5\" font-weight=\"bold\" fill=\"{muted}\">{}</text>\n",
+                        left + width,
+                        xml_escape(&lbl)
+                    );
+                    self.push_svg(&frag);
+                    self.render_blocks(blocks, left, (width - lbl_w).max(60.0), depth + 1);
+                } else {
+                    let frag = format!(
+                        "<text x=\"{left:.2}\" y=\"{base_y:.2}\" font-family=\"{SANS_FAMILY}\" font-size=\"9.5\" font-weight=\"bold\" fill=\"{muted}\">{}</text>\n",
+                        xml_escape(&lbl)
+                    );
+                    self.push_svg(&frag);
+                    self.render_blocks(blocks, left + lbl_w, (width - lbl_w).max(60.0), depth + 1);
+                }
             }
             Block::HtmlBlock(html) => {
                 let trimmed = html.trim();
@@ -585,9 +675,14 @@ impl<'a> PdfLayouter<'a> {
             self.ensure_space(18.0);
 
             let marker_y = self.cursor_y;
+            let item_rtl = self.detect_blocks_dir(&item.blocks).is_rtl();
             if let Some(checked) = item.checked {
                 let box_sz = 9.0;
-                let bx = left + 3.0;
+                let bx = if item_rtl {
+                    left + width - 3.0 - box_sz
+                } else {
+                    left + 3.0
+                };
                 let by = marker_y + 2.5;
                 let mut frag = String::new();
                 if checked {
@@ -621,18 +716,28 @@ impl<'a> PdfLayouter<'a> {
                         _ => "▪".to_owned(),
                     },
                 };
-                let frag = format!(
-                    "<text x=\"{:.2}\" y=\"{:.2}\" font-family=\"{SANS_FAMILY}\" font-size=\"10.8\" font-weight=\"bold\" fill=\"{marker_color}\">{}</text>\n",
-                    left + 3.0,
-                    marker_y + 10.6,
-                    xml_escape(&marker)
-                );
+                let frag = if item_rtl {
+                    format!(
+                        "<text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"end\" font-family=\"{SANS_FAMILY}\" font-size=\"10.8\" font-weight=\"bold\" fill=\"{marker_color}\">{}</text>\n",
+                        left + width - 3.0,
+                        marker_y + 10.6,
+                        xml_escape(&marker)
+                    )
+                } else {
+                    format!(
+                        "<text x=\"{:.2}\" y=\"{:.2}\" font-family=\"{SANS_FAMILY}\" font-size=\"10.8\" font-weight=\"bold\" fill=\"{marker_color}\">{}</text>\n",
+                        left + 3.0,
+                        marker_y + 10.6,
+                        xml_escape(&marker)
+                    )
+                };
                 self.push_svg(&frag);
             }
 
+            let child_left = if item_rtl { left } else { left + indent };
             self.render_blocks(
                 &item.blocks,
-                left + indent,
+                child_left,
                 (width - indent).max(60.0),
                 depth + 1,
             );
@@ -654,6 +759,7 @@ impl<'a> PdfLayouter<'a> {
         let start_page = self.pages.len() - 1;
         let start_y = self.cursor_y;
         let insert_pos = self.pages[start_page].svg_body.len();
+        let is_rtl = self.detect_blocks_dir(blocks).is_rtl();
 
         let pad_x = 12.0;
         let pad_y = 7.0;
@@ -663,28 +769,38 @@ impl<'a> PdfLayouter<'a> {
             let label = self.req.callout_labels.label_for(kind).to_owned();
             let accent_hex = color_hex(accent);
             let y_base = self.cursor_y + 10.5;
-            let frag = format!(
-                "<text x=\"{:.2}\" y=\"{y_base:.2}\" font-family=\"{SANS_FAMILY}\" font-size=\"10.5\" font-weight=\"bold\" fill=\"{accent_hex}\">{}</text>\n",
-                left + pad_x,
-                xml_escape(&label)
-            );
+            let frag = if is_rtl {
+                format!(
+                    "<text x=\"{:.2}\" y=\"{y_base:.2}\" text-anchor=\"end\" font-family=\"{SANS_FAMILY}\" font-size=\"10.5\" font-weight=\"bold\" fill=\"{accent_hex}\">{}</text>\n",
+                    left + width - pad_x,
+                    xml_escape(&label)
+                )
+            } else {
+                format!(
+                    "<text x=\"{:.2}\" y=\"{y_base:.2}\" font-family=\"{SANS_FAMILY}\" font-size=\"10.5\" font-weight=\"bold\" fill=\"{accent_hex}\">{}</text>\n",
+                    left + pad_x,
+                    xml_escape(&label)
+                )
+            };
             self.push_svg(&frag);
             self.cursor_y += 16.0;
         }
 
-        self.render_blocks(blocks, left + pad_x, (width - pad_x - 8.0).max(60.0), depth + 1);
+        let inner_left = if is_rtl { left + 8.0 } else { left + pad_x };
+        self.render_blocks(blocks, inner_left, (width - pad_x - 8.0).max(60.0), depth + 1);
         self.cursor_y += pad_y;
 
         let end_page = self.pages.len() - 1;
         let end_y = self.cursor_y;
         let bg_hex = color_hex(bg);
         let accent_hex = color_hex(accent);
+        let bar_x = if is_rtl { left + width - 3.2 } else { left };
 
         if start_page == end_page {
             let h = (end_y - start_y).max(16.0);
             let backdrop = format!(
                 "<rect x=\"{left:.2}\" y=\"{start_y:.2}\" width=\"{width:.2}\" height=\"{h:.2}\" rx=\"3\" fill=\"{bg_hex}\"/>\n\
-                 <rect x=\"{left:.2}\" y=\"{start_y:.2}\" width=\"3.2\" height=\"{h:.2}\" rx=\"1.5\" fill=\"{accent_hex}\"/>\n"
+                 <rect x=\"{bar_x:.2}\" y=\"{start_y:.2}\" width=\"3.2\" height=\"{h:.2}\" rx=\"1.5\" fill=\"{accent_hex}\"/>\n"
             );
             self.pages[start_page]
                 .svg_body
@@ -694,7 +810,7 @@ impl<'a> PdfLayouter<'a> {
             let h0 = (self.content_bottom() - start_y).max(16.0);
             let b0 = format!(
                 "<rect x=\"{left:.2}\" y=\"{start_y:.2}\" width=\"{width:.2}\" height=\"{h0:.2}\" rx=\"3\" fill=\"{bg_hex}\"/>\n\
-                 <rect x=\"{left:.2}\" y=\"{start_y:.2}\" width=\"3.2\" height=\"{h0:.2}\" rx=\"1.5\" fill=\"{accent_hex}\"/>\n"
+                 <rect x=\"{bar_x:.2}\" y=\"{start_y:.2}\" width=\"3.2\" height=\"{h0:.2}\" rx=\"1.5\" fill=\"{accent_hex}\"/>\n"
             );
             self.pages[start_page].svg_body.insert_str(insert_pos, &b0);
 
@@ -713,7 +829,7 @@ impl<'a> PdfLayouter<'a> {
                     .map_or(0, |i| i + 1);
                 let bp = format!(
                     "<rect x=\"{left:.2}\" y=\"{py0:.2}\" width=\"{width:.2}\" height=\"{hp:.2}\" rx=\"3\" fill=\"{bg_hex}\"/>\n\
-                     <rect x=\"{left:.2}\" y=\"{py0:.2}\" width=\"3.2\" height=\"{hp:.2}\" rx=\"1.5\" fill=\"{accent_hex}\"/>\n"
+                     <rect x=\"{bar_x:.2}\" y=\"{py0:.2}\" width=\"3.2\" height=\"{hp:.2}\" rx=\"1.5\" fill=\"{accent_hex}\"/>\n"
                 );
                 self.pages[p].svg_body.insert_str(pos, &bp);
             }
@@ -950,6 +1066,7 @@ impl<'a> PdfLayouter<'a> {
                 left,
                 width,
                 Alignment::Left,
+                TextDir::Ltr,
             );
             return;
         };
@@ -990,12 +1107,14 @@ impl<'a> PdfLayouter<'a> {
                 italic: true,
                 ..PdfInlineStyle::default()
             };
+            let para_dir = self.detect_inlines_dir(&[Inline::Text(label.to_owned())]);
             self.render_inlines(
                 &[Inline::Text(format!("[Image: {label}]"))],
                 style,
                 left,
                 width,
-                self.block_align,
+                self.effective_align(para_dir),
+                para_dir,
             );
             return;
         };
@@ -1086,11 +1205,21 @@ impl<'a> PdfLayouter<'a> {
 
         let col_widths = distribute_pdf_column_widths(&natural, &min_col, width);
         let table_w: f32 = col_widths.iter().sum();
-        let mut col_x = Vec::with_capacity(col_count);
-        let mut acc = 0.0;
-        for &w in &col_widths {
-            col_x.push(acc);
-            acc += w;
+        let table_dir = self.detect_table_dir(headers, rows);
+        let table_rtl = table_dir.is_rtl();
+        let mut col_x = vec![0.0_f32; col_count];
+        if table_rtl {
+            let mut acc = table_w;
+            for col in 0..col_count {
+                acc -= col_widths[col];
+                col_x[col] = acc;
+            }
+        } else {
+            let mut acc = 0.0;
+            for col in 0..col_count {
+                col_x[col] = acc;
+                acc += col_widths[col];
+            }
         }
 
         let border_hex = color_hex(self.req.palette.preview.table_border.to_color32());
@@ -1131,6 +1260,7 @@ impl<'a> PdfLayouter<'a> {
                     header_bg,
                     pad_x,
                     pad_y,
+                    table_rtl,
                 );
                 slice_row_bottoms.push(self.cursor_y);
                 slice_has_header = true;
@@ -1153,6 +1283,7 @@ impl<'a> PdfLayouter<'a> {
                     row_bg,
                     pad_x,
                     pad_y,
+                    table_rtl,
                 );
                 slice_row_bottoms.push(self.cursor_y);
                 row_idx += 1;
@@ -1178,12 +1309,14 @@ impl<'a> PdfLayouter<'a> {
                         left + table_w
                     );
                 }
-                for &ox in col_x.iter().skip(1) {
-                    let x = left + ox;
-                    let _ = writeln!(
-                        grid,
-                        r#"<line x1="{x:.2}" y1="{slice_top:.2}" x2="{x:.2}" y2="{slice_bottom:.2}" stroke="{border_hex}" stroke-width="0.75"/>"#
-                    );
+                for &ox in &col_x {
+                    if ox > 0.5 && ox < table_w - 0.5 {
+                        let x = left + ox;
+                        let _ = writeln!(
+                            grid,
+                            r#"<line x1="{x:.2}" y1="{slice_top:.2}" x2="{x:.2}" y2="{slice_bottom:.2}" stroke="{border_hex}" stroke-width="0.75"/>"#
+                        );
+                    }
                 }
                 let _ = writeln!(
                     grid,
@@ -1210,22 +1343,28 @@ impl<'a> PdfLayouter<'a> {
         min_row_h: f32,
     ) -> PreparedTableRow {
         let mut cell_lines = Vec::with_capacity(col_widths.len());
+        let mut cell_dirs = Vec::with_capacity(col_widths.len());
         let mut max_content_h = (min_row_h - pad_y * 2.0).max(0.0);
 
         for (col, &cw) in col_widths.iter().enumerate() {
             let inner_w = (cw - pad_x * 2.0).max(16.0);
-            let lines = if let Some(inlines) = cells.get(col) {
-                self.wrap_inlines(inlines, style, inner_w)
+            let (lines, dir) = if let Some(inlines) = cells.get(col) {
+                (
+                    self.wrap_inlines(inlines, style, inner_w),
+                    self.detect_inlines_dir(inlines),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), TextDir::Ltr)
             };
             let h: f32 = lines.iter().map(|l| l.height).sum();
             max_content_h = max_content_h.max(h);
             cell_lines.push(lines);
+            cell_dirs.push(dir);
         }
 
         PreparedTableRow {
             cell_lines,
+            cell_dirs,
             height: max_content_h + pad_y * 2.0,
         }
     }
@@ -1241,6 +1380,7 @@ impl<'a> PdfLayouter<'a> {
         row_bg: Color32,
         pad_x: f32,
         pad_y: f32,
+        table_rtl: bool,
     ) {
         let row_top = self.cursor_y;
         let table_w: f32 = col_widths.iter().sum();
@@ -1254,10 +1394,21 @@ impl<'a> PdfLayouter<'a> {
         for (col, lines) in row.cell_lines.iter().enumerate() {
             let cell_left = table_left + col_x[col] + pad_x;
             let inner_w = (col_widths[col] - pad_x * 2.0).max(16.0);
-            let align = alignments.get(col).copied().unwrap_or(Alignment::Left);
+            let cell_dir = row.cell_dirs.get(col).copied().unwrap_or(TextDir::Ltr);
+            let raw_align = alignments.get(col).copied().unwrap_or(Alignment::None);
+            let align = match raw_align {
+                Alignment::None => {
+                    if table_rtl || cell_dir.is_rtl() {
+                        Alignment::Right
+                    } else {
+                        Alignment::Left
+                    }
+                }
+                other => other,
+            };
             let mut y = row_top + pad_y;
             for line in lines {
-                self.paint_wrapped_line(line, cell_left, y, inner_w, align);
+                self.paint_wrapped_line(line, cell_left, y, inner_w, align, cell_dir);
                 y += line.height;
             }
         }
@@ -1297,12 +1448,13 @@ impl<'a> PdfLayouter<'a> {
         left: f32,
         width: f32,
         align: Alignment,
+        base_dir: TextDir,
     ) {
         let lines = self.wrap_inlines(inlines, base_style, width);
         for line in &lines {
             self.ensure_space(line.height);
             let y = self.cursor_y;
-            self.paint_wrapped_line(line, left, y, width, align);
+            self.paint_wrapped_line(line, left, y, width, align, base_dir);
             self.cursor_y = y + line.height;
         }
     }
@@ -1425,6 +1577,7 @@ impl<'a> PdfLayouter<'a> {
         top_y: f32,
         max_width: f32,
         align: Alignment,
+        base_dir: TextDir,
     ) {
         let offset_x = match align {
             Alignment::Center => ((max_width - line.width) * 0.5).max(0.0),
@@ -1436,17 +1589,70 @@ impl<'a> PdfLayouter<'a> {
         let code_fg_hex = color_hex(self.req.palette.preview.inline_code_fg.to_color32());
         let link_hex = color_hex(self.req.palette.preview.link.to_color32());
 
+        let needs_bidi = base_dir.is_rtl()
+            || line.items.iter().any(|item| {
+                matches!(
+                    item,
+                    WrappedItem::Text { text, .. }
+                        if bidi::contains_rtl_char(text) || bidi::contains_bidi_control(text)
+                )
+            });
+
+        let visual_order: Vec<(usize, f32, bool)> = if needs_bidi {
+            let tagged: Vec<(String, usize)> = line
+                .items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| match item {
+                    WrappedItem::Text { text, style, .. } => {
+                        let key = if style.code || style.superscript || pdf_looks_like_url(text) {
+                            bidi::ltr_isolate(text)
+                        } else {
+                            text.clone()
+                        };
+                        (key, idx)
+                    }
+                    WrappedItem::Math { .. } => (bidi::ltr_isolate("x"), idx),
+                })
+                .collect();
+            let reordered = bidi::reorder_visual_items(tagged, base_dir);
+            let mut cur_x = 0.0_f32;
+            let mut out = Vec::with_capacity(reordered.len());
+            for (_key, idx, is_rtl_level) in reordered {
+                match &line.items[idx] {
+                    WrappedItem::Text { width, .. } => {
+                        out.push((idx, cur_x, is_rtl_level));
+                        cur_x += *width;
+                    }
+                    WrappedItem::Math { mbox, .. } => {
+                        out.push((idx, cur_x + 2.0, is_rtl_level));
+                        cur_x += mbox.width + 4.0;
+                    }
+                }
+            }
+            out
+        } else {
+            line.items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| match item {
+                    WrappedItem::Text { x, .. } => (idx, *x, false),
+                    WrappedItem::Math { x, .. } => (idx, *x, false),
+                })
+                .collect()
+        };
+
         let mut frag = String::new();
-        for item in &line.items {
-            match item {
+        for (idx, item_x, is_rtl_level) in visual_order {
+            match &line.items[idx] {
                 WrappedItem::Text {
-                    x,
                     width,
                     text,
                     style,
                     link_url,
+                    ..
                 } => {
-                    let draw_x = left + offset_x + *x;
+                    let draw_x = left + offset_x + item_x;
                     let fill_hex = if link_url.is_some() || style.superscript {
                         link_hex.clone()
                     } else if style.code {
@@ -1472,7 +1678,23 @@ impl<'a> PdfLayouter<'a> {
                         "normal"
                     };
 
-                    if style.code && !text.trim().is_empty() {
+                    let display_text = if needs_bidi {
+                        let cleaned = bidi::strip_bidi_controls(text);
+                        if is_rtl_level
+                            && !style.code
+                            && !style.superscript
+                            && !pdf_looks_like_url(&cleaned)
+                            && !bidi::contains_rtl_char(&cleaned)
+                        {
+                            mirror_odd_neutral_text(&cleaned)
+                        } else {
+                            cleaned
+                        }
+                    } else {
+                        text.clone()
+                    };
+
+                    if style.code && !display_text.trim().is_empty() {
                         let py = text_y - font_size * 0.92;
                         let ph = font_size * 1.24;
                         let _ = writeln!(
@@ -1486,10 +1708,10 @@ impl<'a> PdfLayouter<'a> {
                     let _ = writeln!(
                         frag,
                         r#"<text x="{draw_x:.2}" y="{text_y:.2}" font-family="{family}" font-size="{font_size:.2}" font-weight="{weight}" font-style="{fstyle}" fill="{fill_hex}" xml:space="preserve">{}</text>"#,
-                        xml_escape(text)
+                        xml_escape(&display_text)
                     );
 
-                    if style.strikethrough && !text.trim().is_empty() {
+                    if style.strikethrough && !display_text.trim().is_empty() {
                         let sy = baseline_y - font_size * 0.30;
                         let _ = writeln!(
                             frag,
@@ -1498,7 +1720,7 @@ impl<'a> PdfLayouter<'a> {
                         );
                     }
                     if let Some(url) = link_url
-                        && !text.trim().is_empty()
+                        && !display_text.trim().is_empty()
                     {
                         let uy = baseline_y + 1.6;
                         let _ = writeln!(
@@ -1515,8 +1737,8 @@ impl<'a> PdfLayouter<'a> {
                         );
                     }
                 }
-                WrappedItem::Math { x, mbox } => {
-                    let mx = left + offset_x + *x;
+                WrappedItem::Math { mbox, .. } => {
+                    let mx = left + offset_x + item_x;
                     let _ = writeln!(
                         frag,
                         r#"<g transform="translate({mx:.2},{baseline_y:.2})">{}</g>"#,
@@ -1694,7 +1916,36 @@ struct WrappedLine {
 
 struct PreparedTableRow {
     cell_lines: Vec<Vec<WrappedLine>>,
+    cell_dirs: Vec<TextDir>,
     height: f32,
+}
+
+fn pdf_looks_like_url(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("www.")
+}
+
+fn mirror_odd_neutral_text(text: &str) -> String {
+    text.chars()
+        .rev()
+        .map(|ch| unicode_bidi_mirroring::get_mirrored(ch).unwrap_or(ch))
+        .collect()
+}
+
+fn is_zero_width_rtl_mark_or_control(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0591..=0x05C7
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x200E..=0x200F
+            | 0x202A..=0x202E
+            | 0x2066..=0x2069
+    )
 }
 
 fn push_tokenized_words(
@@ -1761,12 +2012,18 @@ fn estimate_text_width(text: &str, font_size: f32, bold: bool, mono: bool) -> f3
     if mono {
         let mut units = 0.0_f32;
         for ch in text.chars() {
+            if is_zero_width_rtl_mark_or_control(ch) {
+                continue;
+            }
             units += if is_cjk_breakable(ch) { 1.05 } else { 0.56 };
         }
         return units * font_size;
     }
     let mut units = 0.0_f32;
     for ch in text.chars() {
+        if is_zero_width_rtl_mark_or_control(ch) {
+            continue;
+        }
         units += match ch {
             ' ' => 0.28,
             'i' | 'l' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.27,
@@ -3620,5 +3877,86 @@ flowchart LR
             non_white > 10_000,
             "standalone Mermaid PDF appears blank (only {non_white} non-white pixels)"
         );
+    }
+
+    #[test]
+    fn rtl_pdf_svg_layout_mirrors_blockquote_list_word_order_and_ignores_diacritics() {
+        let registry = ThemeRegistry::new_with_builtins();
+        let palette = registry.get("github_light").clone();
+
+        // 1. Zero-width combining marks must not inflate width estimates.
+        let ar_plain = estimate_text_width("مرحبا", 11.0, false, false);
+        let ar_harakat = estimate_text_width("مَرحَباً", 11.0, false, false);
+        assert!(
+            (ar_plain - ar_harakat).abs() < 1e-4,
+            "Arabic diacritics must be zero-width: plain={ar_plain}, harakat={ar_harakat}"
+        );
+        let he_plain = estimate_text_width("שלום", 11.0, false, false);
+        let he_niqqud = estimate_text_width("שָׁלוֹם", 11.0, false, false);
+        assert!(
+            (he_plain - he_niqqud).abs() < 1e-4,
+            "Hebrew niqqud must be zero-width: plain={he_plain}, niqqud={he_niqqud}"
+        );
+
+        // 2. Inspect generated SVG for RTL blockquote bar, RTL list marker, and RTL visual word order.
+        let md = "\
+الأولى الثانية
+
+> اقتباس عربي
+
+- بند أول
+";
+        let req = PdfExportRequest {
+            title: "RTL SVG".to_owned(),
+            content: md.to_owned(),
+            file_type: FileType::Markdown,
+            base_dir: None,
+            palette,
+            mermaid_style: MermaidStyleConfig::default(),
+            csv_delimiter: CsvDelimiter::Auto,
+            csv_has_header: true,
+            callout_labels: CalloutLabels::default(),
+        };
+        let (pages, _) = layout_markdown_pages(&req).expect("layout markdown pages");
+        let svg = &pages[0].svg_body;
+        let expected_right = MARGIN_X + (A4_PORTRAIT_W - 2.0 * MARGIN_X);
+
+        // Blockquote accent bar must sit at left + width - 3.2.
+        let expected_bar_x = format!("x=\"{:.2}\" y=\"", expected_right - 3.2);
+        assert!(
+            svg.contains(&expected_bar_x) && svg.contains("width=\"3.2\""),
+            "expected RTL blockquote bar at {expected_bar_x} in SVG:\n{svg}"
+        );
+
+        // List marker must sit at left + width - 3.0 with text-anchor="end".
+        let expected_marker_x = format!("x=\"{:.2}\"", expected_right - 3.0);
+        assert!(
+            svg.contains(&expected_marker_x) && svg.contains("text-anchor=\"end\""),
+            "expected RTL list marker at {expected_marker_x} with text-anchor=\"end\" in SVG:\n{svg}"
+        );
+
+        // Visual word order on RTL line "الأولى الثانية": "الثانية" must be placed at a smaller x
+        // (left) than "الأولى" (right).
+        let extract_text_x = |needle: &str| -> f32 {
+            let line = svg
+                .lines()
+                .find(|l| l.contains("<text ") && l.contains(needle))
+                .unwrap_or_else(|| panic!("expected <text> containing {needle:?} in SVG:\n{svg}"));
+            let after_x = line.split("x=\"").nth(1).expect("x attr");
+            let num = after_x.split('"').next().expect("x value");
+            num.parse::<f32>().expect("float x")
+        };
+        let x_first = extract_text_x("الأولى");
+        let x_second = extract_text_x("الثانية");
+        assert!(
+            x_second < x_first,
+            "RTL visual order: second logical word ({x_second}) must be left of first ({x_first})"
+        );
+
+        // 3. End-to-end PDF export succeeds cleanly with Arabic + Hebrew content.
+        let res = export_preview_to_pdf(&req).expect("RTL PDF export succeeds");
+        assert!(res.page_count >= 1);
+        assert!(res.bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(res.bytes.ends_with(b"%%EOF\n"));
     }
 }
