@@ -4389,11 +4389,11 @@ impl eframe::App for MyMdApp {
                         }
                         if splitter_resp.double_clicked() {
                             self.config.split_ratio = 0.5;
-                        } else if splitter_resp.dragged() {
-                            if let Some(pointer) = splitter_resp.interact_pointer_pos() {
-                                self.config.split_ratio =
-                                    compute_split_drag_ratio(avail, pointer.x, is_rtl);
-                            }
+                        } else if splitter_resp.dragged()
+                            && let Some(pointer) = splitter_resp.interact_pointer_pos()
+                        {
+                            self.config.split_ratio =
+                                compute_split_drag_ratio(avail, pointer.x, is_rtl);
                         }
 
                         let active_splitter = splitter_resp.hovered() || splitter_resp.dragged();
@@ -4835,13 +4835,7 @@ fn render_annotations(
     let hint = i18n.t("backlinks.annotations_hint");
     ui.add_space(6.0);
     if has_tags {
-        let chip_layout = if is_rtl {
-            egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true)
-        } else {
-            egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true)
-        };
-        let resp = ui
-            .with_layout(chip_layout, |ui| {
+        let resp = bidi::horizontal_wrapped_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let user_keys: Vec<String> =
                     annotations.tags.iter().map(|t| t.to_lowercase()).collect();
@@ -5228,11 +5222,6 @@ fn render_related_panel(
         palette.ui.accent.to_color32(),
         36,
     );
-    let chip_layout = if is_rtl {
-        egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true)
-    } else {
-        egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true)
-    };
     ScrollArea::vertical()
         .id_salt("mymd_related_scroll")
         .auto_shrink([false, false])
@@ -5266,7 +5255,7 @@ fn render_related_panel(
                         });
 
                         // Reason pills + anchor
-                        ui.with_layout(chip_layout, |ui| {
+                        bidi::horizontal_wrapped_row(ui, is_rtl, |ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
                             for reason in &item.reasons {
                                 let (label, accent) = match reason {

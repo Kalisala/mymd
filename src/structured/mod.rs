@@ -236,7 +236,7 @@ fn render_diagnostic_banner(
 
     frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.with_layout(bidi::row_layout(is_rtl).with_main_wrap(true), |ui| {
+        bidi::horizontal_wrapped_row(ui, is_rtl, |ui| {
             let line_raw = first.line.to_string();
             let col_raw = first.col.to_string();
             let line_str = if is_rtl {

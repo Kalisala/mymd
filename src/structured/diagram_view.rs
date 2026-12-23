@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use egui::emath::TSTransform;
 use egui::epaint::{CubicBezierShape, TextShape};
 use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect, RichText, Sense,
+    Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense,
     Stroke, TextFormat, Vec2,
 };
 
@@ -1137,7 +1137,7 @@ impl DiagramViewState {
 
         frame.show(&mut hud_ui, |ui| {
             // Keep internal `[ − | % | + | Fit ]` controls strictly LTR even when HUD is bottom-left in RTL.
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            bidi::horizontal_row(ui, false, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let font_sz = scaled_font(zoom, 11.5);
                 let fg = palette.ui.text_primary.to_color32();
@@ -1327,7 +1327,7 @@ fn render_window_banner(
 
     frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.with_layout(bidi::row_layout(is_rtl).with_main_wrap(true), |ui| {
+        bidi::horizontal_wrapped_row(ui, is_rtl, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
             let font_sz = scaled_font(zoom, 11.5);
             let notice = i18n.tf(

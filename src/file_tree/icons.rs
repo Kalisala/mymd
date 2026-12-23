@@ -192,7 +192,7 @@ pub fn render_sidebar_tab_bar(
             let total_gaps = gap * count.saturating_sub(1) as f32;
             let base_w = ((total_w - total_gaps) / count as f32).max(20.0);
 
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 let mut used = 0.0_f32;
                 for (idx, &(tab, label)) in tabs.iter().enumerate() {

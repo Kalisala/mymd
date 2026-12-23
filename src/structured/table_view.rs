@@ -457,7 +457,7 @@ impl TableViewState {
 
         frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.with_layout(bidi::row_layout(is_rtl).with_main_wrap(true), |ui| {
+            bidi::horizontal_wrapped_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(zoom.scaled(6.0).round(), 4.0);
                 let font_sz = scaled_font(zoom, 12.0);
 
@@ -940,7 +940,7 @@ fn render_table_header(
 
         let avail_name_w = (col_w - cell_pad_x * 2.0 - ind_w).max(8.0);
         let name_galley = if is_rtl {
-            let name_text = if bidi::contains_rtl_char(&col.name) {
+            let name_text = if bidi::needs_rtl_shaping(&col.name) {
                 col.name.clone()
             } else {
                 bidi::ltr_isolate(&col.name)
@@ -952,7 +952,7 @@ fn render_table_header(
                 text_color,
                 ui_dir,
             )
-        } else if bidi::contains_rtl_char(&col.name) {
+        } else if bidi::needs_rtl_shaping(&col.name) {
             ui_galley(
                 ui,
                 &col.name,
@@ -1328,7 +1328,7 @@ fn render_table_data_row(
                     text_color,
                 )
             }
-        } else if bidi::contains_rtl_char(cell_text) {
+        } else if bidi::needs_rtl_shaping(cell_text) {
             ui_galley(
                 ui,
                 cell_text,

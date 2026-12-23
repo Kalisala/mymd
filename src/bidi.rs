@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
-use egui::{Align, Align2, Layout, Rect, TextFormat, pos2};
+use egui::{Align, Align2, InnerResponse, Layout, Rect, TextFormat, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_bidi_mirroring::get_mirrored;
@@ -116,6 +116,19 @@ fn is_strong_rtl_char(ch: char) -> bool {
 /// Returns `true` if `text` contains any strong RTL character (`BidiClass::R` or `BidiClass::AL`).
 pub fn contains_rtl_char(text: &str) -> bool {
     text.chars().any(is_strong_rtl_char)
+}
+
+/// Arabic-Indic (`U+0660..=U+0669`) and Persian (`U+06F0..=U+06F9`) digits.
+#[inline]
+fn is_arabic_indic_digit(ch: char) -> bool {
+    matches!(ch, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}')
+}
+
+/// Returns `true` if `text` must go through the BiDi builder to shape correctly: it has strong RTL
+/// characters, or Arabic-Indic / Persian digits, which `harfrust` would otherwise paint backwards.
+pub fn needs_rtl_shaping(text: &str) -> bool {
+    text.chars()
+        .any(|ch| is_strong_rtl_char(ch) || is_arabic_indic_digit(ch))
 }
 
 /// Returns `true` if `text` contains any Arabic-block character.
@@ -371,6 +384,27 @@ fn emit_odd_neutral_sections(job: &mut LayoutJob, neutral: &str, format: &TextFo
     }
 }
 
+/// Push a slice that reads left to right. `harfrust` guesses right-to-left for a run of
+/// Arabic-Indic or Persian digits on their own (their script is Arabic), so each digit run gets its
+/// own section with its characters reversed, and the shaper's reversal restores the order.
+fn push_ltr_sections(job: &mut LayoutJob, text: &str, format: &TextFormat) {
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let digits = is_arabic_indic_digit(first);
+        let end = rest
+            .find(|ch| is_arabic_indic_digit(ch) != digits)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        if digits {
+            let reversed: String = run.chars().rev().collect();
+            push_section(job, &reversed, format.clone());
+        } else {
+            push_section(job, run, format.clone());
+        }
+        rest = tail;
+    }
+}
+
 /// Reorder a single logical line (no `'\n'`) into visual left-to-right `LayoutSection`s pushed
 /// directly into `job.sections` without merging adjacent sections.
 pub fn push_visual_line_sections(
@@ -451,7 +485,7 @@ pub fn push_visual_line_sections(
                     if cleaned.is_empty() {
                         continue;
                     }
-                    push_section(job, &cleaned, fmt.clone());
+                    push_ltr_sections(job, &cleaned, fmt);
                 }
             }
         }
@@ -722,7 +756,7 @@ pub fn build_bidi_layout_job(
         || fallback_dir == TextDir::Rtl
         || spans
             .iter()
-            .any(|s| contains_rtl_char(&s.text) || contains_bidi_control(&s.text));
+            .any(|s| needs_rtl_shaping(&s.text) || contains_bidi_control(&s.text));
 
     if !needs_bidi {
         let mut job = LayoutJob::default();
@@ -775,13 +809,16 @@ pub fn build_bidi_layout_job(
 pub fn layout_ui_text(text: &str, format: TextFormat, ui_dir: TextDir) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
-    job.halign = start_align(ui_dir.is_rtl());
+    // Always LEFT, so the galley spans `0..width`: buttons, checkboxes, menu atoms, text-edit hints
+    // and `painter.galley(left_top, ..)` call sites all position it by its left edge. `Label`
+    // overrides this from its layout, so RTL labels still align to the right.
+    job.halign = Align::LEFT;
 
     if text.is_empty() {
         return job;
     }
 
-    if !ui_dir.is_rtl() && !contains_rtl_char(text) {
+    if !ui_dir.is_rtl() && !needs_rtl_shaping(text) {
         let cleaned = strip_bidi_controls(text);
         if !cleaned.is_empty() {
             push_section(&mut job, &cleaned, format);
@@ -926,6 +963,48 @@ pub fn row_layout_top(rtl: bool) -> Layout {
     } else {
         Layout::left_to_right(Align::Min)
     }
+}
+
+/// Allocate one row the way `Ui::horizontal` does: full remaining width, `interact_size.y` tall
+/// (growing with content). A plain `ui.with_layout(..)` takes all remaining height instead.
+fn allocate_row<R>(
+    ui: &mut Ui,
+    layout: Layout,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<R> {
+    let size = vec2(
+        ui.available_size_before_wrap().x,
+        ui.spacing().interact_size.y,
+    );
+    ui.allocate_ui_with_layout(size, layout, add_contents)
+}
+
+/// Direction-aware `Ui::horizontal`.
+pub fn horizontal_row<R>(
+    ui: &mut Ui,
+    rtl: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<R> {
+    allocate_row(ui, row_layout(rtl), add_contents)
+}
+
+/// Direction-aware `Ui::horizontal_wrapped`.
+pub fn horizontal_wrapped_row<R>(
+    ui: &mut Ui,
+    rtl: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<R> {
+    allocate_row(ui, row_layout(rtl).with_main_wrap(true), add_contents)
+}
+
+/// Direction-aware `Ui::horizontal_top`.
+pub fn horizontal_top_row<R>(
+    ui: &mut Ui,
+    rtl: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<R> {
+    let size = ui.available_size_before_wrap();
+    ui.allocate_ui_with_layout(size, row_layout_top(rtl), add_contents)
 }
 
 pub fn start_align(rtl: bool) -> Align {
@@ -1098,7 +1177,7 @@ mod tests {
         assert_contiguous_sections(&job);
         assert!(!contains_bidi_control(&job.text));
         assert_eq!(section_texts(&job), vec!["(", "Ctrl+S", ") ", "حفظ"]);
-        assert_eq!(job.halign, Align::RIGHT);
+        assert_eq!(job.halign, Align::LEFT);
     }
 
     #[test]

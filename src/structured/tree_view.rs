@@ -344,7 +344,7 @@ impl TreeViewState {
 
         frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing.x = zoom.scaled(6.0).round();
                 let font_sz = scaled_font(zoom, 12.0);
                 let search_w = (ui.available_width() * 0.42).clamp(110.0, zoom.scaled(220.0));
@@ -887,11 +887,11 @@ fn render_tree_row(
             Pos2::new(x, row_rect.top()),
             Pos2::new(text_right_limit, row_rect.bottom()),
         );
-        let has_rtl_data = bidi::contains_rtl_char(&row.display_label)
+        let has_rtl_data = bidi::needs_rtl_shaping(&row.display_label)
             || row
                 .value_preview
                 .as_deref()
-                .is_some_and(bidi::contains_rtl_char);
+                .is_some_and(bidi::needs_rtl_shaping);
 
         let text_w = if has_rtl_data {
             // Keep `key: value` strictly LTR while shaping Arabic/Hebrew keys or string values

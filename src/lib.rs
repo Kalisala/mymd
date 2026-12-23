@@ -14,6 +14,8 @@ pub mod launch;
 pub mod model;
 pub mod preview;
 pub mod remote_images;
+#[cfg(test)]
+mod rtl_paint_tests;
 pub mod safe_save;
 pub mod session;
 pub mod shell_integration;

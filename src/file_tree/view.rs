@@ -280,7 +280,7 @@ fn path_bar(
         }
     }
 
-    ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+    bidi::horizontal_row(ui, is_rtl, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let parent = tree.root().and_then(Path::parent).map(Path::to_path_buf);
         if icon_button(
@@ -367,7 +367,7 @@ fn filter_bar(ui: &mut Ui, tree: &mut FileTree, palette: &ThemePalette, i18n: &I
     let has_text = !tree.filter.is_empty();
     let clear_reserve = if has_text { 26.0 } else { 0.0 };
 
-    ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+    bidi::horizontal_row(ui, is_rtl, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let (icon_rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
         let icon_color = if tree.is_filtered() {
@@ -872,7 +872,7 @@ fn create_field(
                     ui_dir,
                 ));
             });
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::hover());
                 paint_icon(ui, icon, rect.center(), 15.0, palette.ui.accent.to_color32());
                 inline_edit_field(ui, tree, palette, i18n, actions);

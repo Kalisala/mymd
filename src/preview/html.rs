@@ -777,7 +777,7 @@ fn element_dir(attrs: &[(String, String)]) -> Option<DirHint> {
             if !prop.trim().eq_ignore_ascii_case("direction") {
                 return None;
             }
-            let token = value.trim().split_whitespace().next()?;
+            let token = value.split_whitespace().next()?;
             match token.to_ascii_lowercase().as_str() {
                 "rtl" => Some(DirHint::Rtl),
                 "ltr" => Some(DirHint::Ltr),

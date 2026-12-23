@@ -5,7 +5,7 @@ use std::time::Instant;
 use egui::containers::menu::MenuConfig;
 use egui::text::LayoutJob;
 use egui::{
-    Align, Atom, AtomKind, AtomPaintArgs, Button, Color32, CornerRadius, FontId, Frame, Id,
+    Atom, AtomKind, AtomPaintArgs, Button, Color32, CornerRadius, FontId, Frame, Id,
     IntoSizedResult, Label, Margin, Modal, Order, Popup, PopupCloseBehavior, Rect, RectAlign,
     RichText, ScrollArea, Sense, SizedAtomKind, Stroke, TextFormat, TextWrapMode, Ui, UiKind,
     UiStackInfo, Vec2, WidgetText, pos2, vec2,
@@ -67,7 +67,7 @@ pub const THIRD_PARTY_NOTICES_TEXT: &str = include_str!("../THIRD_PARTY_NOTICES.
 
 #[inline]
 fn needs_ui_bidi_shaping(text: &str, ui_dir: TextDir) -> bool {
-    ui_dir.is_rtl() || bidi::contains_rtl_char(text) || bidi::contains_bidi_control(text)
+    ui_dir.is_rtl() || bidi::needs_rtl_shaping(text) || bidi::contains_bidi_control(text)
 }
 
 /// Build a BiDi-shaped `WidgetText` for single-line (or explicit-`\n`) localized UI text.
@@ -203,6 +203,14 @@ pub(crate) fn with_disabled_tooltip(
     } else {
         response.on_disabled_hover_text(text)
     }
+}
+
+/// The three controls of the status-bar zoom pill.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZoomPart {
+    Out,
+    Reset,
+    In,
 }
 
 /// Whether the compact status-bar Markdown content direction pill should be visible.
@@ -3850,7 +3858,7 @@ fn render_font_picker(
 
             // 1. Segmented area switcher: Editor (Monospace) vs Preview
             let tab_w = ((ui.available_width() - 6.0) * 0.5).max(120.0);
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (tab, title_key, current_name) in [
                     (FontPickerTab::Editor, "fonts.section_editor", editor_label),
@@ -3945,7 +3953,7 @@ fn render_font_picker(
             };
             let count_str = entries.len().to_string();
             let count_label = i18n.tf("fonts.count", &[("count", &count_str)]);
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 ui.label(ui_widget_text(
                     i18n.t(hint_key),
                     FontId::proportional(11.0),
@@ -3965,7 +3973,7 @@ fn render_font_picker(
             ui.add_space(4.0);
 
             // 3. Search / filter input (TextEdit right + Close left in RTL)
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 let clear_reserve = if picker_state.filter.is_empty() { 0.0 } else { 28.0 };
                 let input_w = (ui.available_width() - clear_reserve).max(160.0);
                 let hint_widget = ui_widget_text(
@@ -4115,7 +4123,7 @@ fn render_font_picker(
             ui.separator();
 
             // 5. Footer actions: Refresh (start/right in RTL) & Reset (end/left in RTL)
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 let refresh_btn = Button::new(ui_widget_text(
                     i18n.t("fonts.refresh"),
                     FontId::proportional(11.5),
@@ -5566,7 +5574,7 @@ pub fn render_status_bar(
         .data(|d| d.get_temp::<f32>(reserve_id))
         .unwrap_or(STATUS_RESERVED_FALLBACK);
 
-    ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+    bidi::horizontal_row(ui, is_rtl, |ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let bar_total_w = ui.available_width();
 
@@ -5709,64 +5717,74 @@ pub fn render_status_bar(
             };
             ui.spacing_mut().item_spacing.x = 6.0;
 
-            // Zoom Pill: interior is ALWAYS strictly LTR [ − | 100% | + ]
+            // Zoom Pill: visual order is ALWAYS [ − | 100% | + ]
             Frame::new()
                 .fill(ui_colors.bg_elevated.to_color32())
                 .stroke(Stroke::new(1.0, ui_colors.border.to_color32()))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(5, 2))
                 .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().button_padding = vec2(6.0, 2.0);
 
-                        let can_zoom_in = zoom.factor < MAX_ZOOM - 1e-4;
-                        let can_zoom_out = zoom.factor > MIN_ZOOM + 1e-4;
+                    let can_zoom_in = zoom.factor < MAX_ZOOM - 1e-4;
+                    let can_zoom_out = zoom.factor > MIN_ZOOM + 1e-4;
 
-                        let minus_btn = Button::new(ui_icons::atom(
-                            UiIcon::Minus,
-                            12.0,
-                            ui_colors.text_primary.to_color32(),
-                        ))
-                        .frame_when_inactive(false)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(18.0, 18.0));
-                        let minus_resp = ui.add_enabled(can_zoom_out, minus_btn);
-                        if with_tooltip(minus_resp, i18n.t("status_bar.zoom_out_tooltip"), ui_dir)
-                            .clicked()
-                        {
-                            actions.push(ToolbarAction::ZoomOut);
+                    // The pill inherits the end cluster's direction, so a right-to-left
+                    // parent gets the parts back to front. A nested left-to-right layout
+                    // would instead start at the far left of the remaining row.
+                    let mut parts = [ZoomPart::Out, ZoomPart::Reset, ZoomPart::In];
+                    if ui.layout().prefer_right_to_left() {
+                        parts.reverse();
+                    }
+                    for part in parts {
+                        let (resp, tooltip_key, action) = match part {
+                            ZoomPart::Reset => {
+                                let pct_btn = Button::new(
+                                    RichText::new(format!("{}%", zoom.percent()))
+                                        .size(12.0)
+                                        .color(ui_colors.text_primary.to_color32()),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                (
+                                    ui.add(pct_btn),
+                                    "status_bar.zoom_reset_tooltip",
+                                    ToolbarAction::ZoomReset,
+                                )
+                            }
+                            ZoomPart::Out | ZoomPart::In => {
+                                let (icon, enabled, tooltip_key, action) =
+                                    if part == ZoomPart::Out {
+                                        (
+                                            UiIcon::Minus,
+                                            can_zoom_out,
+                                            "status_bar.zoom_out_tooltip",
+                                            ToolbarAction::ZoomOut,
+                                        )
+                                    } else {
+                                        (
+                                            UiIcon::Plus,
+                                            can_zoom_in,
+                                            "status_bar.zoom_in_tooltip",
+                                            ToolbarAction::ZoomIn,
+                                        )
+                                    };
+                                let btn = Button::new(ui_icons::atom(
+                                    icon,
+                                    12.0,
+                                    ui_colors.text_primary.to_color32(),
+                                ))
+                                .frame_when_inactive(false)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(18.0, 18.0));
+                                (ui.add_enabled(enabled, btn), tooltip_key, action)
+                            }
+                        };
+                        if with_tooltip(resp, i18n.t(tooltip_key), ui_dir).clicked() {
+                            actions.push(action);
                         }
-
-                        let pct_btn = Button::new(
-                            RichText::new(format!("{}%", zoom.percent()))
-                                .size(12.0)
-                                .color(ui_colors.text_primary.to_color32()),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE);
-                        let pct_resp = ui.add(pct_btn);
-                        if with_tooltip(pct_resp, i18n.t("status_bar.zoom_reset_tooltip"), ui_dir)
-                            .clicked()
-                        {
-                            actions.push(ToolbarAction::ZoomReset);
-                        }
-
-                        let plus_btn = Button::new(ui_icons::atom(
-                            UiIcon::Plus,
-                            12.0,
-                            ui_colors.text_primary.to_color32(),
-                        ))
-                        .frame_when_inactive(false)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(18.0, 18.0));
-                        let plus_resp = ui.add_enabled(can_zoom_in, plus_btn);
-                        if with_tooltip(plus_resp, i18n.t("status_bar.zoom_in_tooltip"), ui_dir)
-                            .clicked()
-                        {
-                            actions.push(ToolbarAction::ZoomIn);
-                        }
-                    });
+                    }
                 });
 
             status_sep(ui, ui_colors.border.to_color32());
@@ -6132,7 +6150,7 @@ fn render_update_status_item(
     status_sep(ui, palette.ui.border.to_color32());
 
     let mut clicked = false;
-    ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+    bidi::horizontal_row(ui, is_rtl, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         if vis.show_spinner {
             ui.add(egui::Spinner::new().size(11.0).color(vis.dot_color));
@@ -6400,19 +6418,13 @@ pub fn render_disk_conflict_banner(
     let bg = palette.ui.bg_elevated.to_color32();
     let text_primary = palette.ui.text_primary.to_color32();
 
-    let banner_layout = if is_rtl {
-        egui::Layout::right_to_left(Align::Min).with_main_wrap(true)
-    } else {
-        egui::Layout::left_to_right(Align::Min).with_main_wrap(true)
-    };
-
     Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, warn.linear_multiply(0.6)))
         .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.with_layout(banner_layout, |ui| {
+            bidi::horizontal_wrapped_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new("!").strong().size(13.0).color(warn));
                 let msg = i18n.tf("session.disk_conflict_banner", &[("name", file_name)]);
@@ -6471,7 +6483,7 @@ pub fn render_about_modal(
             ui.set_max_width(640.0);
 
             // Header: title + version badge
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 ui.label(ui_widget_text(
                     i18n.t("about.title"),
                     FontId::proportional(18.0),
@@ -6496,12 +6508,7 @@ pub fn render_about_modal(
             });
 
             ui.add_space(6.0);
-            let meta_layout = if is_rtl {
-                egui::Layout::right_to_left(Align::Min).with_main_wrap(true)
-            } else {
-                egui::Layout::left_to_right(Align::Min).with_main_wrap(true)
-            };
-            ui.with_layout(meta_layout, |ui| {
+            bidi::horizontal_wrapped_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let author_text = i18n.tf("about.author", &[("author", APP_AUTHOR)]);
                 ui.label(ui_widget_text(
@@ -6527,7 +6534,7 @@ pub fn render_about_modal(
             ui.add_space(12.0);
 
             // Tab switcher: License | Third-Party Notices
-            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+            bidi::horizontal_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (tab, key) in [
                     (AboutTab::License, "about.tab_license"),
@@ -6567,7 +6574,7 @@ pub fn render_about_modal(
 
             // Optional filter bar for Third-Party Notices
             if *active_tab == AboutTab::ThirdPartyNotices {
-                ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+                bidi::horizontal_row(ui, is_rtl, |ui| {
                     let hint = ui_widget_text(
                         i18n.t("about.filter_tpn_hint"),
                         FontId::proportional(12.5),
@@ -6824,7 +6831,7 @@ pub fn render_zen_hud_pill(
                 .show(ui, |ui| {
                     // LTR: [Sun/Moon | ZenExit + Exit Zen (Esc)]
                     // RTL: [Exit Zen (Esc) + ZenExit | Sun/Moon]
-                    ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+                    bidi::horizontal_row(ui, is_rtl, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
                         // Quick Light/Dark mode toggle
@@ -6981,7 +6988,7 @@ pub fn render_toasts(
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_max_width(340.0);
-                        ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+                        bidi::horizontal_row(ui, is_rtl, |ui| {
                             let (dot_rect, _) =
                                 ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
                             ui.painter().circle_filled(dot_rect.center(), 4.0, accent_alpha);
@@ -7095,7 +7102,7 @@ pub fn render_update_toast(
                     };
 
                     // Header row: [spinner?] [badge] ... [×] (mirrored in RTL so × is on left edge)
-                    ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+                    bidi::horizontal_row(ui, is_rtl, |ui| {
                         if show_spinner {
                             ui.add(egui::Spinner::new().size(13.0).color(accent_color));
                         }
@@ -7579,6 +7586,7 @@ pub fn render_update_notes_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Align;
 
     const ALL_TOOLBAR_ICONS: &[ToolbarIcon] = &[
         ToolbarIcon::File,
@@ -8605,7 +8613,7 @@ mod tests {
             WidgetText::LayoutJob(job) => {
                 assert!(!bidi::contains_bidi_control(&job.text));
                 assert!(job.text.contains("Esc"));
-                assert_eq!(job.halign, Align::RIGHT);
+                assert_eq!(job.halign, Align::LEFT);
             }
             other => panic!("expected LayoutJob for RTL text, got {other:?}"),
         }

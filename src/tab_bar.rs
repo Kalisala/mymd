@@ -304,7 +304,7 @@ pub fn render_tab_bar(
                                     pos2(text_left, rect.min.y),
                                     pos2(text_right.max(text_left), rect.max.y),
                                 );
-                                let galley = if bidi::contains_rtl_char(title) {
+                                let galley = if bidi::needs_rtl_shaping(title) {
                                     if tab.is_loaded() {
                                         ui_galley(ui, title, font_id.clone(), title_color, ui_dir)
                                     } else {

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -162,7 +164,12 @@ struct PdfLayouter<'a> {
     block_align: Alignment,
     /// Direction hint for headings, paragraphs, lists, blockquotes, and tables.
     block_dir: DirHint,
+    /// Shaped advance widths for RTL lines.
+    measured: RefCell<HashMap<MeasureKey, f32>>,
 }
+
+/// Text, font size bits, bold, italic and mono.
+type MeasureKey = (String, u32, bool, bool, bool);
 
 impl<'a> PdfLayouter<'a> {
     fn new(req: &'a PdfExportRequest, page_w: f32, page_h: f32) -> Self {
@@ -176,6 +183,7 @@ impl<'a> PdfLayouter<'a> {
             cursor_y: MARGIN_TOP,
             block_align: Alignment::None,
             block_dir: req.callout_labels.content_direction,
+            measured: RefCell::new(HashMap::new()),
         };
         layouter.start_new_page();
         layouter
@@ -1465,7 +1473,24 @@ impl<'a> PdfLayouter<'a> {
         base_style: PdfInlineStyle,
         max_width: f32,
     ) -> Vec<WrappedLine> {
-        let atoms = self.inlines_to_atoms(inlines, base_style);
+        let mut atoms = self.inlines_to_atoms(inlines, base_style);
+        // The estimate is too far off for Arabic and Hebrew: a wide guess opens a gap and a narrow
+        // one swallows the space next to it. Measure the shaped words of RTL paragraphs instead.
+        let has_rtl = atoms.iter().any(
+            |a| matches!(a, InlineAtom::Word { text, .. } if bidi::contains_rtl_char(text)),
+        );
+        if has_rtl {
+            for atom in &mut atoms {
+                if let InlineAtom::Word {
+                    text, style, width, ..
+                } = atom
+                    && !style.code
+                    && !style.superscript
+                {
+                    *width = self.measure_word(text, *style);
+                }
+            }
+        }
         let mut lines = Vec::new();
         let mut cur_items: Vec<WrappedItem> = Vec::new();
         let mut cur_x = 0.0_f32;
@@ -1579,11 +1604,6 @@ impl<'a> PdfLayouter<'a> {
         align: Alignment,
         base_dir: TextDir,
     ) {
-        let offset_x = match align {
-            Alignment::Center => ((max_width - line.width) * 0.5).max(0.0),
-            Alignment::Right => (max_width - line.width).max(0.0),
-            Alignment::None | Alignment::Left => 0.0,
-        };
         let baseline_y = top_y + line.ascent;
         let code_bg_hex = color_hex(self.req.palette.preview.inline_code_bg.to_color32());
         let code_fg_hex = color_hex(self.req.palette.preview.inline_code_fg.to_color32());
@@ -1598,60 +1618,43 @@ impl<'a> PdfLayouter<'a> {
                 )
             });
 
-        let visual_order: Vec<(usize, f32, bool)> = if needs_bidi {
-            let tagged: Vec<(String, usize)> = line
+        let (visual_order, line_width) = if needs_bidi {
+            self.visual_line_parts(line, base_dir)
+        } else {
+            let parts = line
                 .items
                 .iter()
                 .enumerate()
                 .map(|(idx, item)| match item {
-                    WrappedItem::Text { text, style, .. } => {
-                        let key = if style.code || style.superscript || pdf_looks_like_url(text) {
-                            bidi::ltr_isolate(text)
-                        } else {
-                            text.clone()
-                        };
-                        (key, idx)
-                    }
-                    WrappedItem::Math { .. } => (bidi::ltr_isolate("x"), idx),
+                    WrappedItem::Text {
+                        x, width, text, ..
+                    } => LinePart::new(idx, *x, *width, text.clone()),
+                    WrappedItem::Math { x, .. } => LinePart::new(idx, *x, 0.0, String::new()),
                 })
-                .collect();
-            let reordered = bidi::reorder_visual_items(tagged, base_dir);
-            let mut cur_x = 0.0_f32;
-            let mut out = Vec::with_capacity(reordered.len());
-            for (_key, idx, is_rtl_level) in reordered {
-                match &line.items[idx] {
-                    WrappedItem::Text { width, .. } => {
-                        out.push((idx, cur_x, is_rtl_level));
-                        cur_x += *width;
-                    }
-                    WrappedItem::Math { mbox, .. } => {
-                        out.push((idx, cur_x + 2.0, is_rtl_level));
-                        cur_x += mbox.width + 4.0;
-                    }
-                }
-            }
-            out
-        } else {
-            line.items
-                .iter()
-                .enumerate()
-                .map(|(idx, item)| match item {
-                    WrappedItem::Text { x, .. } => (idx, *x, false),
-                    WrappedItem::Math { x, .. } => (idx, *x, false),
-                })
-                .collect()
+                .collect::<Vec<_>>();
+            (parts, line.width)
+        };
+        let offset_x = match align {
+            Alignment::Center => ((max_width - line_width) * 0.5).max(0.0),
+            Alignment::Right => (max_width - line_width).max(0.0),
+            Alignment::None | Alignment::Left => 0.0,
         };
 
         let mut frag = String::new();
-        for (idx, item_x, is_rtl_level) in visual_order {
+        for LinePart {
+            item: idx,
+            x: item_x,
+            width,
+            text,
+            is_rtl_level,
+        } in visual_order
+        {
             match &line.items[idx] {
                 WrappedItem::Text {
-                    width,
-                    text,
-                    style,
-                    link_url,
-                    ..
+                    style, link_url, ..
                 } => {
+                    let width = &width;
+                    let text = &text;
                     let draw_x = left + offset_x + item_x;
                     let fill_hex = if link_url.is_some() || style.superscript {
                         link_hex.clone()
@@ -1748,6 +1751,79 @@ impl<'a> PdfLayouter<'a> {
             }
         }
         self.push_svg(&frag);
+    }
+
+    /// Split the words of one bidi line into punctuation and core parts, reorder them per UAX #9,
+    /// and place them left to right. Returns the parts and the line's painted width.
+    fn visual_line_parts(&self, line: &WrappedLine, base_dir: TextDir) -> (Vec<LinePart>, f32) {
+        let mut parts: Vec<(String, LinePart)> = Vec::with_capacity(line.items.len());
+        for (idx, item) in line.items.iter().enumerate() {
+            match item {
+                WrappedItem::Text {
+                    width, text, style, ..
+                } => {
+                    if style.code || style.superscript {
+                        parts.push((
+                            bidi::ltr_isolate(text),
+                            LinePart::new(idx, 0.0, *width, text.clone()),
+                        ));
+                        continue;
+                    }
+                    for seg in split_edge_punctuation(text) {
+                        let key = if pdf_looks_like_url(seg) {
+                            bidi::ltr_isolate(seg)
+                        } else {
+                            seg.to_owned()
+                        };
+                        let w = self.measure_word(seg, *style);
+                        parts.push((key, LinePart::new(idx, 0.0, w, seg.to_owned())));
+                    }
+                }
+                WrappedItem::Math { mbox, .. } => parts.push((
+                    bidi::ltr_isolate("x"),
+                    LinePart::new(idx, 0.0, mbox.width + 4.0, String::new()),
+                )),
+            }
+        }
+        // A space left at the logical end of a wrapped line would push an RTL line off its edge.
+        while parts.last().is_some_and(|(key, _)| key.trim().is_empty()) {
+            parts.pop();
+        }
+
+        let mut cur_x = 0.0_f32;
+        let placed = bidi::reorder_visual_items(parts, base_dir)
+            .into_iter()
+            .map(|(_, mut part, is_rtl_level)| {
+                let inset = match line.items[part.item] {
+                    WrappedItem::Math { .. } => 2.0,
+                    WrappedItem::Text { .. } => 0.0,
+                };
+                part.x = cur_x + inset;
+                part.is_rtl_level = is_rtl_level;
+                cur_x += part.width;
+                part
+            })
+            .collect();
+        (placed, cur_x)
+    }
+
+    /// Advance width of `text` as `usvg` will shape it, falling back to the estimate.
+    fn measure_word(&self, text: &str, style: PdfInlineStyle) -> f32 {
+        let key = (
+            text.to_owned(),
+            style.font_size.to_bits(),
+            style.bold,
+            style.italic,
+            style.code,
+        );
+        if let Some(width) = self.measured.borrow().get(&key) {
+            return *width;
+        }
+        let width = shaped_text_width(text, style).unwrap_or_else(|| {
+            estimate_text_width(text, style.font_size, style.bold, style.code)
+        });
+        self.measured.borrow_mut().insert(key, width);
+        width
     }
 
     fn inlines_to_atoms(&self, inlines: &[Inline], base_style: PdfInlineStyle) -> Vec<InlineAtom> {
@@ -1907,6 +1983,27 @@ enum WrappedItem {
     },
 }
 
+/// One painted piece of a wrapped line: `item` indexes `WrappedLine::items`.
+struct LinePart {
+    item: usize,
+    x: f32,
+    width: f32,
+    text: String,
+    is_rtl_level: bool,
+}
+
+impl LinePart {
+    fn new(item: usize, x: f32, width: f32, text: String) -> Self {
+        Self {
+            item,
+            x,
+            width,
+            text,
+            is_rtl_level: false,
+        }
+    }
+}
+
 struct WrappedLine {
     items: Vec<WrappedItem>,
     width: f32,
@@ -1929,11 +2026,72 @@ fn pdf_looks_like_url(text: &str) -> bool {
         || lower.starts_with("www.")
 }
 
+/// Mirror a punctuation atom that resolved to an RTL level. Atoms with letters or digits are
+/// returned unchanged: `usvg` shapes their characters itself, so reversing them would garble them.
 fn mirror_odd_neutral_text(text: &str) -> String {
+    if text.chars().any(char::is_alphanumeric) {
+        return text.to_owned();
+    }
     text.chars()
         .rev()
         .map(|ch| unicode_bidi_mirroring::get_mirrored(ch).unwrap_or(ch))
         .collect()
+}
+
+/// Split leading and trailing punctuation off a word, one part per character, so each takes its
+/// own UAX #9 level and can be mirrored without touching the word itself.
+fn split_edge_punctuation(word: &str) -> Vec<&str> {
+    let is_punct = |c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ':' | ';' | '.'
+                | '!' | '?' | '\u{060C}' | '\u{061B}' | '\u{061F}' | '\u{00AB}' | '\u{00BB}'
+                | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{2026}'
+        )
+    };
+    let core = word.trim_matches(is_punct);
+    if core.len() == word.len() {
+        return vec![word];
+    }
+    let start = word.len() - word.trim_start_matches(is_punct).len();
+    let chars = |range: std::ops::Range<usize>| {
+        let base = range.start;
+        word[range]
+            .char_indices()
+            .map(move |(i, c)| &word[base + i..base + i + c.len_utf8()])
+    };
+    let mut parts: Vec<&str> = chars(0..start).collect();
+    if !core.is_empty() {
+        parts.push(core);
+    }
+    parts.extend(chars(start + core.len()..word.len()));
+    parts
+}
+
+fn shaped_text_width(text: &str, style: PdfInlineStyle) -> Option<f32> {
+    let family = if style.code { MONO_FAMILY } else { SANS_FAMILY };
+    let weight = if style.bold { "bold" } else { "normal" };
+    let fstyle = if style.italic && !style.code {
+        "italic"
+    } else {
+        "normal"
+    };
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="100"><text x="0" y="60" font-family="{family}" font-size="{:.2}" font-weight="{weight}" font-style="{fstyle}" xml:space="preserve">{}</text></svg>"#,
+        style.font_size,
+        xml_escape(text)
+    );
+    // A non-ASCII probe picks the database with the Arabic and Hebrew fonts, which is the one the
+    // finished page is rendered with.
+    let opts = usvg::Options {
+        fontdb: Arc::clone(shared_fontdb_for_svg("\u{0627}")),
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_str(&svg, &opts).ok()?;
+    tree.root().children().iter().find_map(|node| match node {
+        usvg::Node::Text(text) => Some(text.bounding_box().width()),
+        _ => None,
+    })
 }
 
 fn is_zero_width_rtl_mark_or_control(ch: char) -> bool {
@@ -3958,5 +4116,105 @@ flowchart LR
         assert!(res.page_count >= 1);
         assert!(res.bytes.starts_with(b"%PDF-1.4\n"));
         assert!(res.bytes.ends_with(b"%%EOF\n"));
+    }
+
+    /// The words of the first page as `usvg` shapes them, left to right: text, left edge, right
+    /// edge. Blank atoms and the page number are left out.
+    fn rtl_page_words(markdown: &str) -> Vec<(String, f32, f32)> {
+        let req = PdfExportRequest {
+            title: "RTL words".to_owned(),
+            content: markdown.to_owned(),
+            file_type: FileType::Markdown,
+            base_dir: None,
+            palette: ThemeRegistry::new_with_builtins()
+                .get("github_light")
+                .clone(),
+            mermaid_style: MermaidStyleConfig::default(),
+            csv_delimiter: CsvDelimiter::Auto,
+            csv_has_header: true,
+            callout_labels: CalloutLabels::default(),
+        };
+        let (pages, _) = layout_markdown_pages(&req).expect("layout markdown pages");
+        let page = &pages[0];
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\">{}</svg>",
+            page.width, page.height, page.svg_body
+        );
+        let opts = usvg::Options {
+            fontdb: Arc::clone(shared_fontdb_for_svg(&svg)),
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_str(&svg, &opts).expect("page SVG parses");
+        let mut words: Vec<(String, f32, f32)> = tree
+            .root()
+            .children()
+            .iter()
+            .filter_map(|node| match node {
+                usvg::Node::Text(text) => {
+                    let content: String = text.chunks().iter().map(|c| c.text()).collect();
+                    let bbox = text.abs_bounding_box();
+                    (!content.trim().is_empty() && bbox.top() < page.height * 0.5)
+                        .then(|| (content, bbox.left(), bbox.right()))
+                }
+                _ => None,
+            })
+            .collect();
+        words.sort_by(|a, b| a.1.total_cmp(&b.1));
+        words
+    }
+
+    fn word_texts(words: &[(String, f32, f32)]) -> Vec<&str> {
+        words.iter().map(|w| w.0.as_str()).collect()
+    }
+
+    /// Words named in `spaced` must be one space apart; every other neighbour pair must touch.
+    fn assert_word_gaps(words: &[(String, f32, f32)], spaced: &[(usize, usize)]) {
+        // `usvg` drops a text node with nothing visible, so take the space from a pair of words.
+        let width = |text| shaped_text_width(text, PdfInlineStyle::default()).expect("width");
+        let space = width("a a") - width("aa");
+        for i in 0..words.len() - 1 {
+            let gap = words[i + 1].1 - words[i].2;
+            let expected = if spaced.contains(&(i, i + 1)) {
+                space
+            } else {
+                0.0
+            };
+            assert!(
+                (gap - expected).abs() < 1.0,
+                "gap between {:?} and {:?} is {gap}, expected {expected}: {words:?}",
+                words[i].0,
+                words[i + 1].0
+            );
+        }
+    }
+
+    #[test]
+    fn rtl_pdf_keeps_latin_and_digits_readable_inside_mirrored_parentheses() {
+        for (markdown, inner, first, last) in [
+            ("مرحبا (Rust) عالم", "Rust", "مرحبا", "عالم"),
+            ("السنة (2024) هنا", "2024", "السنة", "هنا"),
+        ] {
+            let words = rtl_page_words(markdown);
+            // Read left to right: the last word, "(", the Latin or digit run, ")", the first word.
+            assert_eq!(word_texts(&words), vec![last, "(", inner, ")", first]);
+            assert_word_gaps(&words, &[(0, 1), (3, 4)]);
+        }
+    }
+
+    #[test]
+    fn rtl_pdf_keeps_one_space_around_a_latin_link() {
+        let words = rtl_page_words("هذا رابط [GitHub](https://github.com) هنا");
+        assert_eq!(word_texts(&words), vec!["هنا", "GitHub", "رابط", "هذا"]);
+        assert_word_gaps(&words, &[(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn mirroring_never_reverses_letters_or_digits() {
+        assert_eq!(mirror_odd_neutral_text("Rust"), "Rust");
+        assert_eq!(mirror_odd_neutral_text("2024"), "2024");
+        assert_eq!(mirror_odd_neutral_text("("), ")");
+        assert_eq!(split_edge_punctuation("(2024)."), vec!["(", "2024", ")", "."]);
+        assert_eq!(split_edge_punctuation("e.g"), vec!["e.g"]);
+        assert_eq!(split_edge_punctuation("..."), vec![".", ".", "."]);
     }
 }

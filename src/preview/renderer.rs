@@ -828,7 +828,7 @@ fn render_block(
             let is_rtl = detect_blocks_dir(blocks, ctx).is_rtl();
             let row_w = ui.available_width().max(1.0);
 
-            ui.with_layout(bidi::row_layout_top(is_rtl), |ui| {
+            bidi::horizontal_top_row(ui, is_rtl, |ui| {
                 if is_rtl {
                     ui.set_min_width(row_w);
                 }
@@ -1033,7 +1033,7 @@ fn render_list(
             };
 
             let mut own_content_bottom = item_top;
-            ui.with_layout(bidi::row_layout_top(item_rtl), |ui| {
+            bidi::horizontal_top_row(ui, item_rtl, |ui| {
                 if item_rtl {
                     ui.set_min_width(list_w);
                 }
@@ -1269,7 +1269,7 @@ fn render_code_block(
             ui.set_min_width(ui.available_width());
 
             let ui_rtl = ctx.ui_dir.is_rtl();
-            ui.with_layout(bidi::row_layout(ui_rtl), |ui| {
+            bidi::horizontal_row(ui, ui_rtl, |ui| {
                 let label = lang.unwrap_or("text");
                 ui.label(
                     egui::RichText::new(label)
@@ -2214,21 +2214,21 @@ fn render_inlines(
         .explicit_align
         .unwrap_or_else(|| bidi::start_align(para_dir.is_rtl()));
 
-    if let Some(base_key) = cache_key {
-        if !has_interactive_inlines(inlines) {
-            let avail_w = ui.available_width().max(1.0);
-            let full_key = hash_value(&(
-                base_key,
-                avail_w.round() as u32,
-                align_tag(effective_align),
-                para_dir,
-                ctx.current_dir,
-            ));
-            if let Some(cached_job) = ctx.block_jobs.get(&full_key) {
-                let galley = ui.fonts_mut(|f| f.layout_job(cached_job.clone()));
-                place_galley_aligned(ui, galley, effective_align);
-                return;
-            }
+    if let Some(base_key) = cache_key
+        && !has_interactive_inlines(inlines)
+    {
+        let avail_w = ui.available_width().max(1.0);
+        let full_key = hash_value(&(
+            base_key,
+            avail_w.round() as u32,
+            align_tag(effective_align),
+            para_dir,
+            ctx.current_dir,
+        ));
+        if let Some(cached_job) = ctx.block_jobs.get(&full_key) {
+            let galley = ui.fonts_mut(|f| f.layout_job(cached_job.clone()));
+            place_galley_aligned(ui, galley, effective_align);
+            return;
         }
     }
 
@@ -2245,7 +2245,7 @@ fn render_inlines(
     if !has_interactive {
         let avail_w = ui.available_width().max(1.0);
         let para_needs_bidi = para_dir.is_rtl()
-            || bidi::contains_rtl_char(&plain)
+            || bidi::needs_rtl_shaping(&plain)
             || bidi::contains_bidi_control(&plain);
         let mut spans: Vec<StyledSpan> = Vec::with_capacity(runs.len());
         for run in &runs {
@@ -2349,7 +2349,7 @@ fn render_inline_line_wrapped(
     let line_needs_bidi = para_dir.is_rtl()
         || runs
             .iter()
-            .any(|r| bidi::contains_rtl_char(&r.text) || bidi::contains_bidi_control(&r.text));
+            .any(|r| bidi::needs_rtl_shaping(&r.text) || bidi::contains_bidi_control(&r.text));
 
     if line_needs_bidi {
         render_inline_line_wrapped_bidi(ui, runs, para_dir, effective_align, script, ctx);
@@ -2376,7 +2376,8 @@ fn render_inline_line_wrapped(
             }
         });
 
-    ui.horizontal_wrapped(|ui| {
+    // Explicitly left to right: this text is LTR even inside a right-aligned (RTL) block.
+    bidi::horizontal_wrapped_row(ui, false, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(0.0, ctx.zoom.scaled(3.0));
         if lead > 0.0 {
             ui.add_space(lead);
@@ -2502,15 +2503,15 @@ fn render_inline_line_wrapped_bidi(
             continue;
         }
 
-        for token in split_preserving_trailing_space(&run.text) {
-            if token.is_empty() {
-                continue;
-            }
-            let trimmed = token.trim_end_matches(' ');
-            let trailing = &token[trimmed.len()..];
-            let force_ltr = is_url_token(trimmed);
+        // Spaces are items of their own: left inside an LTR word's level, a trailing space would
+        // paint on the wrong side of the word in an RTL line.
+        for token in split_preserving_trailing_space(&run.text)
+            .into_iter()
+            .flat_map(split_edge_spaces)
+        {
+            let force_ltr = is_url_token(token);
             let bidi_text = if force_ltr {
-                format!("{}{}", bidi::ltr_isolate(trimmed), trailing)
+                bidi::ltr_isolate(token)
             } else {
                 token.to_owned()
             };
@@ -2539,16 +2540,29 @@ fn render_inline_line_wrapped_bidi(
     let mut wrapped_lines: Vec<Vec<(String, (BidiInlinePiece, f32))>> = Vec::new();
     let mut cur_line: Vec<(String, (BidiInlinePiece, f32))> = Vec::new();
     let mut cur_w = 0.0_f32;
+    let is_space = |piece: &BidiInlinePiece| {
+        matches!(piece, BidiInlinePiece::Text { text, .. } if text.trim().is_empty())
+    };
     for (bidi_text, piece, w) in logical_items {
-        if !cur_line.is_empty() && cur_w + w > avail_w {
+        let space = is_space(&piece);
+        if !space && !cur_line.is_empty() && cur_w + w > avail_w {
             wrapped_lines.push(std::mem::take(&mut cur_line));
             cur_w = 0.0;
+        }
+        if space && cur_line.is_empty() && !wrapped_lines.is_empty() {
+            continue;
         }
         cur_w += w;
         cur_line.push((bidi_text, (piece, w)));
     }
     if !cur_line.is_empty() {
         wrapped_lines.push(cur_line);
+    }
+    // A space left at the logical end of a line would push an RTL line off its edge.
+    for line in &mut wrapped_lines {
+        while line.last().is_some_and(|(_, (piece, _))| is_space(piece)) {
+            line.pop();
+        }
     }
 
     for (line_idx, line_items) in wrapped_lines.into_iter().enumerate() {
@@ -2563,7 +2577,7 @@ fn render_inline_line_wrapped_bidi(
             Align::Min => 0.0,
         };
 
-        ui.horizontal(|ui| {
+        bidi::horizontal_row(ui, false, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, ctx.zoom.scaled(3.0));
             if lead > 0.0 {
                 ui.add_space(lead);
@@ -2844,7 +2858,7 @@ fn append_tooltip_inlines(
     flatten_inlines(inlines, base_style, None, "", &mut runs);
     let plain = collect_plain_text(inlines);
     let script = detect_script_kind(&plain);
-    let needs_bidi = bidi::contains_rtl_char(&plain) || bidi::contains_bidi_control(&plain);
+    let needs_bidi = bidi::needs_rtl_shaping(&plain) || bidi::contains_bidi_control(&plain);
     for run in &runs {
         if *budget == 0 {
             *truncated = true;
@@ -3124,6 +3138,14 @@ fn emit_link_action(url: &str, ctx: &mut RenderContext<'_>) {
     } else {
         ctx.actions.push(PreviewAction::OpenUrl(url.to_owned()));
     }
+}
+
+/// Split one token into its leading spaces, word, and trailing spaces, dropping empty parts.
+fn split_edge_spaces(token: &str) -> impl Iterator<Item = &str> {
+    let is_space = |c: char| c.is_ascii_whitespace();
+    let (lead, rest) = token.split_at(token.len() - token.trim_start_matches(is_space).len());
+    let (word, trail) = rest.split_at(rest.trim_end_matches(is_space).len());
+    [lead, word, trail].into_iter().filter(|part| !part.is_empty())
 }
 
 fn split_preserving_trailing_space(text: &str) -> Vec<&str> {

@@ -181,7 +181,7 @@ fn render_header_bar(
         .stroke(Stroke::NONE)
         .show(ui, |ui| {
             ui.set_min_height(HEADER_BAR_H - 8.0);
-            ui.with_layout(bidi::row_layout(is_rtl).with_main_wrap(true), |ui| {
+            bidi::horizontal_wrapped_row(ui, is_rtl, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
 
                 // Pick comparison source buttons

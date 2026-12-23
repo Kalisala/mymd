@@ -1218,7 +1218,7 @@ pub(crate) fn render_mermaid_block(
                 egui::FontId::proportional(btn_font),
                 ctx.palette.ui.text_primary.to_color32(),
             );
-            ui.with_layout(crate::bidi::row_layout(ui_rtl), |ui| {
+            crate::bidi::horizontal_row(ui, ui_rtl, |ui| {
                 ui.label(
                     RichText::new("mermaid")
                         .size(scaled_font(ctx.zoom, 12.0))
@@ -3160,7 +3160,7 @@ pub fn render_mermaid_style_modal(
             ui.set_width(480.0);
 
             // Title row
-            ui.with_layout(crate::bidi::row_layout(is_rtl), |ui| {
+            crate::bidi::horizontal_row(ui, is_rtl, |ui| {
                 ui.label(crate::toolbar::ui_widget_text(
                     i18n.t("mermaid.custom_style_title"),
                     FontId::proportional(16.0),
@@ -3184,8 +3184,9 @@ pub fn render_mermaid_style_modal(
                 },
             );
             ui.add_space(4.0);
-            ui.with_layout(
-                crate::bidi::row_layout(is_rtl).with_main_wrap(true),
+            crate::bidi::horizontal_wrapped_row(
+                ui,
+                is_rtl,
                 |ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     for &preset in MermaidThemePreset::ALL {
@@ -3242,7 +3243,7 @@ pub fn render_mermaid_style_modal(
             ui.add_space(8.0);
 
             // Enable custom styling + utility buttons
-            ui.with_layout(crate::bidi::row_layout(is_rtl), |ui| {
+            crate::bidi::horizontal_row(ui, is_rtl, |ui| {
                 if ui
                     .checkbox(
                         &mut style.custom_enabled,
@@ -3398,7 +3399,7 @@ pub fn render_mermaid_style_modal(
             ui.add_space(14.0);
 
             // Footer actions (flipped to left_to_right inner in RTL)
-            ui.with_layout(crate::bidi::row_layout(is_rtl), |ui| {
+            crate::bidi::horizontal_row(ui, is_rtl, |ui| {
                 let embed_btn = Button::new(crate::toolbar::ui_widget_text(
                     i18n.t("mermaid.embed_init"),
                     egui::TextStyle::Button.resolve(ui.style()),
