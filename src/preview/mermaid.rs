@@ -3114,12 +3114,14 @@ fn edit_rgb_color_row(
     label: &str,
     color: &mut RgbColor,
     palette: &ThemePalette,
+    ui_dir: crate::bidi::TextDir,
 ) {
-    ui.label(
-        RichText::new(label)
-            .size(12.5)
-            .color(palette.ui.text_primary.to_color32()),
-    );
+    ui.label(crate::toolbar::ui_widget_text(
+        label,
+        FontId::proportional(12.5),
+        palette.ui.text_primary.to_color32(),
+        ui_dir,
+    ));
     ui.horizontal(|ui| {
         let mut srgb = [color.r, color.g, color.b];
         if ui.color_edit_button_srgb(&mut srgb).changed() {
@@ -3143,6 +3145,8 @@ pub fn render_mermaid_style_modal(
     i18n: &I18n,
 ) -> Option<MermaidStyleModalAction> {
     let mut action = None;
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
 
     let frame = Frame::new()
         .fill(app_palette.ui.bg_elevated.to_color32())
@@ -3156,81 +3160,98 @@ pub fn render_mermaid_style_modal(
             ui.set_width(480.0);
 
             // Title row
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(i18n.t("mermaid.custom_style_title"))
-                        .size(16.0)
-                        .strong()
-                        .color(app_palette.ui.text_primary.to_color32()),
-                );
+            ui.with_layout(crate::bidi::row_layout(is_rtl), |ui| {
+                ui.label(crate::toolbar::ui_widget_text(
+                    i18n.t("mermaid.custom_style_title"),
+                    FontId::proportional(16.0),
+                    app_palette.ui.text_primary.to_color32(),
+                    ui_dir,
+                ));
             });
 
             ui.add_space(10.0);
 
             // Base theme selector
-            ui.label(
-                RichText::new(i18n.t("mermaid.base_theme"))
-                    .size(12.0)
-                    .strong()
-                    .color(app_palette.ui.text_muted.to_color32()),
+            ui.with_layout(
+                egui::Layout::top_down(crate::bidi::start_align(is_rtl)),
+                |ui| {
+                    ui.label(crate::toolbar::ui_widget_text(
+                        i18n.t("mermaid.base_theme"),
+                        FontId::proportional(12.0),
+                        app_palette.ui.text_muted.to_color32(),
+                        ui_dir,
+                    ));
+                },
             );
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for &preset in MermaidThemePreset::ALL {
-                    let active = style.theme == preset;
-                    let (sw_bg, sw_accent) = preset.swatch_colors(app_palette);
-                    let fill = if active {
-                        app_palette.ui.selection_bg.to_color32()
-                    } else {
-                        app_palette.ui.bg_panel.to_color32()
-                    };
-                    let stroke = if active {
-                        Stroke::new(1.5, app_palette.ui.accent.to_color32())
-                    } else {
-                        Stroke::new(1.0, app_palette.ui.border.to_color32())
-                    };
-                    let label = i18n.t(preset.label_key());
-                    let btn = Button::new(
-                        RichText::new(format!("● {label}"))
-                            .size(12.5)
-                            .color(app_palette.ui.text_primary.to_color32()),
-                    )
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(6));
-                    let resp = ui.add(btn);
-                    // Paint miniature swatch over the leading bullet area for clarity
-                    let dot_center = pos2(resp.rect.left() + 11.0, resp.rect.center().y);
-                    ui.painter()
-                        .circle_filled(dot_center, 4.5, sw_bg.to_color32());
-                    ui.painter().circle_stroke(
-                        dot_center,
-                        4.5,
-                        Stroke::new(1.1, sw_accent.to_color32()),
-                    );
-                    if resp.clicked() {
-                        style.theme = preset;
-                        if !style.custom_enabled {
-                            style.seed_custom_from_preset(app_palette);
+            ui.with_layout(
+                crate::bidi::row_layout(is_rtl).with_main_wrap(true),
+                |ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for &preset in MermaidThemePreset::ALL {
+                        let active = style.theme == preset;
+                        let (sw_bg, sw_accent) = preset.swatch_colors(app_palette);
+                        let fill = if active {
+                            app_palette.ui.selection_bg.to_color32()
+                        } else {
+                            app_palette.ui.bg_panel.to_color32()
+                        };
+                        let stroke = if active {
+                            Stroke::new(1.5, app_palette.ui.accent.to_color32())
+                        } else {
+                            Stroke::new(1.0, app_palette.ui.border.to_color32())
+                        };
+                        let label = i18n.t(preset.label_key());
+                        let btn_text = format!("● {label}");
+                        let btn = Button::new(crate::toolbar::ui_widget_text(
+                            &btn_text,
+                            FontId::proportional(12.5),
+                            app_palette.ui.text_primary.to_color32(),
+                            ui_dir,
+                        ))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(6));
+                        let resp = ui.add(btn);
+                        // Paint miniature swatch over the leading bullet area for clarity
+                        let dot_x = if is_rtl {
+                            resp.rect.right() - 11.0
+                        } else {
+                            resp.rect.left() + 11.0
+                        };
+                        let dot_center = pos2(dot_x, resp.rect.center().y);
+                        ui.painter()
+                            .circle_filled(dot_center, 4.5, sw_bg.to_color32());
+                        ui.painter().circle_stroke(
+                            dot_center,
+                            4.5,
+                            Stroke::new(1.1, sw_accent.to_color32()),
+                        );
+                        if resp.clicked() {
+                            style.theme = preset;
+                            if !style.custom_enabled {
+                                style.seed_custom_from_preset(app_palette);
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
 
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
 
             // Enable custom styling + utility buttons
-            ui.horizontal(|ui| {
+            ui.with_layout(crate::bidi::row_layout(is_rtl), |ui| {
                 if ui
                     .checkbox(
                         &mut style.custom_enabled,
-                        RichText::new(i18n.t("mermaid.enable_custom"))
-                            .size(13.0)
-                            .strong()
-                            .color(app_palette.ui.text_primary.to_color32()),
+                        crate::toolbar::ui_widget_text(
+                            i18n.t("mermaid.enable_custom"),
+                            FontId::proportional(13.0),
+                            app_palette.ui.text_primary.to_color32(),
+                            ui_dir,
+                        ),
                     )
                     .changed()
                     && style.custom_enabled
@@ -3238,12 +3259,26 @@ pub fn render_mermaid_style_modal(
                     // Keep user's existing custom colors when toggling back on.
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(i18n.t("mermaid.reset_style")).clicked() {
+                ui.with_layout(crate::bidi::opposite_row_layout(is_rtl), |ui| {
+                    if ui
+                        .button(crate::toolbar::ui_menu_text(
+                            ui,
+                            i18n.t("mermaid.reset_style"),
+                            ui_dir,
+                        ))
+                        .clicked()
+                    {
                         style.custom_enabled = false;
                         style.seed_custom_from_preset(app_palette);
                     }
-                    if ui.button(i18n.t("mermaid.seed_from_theme")).clicked() {
+                    if ui
+                        .button(crate::toolbar::ui_menu_text(
+                            ui,
+                            i18n.t("mermaid.seed_from_theme"),
+                            ui_dir,
+                        ))
+                        .clicked()
+                    {
                         style.seed_custom_from_preset(app_palette);
                     }
                 });
@@ -3262,6 +3297,7 @@ pub fn render_mermaid_style_modal(
                             i18n.t("mermaid.primary_color"),
                             &mut style.primary_color,
                             app_palette,
+                            ui_dir,
                         );
                         ui.end_row();
 
@@ -3270,6 +3306,7 @@ pub fn render_mermaid_style_modal(
                             i18n.t("mermaid.border_color"),
                             &mut style.primary_border_color,
                             app_palette,
+                            ui_dir,
                         );
                         ui.end_row();
 
@@ -3278,6 +3315,7 @@ pub fn render_mermaid_style_modal(
                             i18n.t("mermaid.text_color"),
                             &mut style.primary_text_color,
                             app_palette,
+                            ui_dir,
                         );
                         ui.end_row();
 
@@ -3286,6 +3324,7 @@ pub fn render_mermaid_style_modal(
                             i18n.t("mermaid.line_color"),
                             &mut style.line_color,
                             app_palette,
+                            ui_dir,
                         );
                         ui.end_row();
 
@@ -3294,6 +3333,7 @@ pub fn render_mermaid_style_modal(
                             i18n.t("mermaid.secondary_color"),
                             &mut style.secondary_color,
                             app_palette,
+                            ui_dir,
                         );
                         ui.end_row();
 
@@ -3302,14 +3342,16 @@ pub fn render_mermaid_style_modal(
                             i18n.t("mermaid.edge_label_bg"),
                             &mut style.edge_label_bg,
                             app_palette,
+                            ui_dir,
                         );
                         ui.end_row();
 
-                        ui.label(
-                            RichText::new(i18n.t("mermaid.font_size"))
-                                .size(12.5)
-                                .color(app_palette.ui.text_primary.to_color32()),
-                        );
+                        ui.label(crate::toolbar::ui_widget_text(
+                            i18n.t("mermaid.font_size"),
+                            FontId::proportional(12.5),
+                            app_palette.ui.text_primary.to_color32(),
+                            ui_dir,
+                        ));
                         ui.add(
                             egui::Slider::new(&mut style.font_size, 10.0..=22.0)
                                 .step_by(1.0)
@@ -3322,11 +3364,16 @@ pub fn render_mermaid_style_modal(
             ui.add_space(10.0);
 
             // Directive preview
-            ui.label(
-                RichText::new(i18n.t("mermaid.init_preview"))
-                    .size(11.5)
-                    .strong()
-                    .color(app_palette.ui.text_muted.to_color32()),
+            ui.with_layout(
+                egui::Layout::top_down(crate::bidi::start_align(is_rtl)),
+                |ui| {
+                    ui.label(crate::toolbar::ui_widget_text(
+                        i18n.t("mermaid.init_preview"),
+                        FontId::proportional(11.5),
+                        app_palette.ui.text_muted.to_color32(),
+                        ui_dir,
+                    ));
+                },
             );
             ui.add_space(3.0);
             let directive = style.to_init_directive(app_palette);
@@ -3350,21 +3397,29 @@ pub fn render_mermaid_style_modal(
 
             ui.add_space(14.0);
 
-            // Footer actions
-            ui.horizontal(|ui| {
-                let embed_btn = Button::new(
-                    RichText::new(i18n.t("mermaid.embed_init"))
-                        .color(app_palette.ui.accent_text.to_color32())
-                        .strong(),
-                )
+            // Footer actions (flipped to left_to_right inner in RTL)
+            ui.with_layout(crate::bidi::row_layout(is_rtl), |ui| {
+                let embed_btn = Button::new(crate::toolbar::ui_widget_text(
+                    i18n.t("mermaid.embed_init"),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    app_palette.ui.accent_text.to_color32(),
+                    ui_dir,
+                ))
                 .fill(app_palette.ui.accent.to_color32())
                 .corner_radius(CornerRadius::same(6));
                 if ui.add(embed_btn).clicked() {
                     action = Some(MermaidStyleModalAction::EmbedInitDirective);
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(i18n.t("about.close")).clicked() {
+                ui.with_layout(crate::bidi::opposite_row_layout(is_rtl), |ui| {
+                    if ui
+                        .button(crate::toolbar::ui_menu_text(
+                            ui,
+                            i18n.t("about.close"),
+                            ui_dir,
+                        ))
+                        .clicked()
+                    {
                         action = Some(MermaidStyleModalAction::Close);
                     }
                 });

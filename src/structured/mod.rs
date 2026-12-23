@@ -6,8 +6,9 @@ pub mod table_view;
 pub mod tree_view;
 pub mod xml;
 
-use egui::{Button, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{Button, Color32, CornerRadius, FontId, Label, Margin, Stroke, Vec2};
 
+use crate::bidi;
 use crate::editor::diff::SourceDiffIndex;
 use crate::i18n::I18n;
 use crate::model::{
@@ -20,6 +21,7 @@ use crate::structured::model::{
 };
 use crate::structured::table_view::TableViewState;
 use crate::structured::tree_view::TreeViewState;
+use crate::toolbar::{ui_menu_text, ui_widget_text, ui_wrapped_widget_text};
 
 #[derive(Debug, Default)]
 pub struct StructuredPreviewCache {
@@ -218,6 +220,8 @@ fn render_diagnostic_banner(
     let Some(first) = diagnostics.first() else {
         return;
     };
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let danger = palette.ui.danger.to_color32();
     let bg = blend_color(palette.preview.bg.to_color32(), danger, 0.14);
     let border = blend_color(palette.ui.border.to_color32(), danger, 0.55);
@@ -232,32 +236,54 @@ fn render_diagnostic_banner(
 
     frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            let line_str = first.line.to_string();
-            let col_str = first.col.to_string();
+        ui.with_layout(bidi::row_layout(is_rtl).with_main_wrap(true), |ui| {
+            let line_raw = first.line.to_string();
+            let col_raw = first.col.to_string();
+            let line_str = if is_rtl {
+                bidi::ltr_isolate(&line_raw)
+            } else {
+                line_raw
+            };
+            let col_str = if is_rtl {
+                bidi::ltr_isolate(&col_raw)
+            } else {
+                col_raw
+            };
+            let err_message = if is_rtl && !bidi::contains_rtl_char(&first.message) {
+                bidi::ltr_isolate(&first.message)
+            } else {
+                first.message.clone()
+            };
             let mut msg = i18n.tf(
                 "structured.syntax_error",
                 &[
                     ("line", &line_str),
                     ("col", &col_str),
-                    ("message", &first.message),
+                    ("message", &err_message),
                 ],
             );
             if diagnostics.len() > 1 {
                 let more_str = (diagnostics.len() - 1).to_string();
                 msg.push_str(&i18n.tf("structured.more_errors", &[("count", &more_str)]));
             }
-            ui.label(
-                RichText::new(msg)
-                    .size(scaled_font(zoom, 12.5))
-                    .color(danger),
+            let wrap_w = (ui.available_width() - zoom.scaled(76.0)).max(120.0);
+            ui.add(
+                Label::new(ui_wrapped_widget_text(
+                    ui,
+                    &msg,
+                    FontId::proportional(scaled_font(zoom, 12.5)),
+                    danger,
+                    wrap_w,
+                    ui_dir,
+                ))
+                .wrap(),
             );
-            let jump_btn = egui::Button::new(
-                RichText::new(i18n.t("structured.jump"))
-                    .size(scaled_font(zoom, 11.5))
-                    .color(palette.ui.accent_text.to_color32())
-                    .strong(),
-            )
+            let jump_btn = egui::Button::new(ui_widget_text(
+                i18n.t("structured.jump"),
+                FontId::proportional(scaled_font(zoom, 11.5)),
+                palette.ui.accent_text.to_color32(),
+                ui_dir,
+            ))
             .fill(danger)
             .corner_radius(CornerRadius::same(4));
             if ui.add(jump_btn).clicked() {
@@ -276,6 +302,8 @@ fn render_empty_state(
     i18n: &I18n,
     actions: &mut Vec<StructuredPreviewAction>,
 ) {
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let avail = ui.available_size().max(Vec2::new(120.0, 80.0));
     let resp = ui
         .allocate_ui(avail, |ui| {
@@ -287,11 +315,16 @@ fn render_empty_state(
                     .corner_radius(CornerRadius::same(zoom.scaled(8.0).round() as u8))
                     .inner_margin(Margin::same(pad));
                 frame.show(ui, |ui| {
-                    let ft_name = menu_ctx.file_type.localized_name(i18n);
-                    let title = if has_error {
-                        i18n.tf("structured.unable_to_parse", &[("file_type", ft_name)])
+                    let raw_ft_name = menu_ctx.file_type.localized_name(i18n);
+                    let ft_name = if is_rtl && !bidi::contains_rtl_char(raw_ft_name) {
+                        bidi::ltr_isolate(raw_ft_name)
                     } else {
-                        i18n.tf("structured.no_data_to_preview", &[("file_type", ft_name)])
+                        raw_ft_name.to_owned()
+                    };
+                    let title = if has_error {
+                        i18n.tf("structured.unable_to_parse", &[("file_type", &ft_name)])
+                    } else {
+                        i18n.tf("structured.no_data_to_preview", &[("file_type", &ft_name)])
                     };
                     let subtitle = if has_error {
                         i18n.t("structured.fix_syntax_hint")
@@ -299,18 +332,19 @@ fn render_empty_state(
                         i18n.t("structured.enter_or_open_hint")
                     };
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .size(scaled_font(zoom, 14.0))
-                                .strong()
-                                .color(palette.ui.text_primary.to_color32()),
-                        );
+                        ui.label(ui_widget_text(
+                            &title,
+                            FontId::proportional(scaled_font(zoom, 14.0)),
+                            palette.ui.text_primary.to_color32(),
+                            ui_dir,
+                        ));
                         ui.add_space(zoom.scaled(4.0));
-                        ui.label(
-                            RichText::new(subtitle)
-                                .size(scaled_font(zoom, 12.0))
-                                .color(palette.ui.text_muted.to_color32()),
-                        );
+                        ui.label(ui_widget_text(
+                            subtitle,
+                            FontId::proportional(scaled_font(zoom, 12.0)),
+                            palette.ui.text_muted.to_color32(),
+                            ui_dir,
+                        ));
                     });
                 });
             });
@@ -330,141 +364,181 @@ pub(crate) fn render_structured_common_menu_items(
     i18n: &I18n,
     actions: &mut Vec<StructuredPreviewAction>,
 ) {
+    let ui_dir = i18n.direction();
     if leading_separator {
         ui.separator();
     }
 
     let modes = menu_ctx.file_type.structured_modes();
     if !modes.is_empty() {
-        ui.menu_button(i18n.t("structured.structured_view"), |ui| {
-            ui.set_min_width(150.0);
-            for &mode in modes {
-                let name = mode.localized_label(i18n);
-                let label = if mode == menu_ctx.structured_mode {
-                    format!("✓ {name}")
-                } else {
-                    format!("   {name}")
-                };
-                if ui.button(label).clicked() {
-                    actions.push(StructuredPreviewAction::SetStructuredViewMode(mode));
-                    ui.close();
+        ui.menu_button(
+            ui_menu_text(ui, i18n.t("structured.structured_view"), ui_dir),
+            |ui| {
+                ui.set_min_width(150.0);
+                for &mode in modes {
+                    let name = mode.localized_label(i18n);
+                    let label = if mode == menu_ctx.structured_mode {
+                        format!("✓ {name}")
+                    } else {
+                        format!("   {name}")
+                    };
+                    if ui.button(ui_menu_text(ui, &label, ui_dir)).clicked() {
+                        actions.push(StructuredPreviewAction::SetStructuredViewMode(mode));
+                        ui.close();
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
-    ui.menu_button(i18n.t("structured.data_tools"), |ui| {
-        ui.set_min_width(210.0);
-        match menu_ctx.file_type {
-            FileType::Json | FileType::Xml => {
-                if ui
-                    .add(
-                        Button::new(i18n.t("edit_menu.format_pretty"))
+    ui.menu_button(
+        ui_menu_text(ui, i18n.t("structured.data_tools"), ui_dir),
+        |ui| {
+            ui.set_min_width(210.0);
+            match menu_ctx.file_type {
+                FileType::Json | FileType::Xml => {
+                    if ui
+                        .add(
+                            Button::new(ui_menu_text(
+                                ui,
+                                i18n.t("edit_menu.format_pretty"),
+                                ui_dir,
+                            ))
                             .shortcut_text("Ctrl+Shift+F"),
-                    )
-                    .clicked()
-                {
-                    actions.push(StructuredPreviewAction::DataTool(DataToolAction::PrettyPrint));
-                    ui.close();
-                }
-                if ui.button(i18n.t("edit_menu.minify")).clicked() {
-                    actions.push(StructuredPreviewAction::DataTool(DataToolAction::Minify));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button(i18n.t("edit_menu.validate")).clicked() {
-                    actions.push(StructuredPreviewAction::DataTool(DataToolAction::Validate));
-                    ui.close();
-                }
-            }
-            FileType::Csv => {
-                let hdr_text = i18n.t("structured.first_row_as_header");
-                let header_label = if menu_ctx.csv_has_header {
-                    format!("✓ {hdr_text}")
-                } else {
-                    format!("   {hdr_text}")
-                };
-                if ui.button(header_label).clicked() {
-                    actions.push(StructuredPreviewAction::ToggleCsvHeader);
-                    ui.close();
-                }
-                ui.menu_button(i18n.t("structured.delimiter"), |ui| {
-                    ui.set_min_width(150.0);
-                    for delim in [
-                        CsvDelimiter::Auto,
-                        CsvDelimiter::Comma,
-                        CsvDelimiter::Semicolon,
-                        CsvDelimiter::Tab,
-                        CsvDelimiter::Pipe,
-                    ] {
-                        let delim_name = delim.localized_label(i18n);
-                        let label = if delim == menu_ctx.csv_delimiter {
-                            format!("✓ {delim_name}")
-                        } else {
-                            format!("   {delim_name}")
-                        };
-                        if ui.button(label).clicked() {
-                            actions.push(StructuredPreviewAction::SetCsvDelimiter(delim));
-                            ui.close();
-                        }
+                        )
+                        .clicked()
+                    {
+                        actions.push(StructuredPreviewAction::DataTool(
+                            DataToolAction::PrettyPrint,
+                        ));
+                        ui.close();
                     }
-                });
-                ui.separator();
-                if ui.button(i18n.t("edit_menu.validate_csv")).clicked() {
-                    actions.push(StructuredPreviewAction::DataTool(DataToolAction::Validate));
-                    ui.close();
+                    if ui
+                        .button(ui_menu_text(ui, i18n.t("edit_menu.minify"), ui_dir))
+                        .clicked()
+                    {
+                        actions.push(StructuredPreviewAction::DataTool(DataToolAction::Minify));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(ui_menu_text(ui, i18n.t("edit_menu.validate"), ui_dir))
+                        .clicked()
+                    {
+                        actions.push(StructuredPreviewAction::DataTool(DataToolAction::Validate));
+                        ui.close();
+                    }
                 }
+                FileType::Csv => {
+                    let hdr_text = i18n.t("structured.first_row_as_header");
+                    let header_label = if menu_ctx.csv_has_header {
+                        format!("✓ {hdr_text}")
+                    } else {
+                        format!("   {hdr_text}")
+                    };
+                    if ui.button(ui_menu_text(ui, &header_label, ui_dir)).clicked() {
+                        actions.push(StructuredPreviewAction::ToggleCsvHeader);
+                        ui.close();
+                    }
+                    ui.menu_button(
+                        ui_menu_text(ui, i18n.t("structured.delimiter"), ui_dir),
+                        |ui| {
+                            ui.set_min_width(150.0);
+                            for delim in [
+                                CsvDelimiter::Auto,
+                                CsvDelimiter::Comma,
+                                CsvDelimiter::Semicolon,
+                                CsvDelimiter::Tab,
+                                CsvDelimiter::Pipe,
+                            ] {
+                                let delim_name = delim.localized_label(i18n);
+                                let label = if delim == menu_ctx.csv_delimiter {
+                                    format!("✓ {delim_name}")
+                                } else {
+                                    format!("   {delim_name}")
+                                };
+                                if ui.button(ui_menu_text(ui, &label, ui_dir)).clicked() {
+                                    actions.push(StructuredPreviewAction::SetCsvDelimiter(delim));
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                    ui.separator();
+                    if ui
+                        .button(ui_menu_text(ui, i18n.t("edit_menu.validate_csv"), ui_dir))
+                        .clicked()
+                    {
+                        actions.push(StructuredPreviewAction::DataTool(DataToolAction::Validate));
+                        ui.close();
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-    });
+        },
+    );
 
     if ui
-        .add(Button::new(i18n.t("preview.export_pdf")).shortcut_text("Ctrl+Shift+E"))
+        .add(
+            Button::new(ui_menu_text(ui, i18n.t("preview.export_pdf"), ui_dir))
+                .shortcut_text("Ctrl+Shift+E"),
+        )
         .clicked()
     {
         actions.push(StructuredPreviewAction::ExportPdf);
         ui.close();
     }
 
-    ui.menu_button(i18n.t("preview.layout"), |ui| {
-        ui.set_min_width(150.0);
-        for (mode, key) in [
-            (ViewMode::Split, "view_mode.split_view"),
-            (ViewMode::EditorOnly, "view_mode.editor_only"),
-            (ViewMode::PreviewOnly, "view_mode.preview_only"),
-        ] {
-            let name = i18n.t(key);
-            let label = if mode == menu_ctx.view_mode {
-                format!("✓ {name}")
-            } else {
-                format!("   {name}")
-            };
-            if ui.button(label).clicked() {
-                actions.push(StructuredPreviewAction::SetViewMode(mode));
-                ui.close();
+    ui.menu_button(
+        ui_menu_text(ui, i18n.t("preview.layout"), ui_dir),
+        |ui| {
+            ui.set_min_width(150.0);
+            for (mode, key) in [
+                (ViewMode::Split, "view_mode.split_view"),
+                (ViewMode::EditorOnly, "view_mode.editor_only"),
+                (ViewMode::PreviewOnly, "view_mode.preview_only"),
+            ] {
+                let name = i18n.t(key);
+                let label = if mode == menu_ctx.view_mode {
+                    format!("✓ {name}")
+                } else {
+                    format!("   {name}")
+                };
+                if ui.button(ui_menu_text(ui, &label, ui_dir)).clicked() {
+                    actions.push(StructuredPreviewAction::SetViewMode(mode));
+                    ui.close();
+                }
             }
-        }
-    });
+        },
+    );
 
-    ui.menu_button(i18n.t("preview.zoom"), |ui| {
+    ui.menu_button(ui_menu_text(ui, i18n.t("preview.zoom"), ui_dir), |ui| {
         ui.set_min_width(175.0);
         if ui
-            .add(Button::new(i18n.t("preview.zoom_in")).shortcut_text("Ctrl++"))
+            .add(
+                Button::new(ui_menu_text(ui, i18n.t("preview.zoom_in"), ui_dir))
+                    .shortcut_text("Ctrl++"),
+            )
             .clicked()
         {
             actions.push(StructuredPreviewAction::ZoomIn);
             ui.close();
         }
         if ui
-            .add(Button::new(i18n.t("preview.zoom_out")).shortcut_text("Ctrl+-"))
+            .add(
+                Button::new(ui_menu_text(ui, i18n.t("preview.zoom_out"), ui_dir))
+                    .shortcut_text("Ctrl+-"),
+            )
             .clicked()
         {
             actions.push(StructuredPreviewAction::ZoomOut);
             ui.close();
         }
         if ui
-            .add(Button::new(i18n.t("preview.zoom_reset")).shortcut_text("Ctrl+0"))
+            .add(
+                Button::new(ui_menu_text(ui, i18n.t("preview.zoom_reset"), ui_dir))
+                    .shortcut_text("Ctrl+0"),
+            )
             .clicked()
         {
             actions.push(StructuredPreviewAction::ZoomReset);
@@ -481,13 +555,15 @@ pub(crate) fn render_filter_text_edit_context_menu(
 ) {
     let ctx = response.ctx.clone();
     let id = response.id;
+    let ui_dir = i18n.direction();
     response.context_menu(|ui| {
         ui.set_min_width(155.0);
         let has_text = !text.is_empty();
         if ui
             .add_enabled(
                 has_text,
-                Button::new(i18n.t("edit_menu.cut")).shortcut_text("Ctrl+X"),
+                Button::new(ui_menu_text(ui, i18n.t("edit_menu.cut"), ui_dir))
+                    .shortcut_text("Ctrl+X"),
             )
             .clicked()
         {
@@ -498,7 +574,8 @@ pub(crate) fn render_filter_text_edit_context_menu(
         if ui
             .add_enabled(
                 has_text,
-                Button::new(i18n.t("edit_menu.copy")).shortcut_text("Ctrl+C"),
+                Button::new(ui_menu_text(ui, i18n.t("edit_menu.copy"), ui_dir))
+                    .shortcut_text("Ctrl+C"),
             )
             .clicked()
         {
@@ -506,7 +583,10 @@ pub(crate) fn render_filter_text_edit_context_menu(
             ui.close();
         }
         if ui
-            .add(Button::new(i18n.t("edit_menu.paste")).shortcut_text("Ctrl+V"))
+            .add(
+                Button::new(ui_menu_text(ui, i18n.t("edit_menu.paste"), ui_dir))
+                    .shortcut_text("Ctrl+V"),
+            )
             .clicked()
         {
             ctx.memory_mut(|m| m.request_focus(id));
@@ -517,7 +597,8 @@ pub(crate) fn render_filter_text_edit_context_menu(
         if ui
             .add_enabled(
                 has_text,
-                Button::new(i18n.t("edit_menu.select_all")).shortcut_text("Ctrl+A"),
+                Button::new(ui_menu_text(ui, i18n.t("edit_menu.select_all"), ui_dir))
+                    .shortcut_text("Ctrl+A"),
             )
             .clicked()
         {
@@ -532,7 +613,10 @@ pub(crate) fn render_filter_text_edit_context_menu(
             ui.close();
         }
         if ui
-            .add_enabled(has_text, Button::new(i18n.t("structured.clear")))
+            .add_enabled(
+                has_text,
+                Button::new(ui_menu_text(ui, i18n.t("structured.clear"), ui_dir)),
+            )
             .clicked()
         {
             text.clear();

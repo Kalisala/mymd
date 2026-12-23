@@ -5,9 +5,11 @@ use std::hash::{Hash, Hasher};
 use egui::emath::TSTransform;
 use egui::epaint::{CubicBezierShape, TextShape};
 use egui::{
-    Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+    Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, TextFormat, Vec2,
 };
 
+use crate::bidi;
 use crate::editor::diff::{
     LineDiffKind, SourceDiffIndex, blend_diff_bg, diff_bar_color, diff_bg_pattern_shape,
     diff_delete_color, paint_diff_bar, paint_diff_deletion_ribbon,
@@ -19,6 +21,7 @@ use crate::structured::{
     blend_color, preview_data_family, preview_prose_family, render_structured_common_menu_items,
     scaled_font, value_kind_color,
 };
+use crate::toolbar::{ui_galley, ui_menu_text, ui_widget_text, with_tooltip};
 
 const COL_GAP: f32 = 64.0;
 const ROW_GAP: f32 = 16.0;
@@ -296,6 +299,7 @@ impl DiagramViewState {
             self.cached_layout_key = None;
         }
 
+        let ui_dir = i18n.direction();
         if graph.root.is_none() || graph.nodes.is_empty() {
             if graph.truncated {
                 render_window_banner(
@@ -312,11 +316,12 @@ impl DiagramViewState {
             }
             let resp = ui
                 .centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(i18n.t("diagram.empty"))
-                            .size(scaled_font(zoom, 13.0))
-                            .color(palette.ui.text_muted.to_color32()),
-                    );
+                    ui.label(ui_widget_text(
+                        i18n.t("diagram.empty"),
+                        FontId::proportional(scaled_font(zoom, 13.0)),
+                        palette.ui.text_muted.to_color32(),
+                        ui_dir,
+                    ));
                 })
                 .response;
             resp.container_context_menu(|ui| {
@@ -652,9 +657,8 @@ impl DiagramViewState {
                 );
                 let btn_resp = if has_window_hidden {
                     let count_str = card.window_hidden_children.to_string();
-                    btn_resp.on_hover_text(
-                        i18n.tf("diagram.load_more_tooltip", &[("count", &count_str)]),
-                    )
+                    let tip = i18n.tf("diagram.load_more_tooltip", &[("count", &count_str)]);
+                    with_tooltip(btn_resp, &tip, ui_dir)
                 } else {
                     btn_resp
                 };
@@ -714,13 +718,26 @@ impl DiagramViewState {
             // Copy path mini-badge on selected or hovered card.
             let mut copy_clicked = false;
             if is_selected || card_hovered {
-                let copy_galley = layout_diagram_text(
-                    cards_ui.painter(),
-                    i18n.t("diagram.btn_path"),
-                    BASE_BTN_FONT,
-                    FontFamily::Proportional,
-                    Color32::WHITE,
-                );
+                let copy_label = i18n.t("diagram.btn_path");
+                let copy_galley = if ui_dir.is_rtl() || bidi::contains_rtl_char(copy_label) {
+                    let job = bidi::layout_ui_text(
+                        copy_label,
+                        TextFormat::simple(
+                            FontId::new(BASE_BTN_FONT * TEXT_RASTER_SCALE, FontFamily::Proportional),
+                            Color32::WHITE,
+                        ),
+                        ui_dir,
+                    );
+                    cards_ui.painter().layout_job(job)
+                } else {
+                    layout_diagram_text(
+                        cards_ui.painter(),
+                        copy_label,
+                        BASE_BTN_FONT,
+                        FontFamily::Proportional,
+                        Color32::WHITE,
+                    )
+                };
                 let copy_size = copy_galley.size() * glyph_scale;
                 let copy_w = copy_size.x + 10.0 * eff_scale;
                 let copy_h = copy_size.y + 4.0 * eff_scale;
@@ -815,7 +832,10 @@ impl DiagramViewState {
             let ctx_prop = self.context_prop_idx.and_then(|idx| node.props.get(idx));
             card_resp.context_menu(|ui| {
                 ui.set_min_width(205.0);
-                if ui.button(i18n.t("diagram.copy_path")).clicked() {
+                if ui
+                    .button(ui_menu_text(ui, i18n.t("diagram.copy_path"), ui_dir))
+                    .clicked()
+                {
                     actions.push(StructuredPreviewAction::CopyText {
                         label: i18n.t("diagram.label_path").to_owned(),
                         text: node.path.clone(),
@@ -823,20 +843,21 @@ impl DiagramViewState {
                     ui.close();
                 }
                 if let Some(prop) = ctx_prop {
-                    if ui
-                        .button(i18n.tf("diagram.copy_value_key", &[("key", &prop.key)]))
-                        .clicked()
-                    {
+                    let key_tok = if ui_dir.is_rtl() && !bidi::contains_rtl_char(&prop.key) {
+                        bidi::ltr_isolate(&prop.key)
+                    } else {
+                        prop.key.clone()
+                    };
+                    let val_label = i18n.tf("diagram.copy_value_key", &[("key", &key_tok)]);
+                    if ui.button(ui_menu_text(ui, &val_label, ui_dir)).clicked() {
                         actions.push(StructuredPreviewAction::CopyText {
                             label: i18n.tf("diagram.label_prop_value", &[("key", &prop.key)]),
                             text: prop.value.clone(),
                         });
                         ui.close();
                     }
-                    if ui
-                        .button(i18n.tf("diagram.copy_prop_key", &[("key", &prop.key)]))
-                        .clicked()
-                    {
+                    let prop_label = i18n.tf("diagram.copy_prop_key", &[("key", &key_tok)]);
+                    if ui.button(ui_menu_text(ui, &prop_label, ui_dir)).clicked() {
                         actions.push(StructuredPreviewAction::CopyText {
                             label: i18n.t("diagram.label_property").to_owned(),
                             text: format!("{}: {}", prop.key, prop.value),
@@ -848,28 +869,45 @@ impl DiagramViewState {
                     .filter(|p| p.byte_end > p.byte_offset)
                     .map(|p| p.byte_offset)
                     .unwrap_or(node.byte_offset);
-                if ui.button(i18n.t("diagram.jump_to_source")).clicked() {
+                if ui
+                    .button(ui_menu_text(ui, i18n.t("diagram.jump_to_source"), ui_dir))
+                    .clicked()
+                {
                     actions.push(StructuredPreviewAction::JumpToByte(jump_off));
                     ui.close();
                 }
                 ui.separator();
                 if is_windowed {
-                    if ui.button(i18n.t("diagram.focus_here")).clicked() {
+                    if ui
+                        .button(ui_menu_text(ui, i18n.t("diagram.focus_here"), ui_dir))
+                        .clicked()
+                    {
                         focus_req = Some(node.id);
                         ui.close();
                     }
                     if let Some(prop) = ctx_prop
                         && let Some(child_id) = prop.child_node_id
                         && !self.layout.cards.contains_key(&child_id)
-                        && ui
-                            .button(i18n.tf("diagram.focus_child", &[("key", &prop.key)]))
-                            .clicked()
                     {
-                        focus_req = Some(child_id);
-                        ui.close();
+                        let key_tok = if ui_dir.is_rtl() && !bidi::contains_rtl_char(&prop.key) {
+                            bidi::ltr_isolate(&prop.key)
+                        } else {
+                            prop.key.clone()
+                        };
+                        let focus_child_label =
+                            i18n.tf("diagram.focus_child", &[("key", &key_tok)]);
+                        if ui
+                            .button(ui_menu_text(ui, &focus_child_label, ui_dir))
+                            .clicked()
+                        {
+                            focus_req = Some(child_id);
+                            ui.close();
+                        }
                     }
                     if effective_focus != graph.root
-                        && ui.button(i18n.t("diagram.reset_focus")).clicked()
+                        && ui
+                            .button(ui_menu_text(ui, i18n.t("diagram.reset_focus"), ui_dir))
+                            .clicked()
                     {
                         reset_focus_req = true;
                         ui.close();
@@ -881,12 +919,15 @@ impl DiagramViewState {
                     } else {
                         i18n.t("diagram.collapse_children")
                     };
-                    if ui.button(toggle_label).clicked() {
+                    if ui.button(ui_menu_text(ui, toggle_label, ui_dir)).clicked() {
                         toggle_collapse = Some(node.id);
                         ui.close();
                     }
                 }
-                if ui.button(i18n.t("diagram.center_card")).clicked() {
+                if ui
+                    .button(ui_menu_text(ui, i18n.t("diagram.center_card"), ui_dir))
+                    .clicked()
+                {
                     center_card_req = Some(node.id);
                     ui.close();
                 }
@@ -928,27 +969,54 @@ impl DiagramViewState {
         });
         canvas_resp.context_menu(|ui| {
             ui.set_min_width(195.0);
-            if ui.button(i18n.t("diagram.fit_to_view")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("diagram.fit_to_view"), ui_dir))
+                .clicked()
+            {
                 do_fit = true;
                 ui.close();
             }
-            if ui.button(i18n.t("diagram.reset_canvas_zoom")).clicked() {
+            if ui
+                .button(ui_menu_text(
+                    ui,
+                    i18n.t("diagram.reset_canvas_zoom"),
+                    ui_dir,
+                ))
+                .clicked()
+            {
                 do_reset_zoom = true;
                 ui.close();
             }
-            if is_windowed && effective_focus != graph.root {
-                if ui.button(i18n.t("diagram.reset_focus")).clicked() {
-                    do_reset_focus_bg = true;
-                    ui.close();
-                }
+            if is_windowed
+                && effective_focus != graph.root
+                && ui
+                    .button(ui_menu_text(ui, i18n.t("diagram.reset_focus"), ui_dir))
+                    .clicked()
+            {
+                do_reset_focus_bg = true;
+                ui.close();
             }
             if has_collapsible {
                 ui.separator();
-                if ui.button(i18n.t("diagram.expand_all_cards")).clicked() {
+                if ui
+                    .button(ui_menu_text(
+                        ui,
+                        i18n.t("diagram.expand_all_cards"),
+                        ui_dir,
+                    ))
+                    .clicked()
+                {
                     do_expand_all = true;
                     ui.close();
                 }
-                if ui.button(i18n.t("diagram.collapse_all_cards")).clicked() {
+                if ui
+                    .button(ui_menu_text(
+                        ui,
+                        i18n.t("diagram.collapse_all_cards"),
+                        ui_dir,
+                    ))
+                    .clicked()
+                {
                     do_collapse_all = true;
                     ui.close();
                 }
@@ -1053,6 +1121,7 @@ impl DiagramViewState {
         zoom: ZoomState,
         i18n: &I18n,
     ) {
+        let ui_dir = i18n.direction();
         let mut hud_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("mymd_diagram_hud")
@@ -1067,7 +1136,8 @@ impl DiagramViewState {
             .inner_margin(Margin::symmetric(6, 4));
 
         frame.show(&mut hud_ui, |ui| {
-            ui.horizontal(|ui| {
+            // Keep internal `[ − | % | + | Fit ]` controls strictly LTR even when HUD is bottom-left in RTL.
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let font_sz = scaled_font(zoom, 11.5);
                 let fg = palette.ui.text_primary.to_color32();
@@ -1124,11 +1194,12 @@ impl DiagramViewState {
 
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new(i18n.t("diagram.btn_fit"))
-                                .size(font_sz)
-                                .color(fg),
-                        )
+                        egui::Button::new(ui_widget_text(
+                            i18n.t("diagram.btn_fit"),
+                            FontId::proportional(font_sz),
+                            fg,
+                            ui_dir,
+                        ))
                         .fill(btn_bg)
                         .stroke(border)
                         .corner_radius(CornerRadius::same(4)),
@@ -1173,23 +1244,28 @@ fn paint_scaled_galley(
 }
 
 fn compute_hud_rect(ui: &mut egui::Ui, canvas_rect: Rect, zoom: ZoomState, i18n: &I18n) -> Rect {
+    let ui_dir = i18n.direction();
     let font_sz = scaled_font(zoom, 11.5);
-    let fit_w = ui
-        .fonts_mut(|f| {
-            f.layout_no_wrap(
-                i18n.t("diagram.btn_fit").to_owned(),
-                FontId::new(font_sz, FontFamily::Proportional),
-                Color32::WHITE,
-            )
-        })
-        .size()
-        .x;
+    let fit_w = ui_galley(
+        ui,
+        i18n.t("diagram.btn_fit"),
+        FontId::new(font_sz, FontFamily::Proportional),
+        Color32::WHITE,
+        ui_dir,
+    )
+    .size()
+    .x;
     let base_w = zoom.scaled(144.0) + fit_w + zoom.scaled(16.0);
     let w = base_w.round().min(canvas_rect.width() - 16.0).max(120.0);
     let h = zoom.scaled(30.0).round().max(26.0);
     let margin = 12.0;
+    let min_x = if ui_dir.is_rtl() {
+        canvas_rect.left() + margin
+    } else {
+        canvas_rect.right() - w - margin
+    };
     Rect::from_min_size(
-        Pos2::new(canvas_rect.right() - w - margin, canvas_rect.bottom() - h - margin),
+        Pos2::new(min_x, canvas_rect.bottom() - h - margin),
         Vec2::new(w, h),
     )
 }
@@ -1236,6 +1312,8 @@ fn render_window_banner(
     zoom: ZoomState,
     i18n: &I18n,
 ) -> Option<BannerAction> {
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let warn = palette.ui.warning.to_color32();
     let bg = blend_color(palette.ui.bg_toolbar.to_color32(), warn, 0.14);
     let frame = egui::Frame::NONE
@@ -1249,17 +1327,19 @@ fn render_window_banner(
 
     frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
+        ui.with_layout(bidi::row_layout(is_rtl).with_main_wrap(true), |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
             let font_sz = scaled_font(zoom, 11.5);
-            ui.label(
-                RichText::new(i18n.tf(
-                    "diagram.truncated_notice",
-                    &[("shown", &shown), ("total", &total)],
-                ))
-                .size(font_sz)
-                .color(palette.ui.text_primary.to_color32()),
+            let notice = i18n.tf(
+                "diagram.truncated_notice",
+                &[("shown", &shown), ("total", &total)],
             );
+            ui.label(ui_widget_text(
+                &notice,
+                FontId::proportional(font_sz),
+                palette.ui.text_primary.to_color32(),
+                ui_dir,
+            ));
 
             if !breadcrumbs.is_empty() {
                 ui.label(
@@ -1267,15 +1347,16 @@ fn render_window_banner(
                         .size(font_sz)
                         .color(palette.ui.text_muted.to_color32()),
                 );
-                ui.label(
-                    RichText::new(i18n.t("diagram.focus_label"))
-                        .size(font_sz)
-                        .color(palette.ui.text_muted.to_color32()),
-                );
+                ui.label(ui_widget_text(
+                    i18n.t("diagram.focus_label"),
+                    FontId::proportional(font_sz),
+                    palette.ui.text_muted.to_color32(),
+                    ui_dir,
+                ));
 
                 // Show at most the last 6 breadcrumb segments with an ellipsis + root if deeper.
                 let max_crumbs = 6usize;
-                let display_indices: Vec<Option<usize>> = if breadcrumbs.len() <= max_crumbs {
+                let mut display_indices: Vec<Option<usize>> = if breadcrumbs.len() <= max_crumbs {
                     (0..breadcrumbs.len()).map(Some).collect()
                 } else {
                     let mut v = vec![Some(0), None];
@@ -1285,6 +1366,12 @@ fn render_window_banner(
                     }
                     v
                 };
+                // In RTL (`right_to_left` layout), emit JSON path breadcrumbs in reversed order so
+                // the path visually stays strictly LTR (`root › a › b`) between `Focus:` (right)
+                // and `[Reset Focus]` (left).
+                if is_rtl {
+                    display_indices.reverse();
+                }
 
                 for (pos, slot) in display_indices.iter().enumerate() {
                     if pos > 0 {
@@ -1304,15 +1391,22 @@ fn render_window_banner(
                     };
                     let (node_id, title) = &breadcrumbs[idx];
                     let is_last = idx + 1 == breadcrumbs.len();
-                    let text = if is_last {
-                        RichText::new(title)
-                            .size(font_sz)
-                            .strong()
-                            .color(palette.ui.accent.to_color32())
+                    let crumb_display = if is_rtl && !bidi::contains_rtl_char(title) {
+                        bidi::ltr_isolate(title)
                     } else {
-                        RichText::new(title)
-                            .size(font_sz)
-                            .color(palette.ui.text_primary.to_color32())
+                        title.clone()
+                    };
+                    let color = if is_last {
+                        palette.ui.accent.to_color32()
+                    } else {
+                        palette.ui.text_primary.to_color32()
+                    };
+                    let text = if is_rtl || bidi::contains_rtl_char(title) {
+                        ui_widget_text(&crumb_display, FontId::proportional(font_sz), color, ui_dir)
+                    } else if is_last {
+                        RichText::new(title).size(font_sz).strong().color(color).into()
+                    } else {
+                        RichText::new(title).size(font_sz).color(color).into()
                     };
                     let btn = egui::Button::new(text)
                         .fill(if is_last {
@@ -1332,11 +1426,12 @@ fn render_window_banner(
                 }
 
                 if has_non_root_focus {
-                    let reset_btn = egui::Button::new(
-                        RichText::new(i18n.t("diagram.reset_focus"))
-                            .size(scaled_font(zoom, 10.5))
-                            .color(palette.ui.text_primary.to_color32()),
-                    )
+                    let reset_btn = egui::Button::new(ui_widget_text(
+                        i18n.t("diagram.reset_focus"),
+                        FontId::proportional(scaled_font(zoom, 10.5)),
+                        palette.ui.text_primary.to_color32(),
+                        ui_dir,
+                    ))
                     .fill(palette.ui.bg_elevated.to_color32())
                     .stroke(Stroke::new(1.0, palette.ui.border.to_color32()))
                     .corner_radius(CornerRadius::same(4));
@@ -2783,5 +2878,33 @@ mod tests {
         assert_eq!(state.layout.cards.len(), DIAGRAM_WINDOW_MAX_NODES);
         assert!(state.layout.cards.contains_key(&1101));
         assert!(state.layout.cards.contains_key(&0));
+    }
+
+    #[test]
+    fn compute_hud_rect_anchors_bottom_right_in_ltr_and_bottom_left_in_rtl() {
+        let locales = crate::i18n::LocaleRegistry::new_with_builtins();
+        let i18n_ltr = locales.build_i18n("en");
+        let i18n_rtl = locales.build_i18n("ar");
+        assert!(!i18n_ltr.is_rtl());
+        assert!(i18n_rtl.is_rtl());
+
+        let canvas = Rect::from_min_max(Pos2::new(40.0, 20.0), Pos2::new(640.0, 420.0));
+        let zoom = ZoomState::default();
+        let ctx = egui::Context::default();
+        let mut ltr_rect = Rect::NOTHING;
+        let mut rtl_rect = Rect::NOTHING;
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ltr_rect = compute_hud_rect(ui, canvas, zoom, &i18n_ltr);
+            rtl_rect = compute_hud_rect(ui, canvas, zoom, &i18n_rtl);
+        });
+        out.textures_delta.clear();
+
+        assert!((ltr_rect.right() - (canvas.right() - 12.0)).abs() < 0.01);
+        assert!((ltr_rect.bottom() - (canvas.bottom() - 12.0)).abs() < 0.01);
+
+        assert!((rtl_rect.left() - (canvas.left() + 12.0)).abs() < 0.01);
+        assert!((rtl_rect.bottom() - (canvas.bottom() - 12.0)).abs() < 0.01);
+        assert!(rtl_rect.right() < canvas.center().x);
     }
 }

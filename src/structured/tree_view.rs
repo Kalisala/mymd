@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Sense, Stroke, Vec2};
 
+use crate::bidi::{self, TextDir};
 use crate::editor::diff::{
     LineDiffKind, SourceDiffIndex, diff_bg_pattern_shape, paint_diff_bar,
     paint_diff_deletion_ribbon,
@@ -14,6 +15,7 @@ use crate::structured::{
     blend_color, preview_data_family, render_filter_text_edit_context_menu,
     render_structured_common_menu_items, scaled_font, value_kind_color,
 };
+use crate::toolbar::{ui_galley, ui_menu_text, ui_widget_text, with_tooltip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TreeUiCmd {
@@ -104,6 +106,7 @@ impl TreeViewState {
 
         self.rebuild_flat_rows_if_needed(root);
 
+        let ui_dir = i18n.direction();
         if root.is_none() || self.flat_rows.is_empty() {
             let msg = if root.is_none() {
                 i18n.t("tree.empty_no_tree")
@@ -114,16 +117,21 @@ impl TreeViewState {
             let mut clear_filter = false;
             let resp = ui
                 .centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(msg)
-                            .size(scaled_font(zoom, 13.0))
-                            .color(palette.ui.text_muted.to_color32()),
-                    );
+                    ui.label(ui_widget_text(
+                        msg,
+                        FontId::proportional(scaled_font(zoom, 13.0)),
+                        palette.ui.text_muted.to_color32(),
+                        ui_dir,
+                    ));
                 })
                 .response;
             resp.container_context_menu(|ui| {
                 ui.set_min_width(195.0);
-                if has_filter && ui.button(i18n.t("tree.clear_filter_menu")).clicked() {
+                if has_filter
+                    && ui
+                        .button(ui_menu_text(ui, i18n.t("tree.clear_filter_menu"), ui_dir))
+                        .clicked()
+                {
                     clear_filter = true;
                     ui.close();
                 }
@@ -187,15 +195,25 @@ impl TreeViewState {
                     ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), rem_h), Sense::click());
                 bg_resp.context_menu(|ui| {
                     ui.set_min_width(195.0);
-                    if ui.button(i18n.t("tree.expand_all")).clicked() {
+                    if ui
+                        .button(ui_menu_text(ui, i18n.t("tree.expand_all"), ui_dir))
+                        .clicked()
+                    {
                         tree_cmd = Some(TreeUiCmd::ExpandAll);
                         ui.close();
                     }
-                    if ui.button(i18n.t("tree.collapse_all")).clicked() {
+                    if ui
+                        .button(ui_menu_text(ui, i18n.t("tree.collapse_all"), ui_dir))
+                        .clicked()
+                    {
                         tree_cmd = Some(TreeUiCmd::CollapseAll);
                         ui.close();
                     }
-                    if has_filter && ui.button(i18n.t("tree.clear_filter_menu")).clicked() {
+                    if has_filter
+                        && ui
+                            .button(ui_menu_text(ui, i18n.t("tree.clear_filter_menu"), ui_dir))
+                            .clicked()
+                    {
                         tree_cmd = Some(TreeUiCmd::ClearFilter);
                         ui.close();
                     }
@@ -311,6 +329,8 @@ impl TreeViewState {
         zoom: ZoomState,
         i18n: &I18n,
     ) {
+        let ui_dir = i18n.direction();
+        let is_rtl = ui_dir.is_rtl();
         let bar_bg = palette.ui.bg_toolbar.to_color32();
         let border = palette.ui.border.to_color32();
         let pad_x = zoom.scaled(8.0).round() as i8;
@@ -324,61 +344,70 @@ impl TreeViewState {
 
         frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
                 ui.spacing_mut().item_spacing.x = zoom.scaled(6.0).round();
                 let font_sz = scaled_font(zoom, 12.0);
                 let search_w = (ui.available_width() * 0.42).clamp(110.0, zoom.scaled(220.0));
 
+                let hint = ui_widget_text(
+                    i18n.t("tree.filter_hint"),
+                    FontId::new(font_sz, FontFamily::Proportional),
+                    palette.ui.text_muted.to_color32(),
+                    ui_dir,
+                );
                 let search_edit = egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text(i18n.t("tree.filter_hint"))
+                    .hint_text(hint)
                     .font(FontId::new(font_sz, FontFamily::Proportional))
                     .desired_width(search_w);
                 let search_resp = ui.add(search_edit);
                 render_filter_text_edit_context_menu(&search_resp, &mut self.search_query, i18n);
 
                 if !self.search_query.is_empty() {
-                    if ui
-                        .add(
-                            egui::Button::new(crate::ui_icons::atom(
-                                crate::ui_icons::UiIcon::Close,
-                                font_sz.clamp(11.0, 14.0),
-                                palette.ui.text_primary.to_color32(),
-                            ))
-                            .fill(palette.ui.bg_elevated.to_color32())
-                            .stroke(Stroke::new(1.0, border))
-                            .corner_radius(CornerRadius::same(4)),
-                        )
-                        .on_hover_text(i18n.t("tree.clear_filter"))
-                        .clicked()
-                    {
+                    let clear_resp = ui.add(
+                        egui::Button::new(crate::ui_icons::atom(
+                            crate::ui_icons::UiIcon::Close,
+                            font_sz.clamp(11.0, 14.0),
+                            palette.ui.text_primary.to_color32(),
+                        ))
+                        .fill(palette.ui.bg_elevated.to_color32())
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(4)),
+                    );
+                    if with_tooltip(clear_resp, i18n.t("tree.clear_filter"), ui_dir).clicked() {
                         self.search_query.clear();
                     }
 
                     // Show accurate count immediately even before scroll rendering.
-                    let match_pill_bg =
-                        blend_color(palette.ui.bg_elevated.to_color32(), palette.ui.accent.to_color32(), 0.18);
+                    let match_pill_bg = blend_color(
+                        palette.ui.bg_elevated.to_color32(),
+                        palette.ui.accent.to_color32(),
+                        0.18,
+                    );
                     let count_str = self.match_count.to_string();
+                    let count_text = i18n.tf("tree.matches_count", &[("count", &count_str)]);
                     egui::Frame::NONE
                         .fill(match_pill_bg)
                         .stroke(Stroke::new(1.0, palette.ui.accent.to_color32()))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(i18n.tf("tree.matches_count", &[("count", &count_str)]))
-                                    .size(scaled_font(zoom, 11.0))
-                                    .color(palette.ui.text_primary.to_color32()),
-                            );
+                            ui.label(ui_widget_text(
+                                &count_text,
+                                FontId::proportional(scaled_font(zoom, 11.0)),
+                                palette.ui.text_primary.to_color32(),
+                                ui_dir,
+                            ));
                         });
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(bidi::opposite_row_layout(is_rtl), |ui| {
                     let btn_font = scaled_font(zoom, 11.5);
-                    let collapse_btn = egui::Button::new(
-                        RichText::new(i18n.t("tree.collapse_all"))
-                            .size(btn_font)
-                            .color(palette.ui.text_primary.to_color32()),
-                    )
+                    let collapse_btn = egui::Button::new(ui_widget_text(
+                        i18n.t("tree.collapse_all"),
+                        FontId::proportional(btn_font),
+                        palette.ui.text_primary.to_color32(),
+                        ui_dir,
+                    ))
                     .fill(palette.ui.bg_elevated.to_color32())
                     .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius::same(4));
@@ -387,11 +416,12 @@ impl TreeViewState {
                         self.layout_dirty = true;
                     }
 
-                    let expand_btn = egui::Button::new(
-                        RichText::new(i18n.t("tree.expand_all"))
-                            .size(btn_font)
-                            .color(palette.ui.text_primary.to_color32()),
-                    )
+                    let expand_btn = egui::Button::new(ui_widget_text(
+                        i18n.t("tree.expand_all"),
+                        FontId::proportional(btn_font),
+                        palette.ui.text_primary.to_color32(),
+                        ui_dir,
+                    ))
                     .fill(palette.ui.bg_elevated.to_color32())
                     .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius::same(4));
@@ -756,6 +786,7 @@ fn render_tree_row(
     x += dot_r * 2.0 + zoom.scaled(6.0).round();
 
     // Reserve space for hover copy mini-buttons on the right.
+    let ui_dir = i18n.direction();
     let mut text_right_limit = row_rect.right() - zoom.scaled(8.0).round();
     let mut copy_btn_clicked = false;
     if hovered {
@@ -763,21 +794,20 @@ fn render_tree_row(
         let btn_font = scaled_font(zoom, 10.5);
         let path_label = i18n.t("tree.btn_path");
         let val_label = i18n.t("tree.btn_val");
-        let measure_btn_w = |text: &str, min_base: f32| -> f32 {
-            let tw = ui
-                .fonts_mut(|f| {
-                    f.layout_no_wrap(
-                        text.to_owned(),
-                        FontId::new(btn_font, FontFamily::Proportional),
-                        Color32::WHITE,
-                    )
-                })
-                .size()
-                .x;
+        let measure_btn_w = |ui: &egui::Ui, text: &str, min_base: f32| -> f32 {
+            let tw = ui_galley(
+                ui,
+                text,
+                FontId::new(btn_font, FontFamily::Proportional),
+                Color32::WHITE,
+                ui_dir,
+            )
+            .size()
+            .x;
             (tw + zoom.scaled(12.0)).max(zoom.scaled(min_base)).ceil()
         };
-        let val_w = measure_btn_w(val_label, 32.0);
-        let path_w = measure_btn_w(path_label, 38.0);
+        let val_w = measure_btn_w(ui, val_label, 32.0);
+        let path_w = measure_btn_w(ui, path_label, 38.0);
         let gap = zoom.scaled(4.0).round();
         let pad_r = zoom.scaled(6.0).round();
 
@@ -790,14 +820,30 @@ fn render_tree_row(
             Vec2::new(path_w, btn_h),
         );
 
-        if paint_mini_button(ui, path_rect, path_label, btn_font, palette, ("tree_path", row.id)) {
+        if paint_mini_button(
+            ui,
+            path_rect,
+            path_label,
+            btn_font,
+            palette,
+            ui_dir,
+            ("tree_path", row.id),
+        ) {
             actions.push(StructuredPreviewAction::CopyText {
                 label: i18n.t("tree.label_path").to_owned(),
                 text: row.path.clone(),
             });
             copy_btn_clicked = true;
         }
-        if paint_mini_button(ui, val_rect, val_label, btn_font, palette, ("tree_val", row.id)) {
+        if paint_mini_button(
+            ui,
+            val_rect,
+            val_label,
+            btn_font,
+            palette,
+            ui_dir,
+            ("tree_val", row.id),
+        ) {
             actions.push(StructuredPreviewAction::CopyText {
                 label: i18n.t("tree.label_value").to_owned(),
                 text: row.copy_value.clone(),
@@ -811,7 +857,6 @@ fn render_tree_row(
     if text_right_limit > x + 8.0 {
         let font_sz = scaled_font(zoom, 12.5);
         let data_family = preview_data_family(ui);
-        let mut job = LayoutJob::default();
         let label_color = match row.kind {
             ValueKind::Object
             | ValueKind::Array
@@ -823,35 +868,6 @@ fn render_tree_row(
             }
             _ => palette.ui.text_primary.to_color32(),
         };
-        job.append(
-            &row.display_label,
-            0.0,
-            TextFormat {
-                font_id: FontId::new(font_sz, data_family.clone()),
-                color: label_color,
-                ..Default::default()
-            },
-        );
-        if let Some(val_preview) = row.value_preview.as_deref() {
-            job.append(
-                ": ",
-                0.0,
-                TextFormat {
-                    font_id: FontId::new(font_sz, data_family.clone()),
-                    color: palette.ui.text_muted.to_color32(),
-                    ..Default::default()
-                },
-            );
-            job.append(
-                val_preview,
-                0.0,
-                TextFormat {
-                    font_id: FontId::new(font_sz, data_family.clone()),
-                    color: dot_color,
-                    ..Default::default()
-                },
-            );
-        }
 
         let badge_w = if let Some(badge) = row.badge.as_deref() {
             let badge_galley = ui.fonts_mut(|f| {
@@ -867,20 +883,104 @@ fn render_tree_row(
         };
 
         let avail_text_w = (text_right_limit - x - badge_w).max(8.0);
-        job.wrap.max_width = avail_text_w;
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-
-        let galley = ui.fonts_mut(|f| f.layout_job(job));
-        let text_w = galley.size().x;
-        let text_pos = Pos2::new(x, row_rect.center().y - galley.size().y * 0.5);
         let text_clip = Rect::from_min_max(
             Pos2::new(x, row_rect.top()),
             Pos2::new(text_right_limit, row_rect.bottom()),
         );
-        ui.painter()
-            .with_clip_rect(ui.clip_rect().intersect(text_clip))
-            .galley(text_pos, galley, palette.ui.text_primary.to_color32());
+        let has_rtl_data = bidi::contains_rtl_char(&row.display_label)
+            || row
+                .value_preview
+                .as_deref()
+                .is_some_and(bidi::contains_rtl_char);
+
+        let text_w = if has_rtl_data {
+            // Keep `key: value` strictly LTR while shaping Arabic/Hebrew keys or string values
+            // individually via `ui_galley`.
+            let data_font = FontId::new(font_sz, data_family);
+            let label_dir = if bidi::contains_rtl_char(&row.display_label) {
+                TextDir::Rtl
+            } else {
+                TextDir::Ltr
+            };
+            let label_galley = ui_galley(ui, &row.display_label, data_font.clone(), label_color, label_dir);
+            let mut cur_x = x;
+            let clip_painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(text_clip));
+            let label_w = label_galley.size().x;
+            clip_painter.galley(
+                Pos2::new(cur_x, row_rect.center().y - label_galley.size().y * 0.5),
+                label_galley,
+                label_color,
+            );
+            cur_x += label_w;
+            if let Some(val_preview) = row.value_preview.as_deref() {
+                let sep_color = palette.ui.text_muted.to_color32();
+                let sep_galley = ui_galley(ui, ": ", data_font.clone(), sep_color, TextDir::Ltr);
+                let sep_w = sep_galley.size().x;
+                clip_painter.galley(
+                    Pos2::new(cur_x, row_rect.center().y - sep_galley.size().y * 0.5),
+                    sep_galley,
+                    sep_color,
+                );
+                cur_x += sep_w;
+
+                let val_dir = if bidi::contains_rtl_char(val_preview) {
+                    TextDir::Rtl
+                } else {
+                    TextDir::Ltr
+                };
+                let val_galley = ui_galley(ui, val_preview, data_font, dot_color, val_dir);
+                let val_w = val_galley.size().x;
+                clip_painter.galley(
+                    Pos2::new(cur_x, row_rect.center().y - val_galley.size().y * 0.5),
+                    val_galley,
+                    dot_color,
+                );
+                cur_x += val_w;
+            }
+            cur_x - x
+        } else {
+            let mut job = LayoutJob::default();
+            job.append(
+                &row.display_label,
+                0.0,
+                TextFormat {
+                    font_id: FontId::new(font_sz, data_family.clone()),
+                    color: label_color,
+                    ..Default::default()
+                },
+            );
+            if let Some(val_preview) = row.value_preview.as_deref() {
+                job.append(
+                    ": ",
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::new(font_sz, data_family.clone()),
+                        color: palette.ui.text_muted.to_color32(),
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    val_preview,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::new(font_sz, data_family.clone()),
+                        color: dot_color,
+                        ..Default::default()
+                    },
+                );
+            }
+            job.wrap.max_width = avail_text_w;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            let w = galley.size().x;
+            let text_pos = Pos2::new(x, row_rect.center().y - galley.size().y * 0.5);
+            ui.painter()
+                .with_clip_rect(ui.clip_rect().intersect(text_clip))
+                .galley(text_pos, galley, palette.ui.text_primary.to_color32());
+            w
+        };
 
         if let Some(badge) = row.badge.as_deref() {
             let bx = x + text_w.min(avail_text_w) + zoom.scaled(6.0).round();
@@ -934,28 +1034,40 @@ fn render_tree_row(
 
     row_resp.context_menu(|ui| {
         ui.set_min_width(195.0);
-        if ui.button(i18n.t("tree.copy_value")).clicked() {
+        if ui
+            .button(ui_menu_text(ui, i18n.t("tree.copy_value"), ui_dir))
+            .clicked()
+        {
             actions.push(StructuredPreviewAction::CopyText {
                 label: i18n.t("tree.label_value").to_owned(),
                 text: row.copy_value.clone(),
             });
             ui.close();
         }
-        if ui.button(i18n.t("tree.copy_path")).clicked() {
+        if ui
+            .button(ui_menu_text(ui, i18n.t("tree.copy_path"), ui_dir))
+            .clicked()
+        {
             actions.push(StructuredPreviewAction::CopyText {
                 label: i18n.t("tree.label_path").to_owned(),
                 text: row.path.clone(),
             });
             ui.close();
         }
-        if ui.button(i18n.t("tree.copy_key_label")).clicked() {
+        if ui
+            .button(ui_menu_text(ui, i18n.t("tree.copy_key_label"), ui_dir))
+            .clicked()
+        {
             actions.push(StructuredPreviewAction::CopyText {
                 label: i18n.t("tree.label_key").to_owned(),
                 text: row.display_label.clone(),
             });
             ui.close();
         }
-        if ui.button(i18n.t("tree.jump_to_source")).clicked() {
+        if ui
+            .button(ui_menu_text(ui, i18n.t("tree.jump_to_source"), ui_dir))
+            .clicked()
+        {
             actions.push(StructuredPreviewAction::JumpToByte(row.byte_offset));
             ui.close();
         }
@@ -966,29 +1078,45 @@ fn render_tree_row(
             } else {
                 i18n.t("tree.expand_node")
             };
-            if ui.button(toggle_label).clicked() {
+            if ui.button(ui_menu_text(ui, toggle_label, ui_dir)).clicked() {
                 *tree_cmd = Some(TreeUiCmd::ToggleNode(row.id));
                 ui.close();
             }
-            if ui.button(i18n.t("tree.expand_subtree")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("tree.expand_subtree"), ui_dir))
+                .clicked()
+            {
                 *tree_cmd = Some(TreeUiCmd::ExpandSubtree(row.id));
                 ui.close();
             }
-            if ui.button(i18n.t("tree.collapse_subtree")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("tree.collapse_subtree"), ui_dir))
+                .clicked()
+            {
                 *tree_cmd = Some(TreeUiCmd::CollapseSubtree(row.id));
                 ui.close();
             }
         }
         ui.separator();
-        if ui.button(i18n.t("tree.expand_all")).clicked() {
+        if ui
+            .button(ui_menu_text(ui, i18n.t("tree.expand_all"), ui_dir))
+            .clicked()
+        {
             *tree_cmd = Some(TreeUiCmd::ExpandAll);
             ui.close();
         }
-        if ui.button(i18n.t("tree.collapse_all")).clicked() {
+        if ui
+            .button(ui_menu_text(ui, i18n.t("tree.collapse_all"), ui_dir))
+            .clicked()
+        {
             *tree_cmd = Some(TreeUiCmd::CollapseAll);
             ui.close();
         }
-        if has_filter && ui.button(i18n.t("tree.clear_filter_menu")).clicked() {
+        if has_filter
+            && ui
+                .button(ui_menu_text(ui, i18n.t("tree.clear_filter_menu"), ui_dir))
+                .clicked()
+        {
             *tree_cmd = Some(TreeUiCmd::ClearFilter);
             ui.close();
         }
@@ -1025,6 +1153,7 @@ fn paint_mini_button(
     label: &str,
     font_size: f32,
     palette: &ThemePalette,
+    ui_dir: TextDir,
     id_salt: (&str, usize),
 ) -> bool {
     let resp = ui.interact(rect, ui.scope_id().with(id_salt), Sense::click());
@@ -1045,13 +1174,18 @@ fn paint_mini_button(
         Stroke::new(1.0, palette.ui.border.to_color32()),
         egui::StrokeKind::Inside,
     );
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
+    let galley = ui_galley(
+        ui,
         label,
         FontId::new(font_size, FontFamily::Proportional),
         fg,
+        ui_dir,
     );
+    let pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(pos, galley, fg);
     resp.clicked()
 }
 

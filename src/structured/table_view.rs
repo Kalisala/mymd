@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 
-use egui::{Align2, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{Align2, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Sense, Stroke, Vec2};
 
+use crate::bidi::{self, TextDir};
 use crate::editor::diff::{
     LineDiffKind, SourceDiffIndex, blend_diff_bg, diff_bg_pattern_shape, paint_diff_bar,
     paint_diff_deletion_ribbon,
@@ -13,6 +14,7 @@ use crate::structured::{
     blend_color, preview_data_family, preview_prose_family, render_filter_text_edit_context_menu,
     render_structured_common_menu_items, scaled_font,
 };
+use crate::toolbar::{ui_galley, ui_menu_text, ui_widget_text, with_tooltip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SortDir {
@@ -157,14 +159,18 @@ impl TableViewState {
             self.highlighted_cell = None;
         }
 
+        let ui_dir = i18n.direction();
+        let is_rtl = ui_dir.is_rtl();
+
         if tables.is_empty() {
             let resp = ui
                 .centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(i18n.t("table.empty_no_datasets"))
-                            .size(scaled_font(zoom, 13.0))
-                            .color(palette.ui.text_muted.to_color32()),
-                    );
+                    ui.label(ui_widget_text(
+                        i18n.t("table.empty_no_datasets"),
+                        FontId::proportional(scaled_font(zoom, 13.0)),
+                        palette.ui.text_muted.to_color32(),
+                        ui_dir,
+                    ));
                 })
                 .response;
             resp.container_context_menu(|ui| {
@@ -202,11 +208,12 @@ impl TableViewState {
         if dataset.columns.is_empty() {
             let resp = ui
                 .centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(i18n.t("table.empty_no_columns"))
-                            .size(scaled_font(zoom, 13.0))
-                            .color(palette.ui.text_muted.to_color32()),
-                    );
+                    ui.label(ui_widget_text(
+                        i18n.t("table.empty_no_columns"),
+                        FontId::proportional(scaled_font(zoom, 13.0)),
+                        palette.ui.text_muted.to_color32(),
+                        ui_dir,
+                    ));
                 })
                 .response;
             resp.container_context_menu(|ui| {
@@ -240,7 +247,11 @@ impl TableViewState {
         let has_sort = self.sort_col.is_some();
 
         let pending_h_scroll = self.pending_scroll_col.take().map(|col_idx| {
-            let x: f32 = col_widths.iter().take(col_idx).sum();
+            let x: f32 = if is_rtl {
+                col_widths.iter().skip(col_idx + 1).sum()
+            } else {
+                col_widths.iter().take(col_idx).sum()
+            };
             (x - ui.available_width() * 0.25).max(0.0)
         });
         let pending_v_scroll = self.pending_scroll_row.take().and_then(|src_row| {
@@ -356,18 +367,29 @@ impl TableViewState {
                         ui.allocate_exact_size(Vec2::new(table_w, rem_h), Sense::click());
                     bg_resp.context_menu(|ui| {
                         ui.set_min_width(195.0);
-                        if ui.button(i18n.t("table.copy_visible_tsv")).clicked() {
+                        if ui
+                            .button(ui_menu_text(ui, i18n.t("table.copy_visible_tsv"), ui_dir))
+                            .clicked()
+                        {
                             actions.push(StructuredPreviewAction::CopyText {
                                 label: i18n.t("table.label_table_tsv").to_owned(),
                                 text: format_visible_table_tsv(dataset, visible_indices),
                             });
                             ui.close();
                         }
-                        if has_filter && ui.button(i18n.t("table.clear_filter_menu")).clicked() {
+                        if has_filter
+                            && ui
+                                .button(ui_menu_text(ui, i18n.t("table.clear_filter_menu"), ui_dir))
+                                .clicked()
+                        {
                             table_cmd = Some(TableUiCmd::ClearFilter);
                             ui.close();
                         }
-                        if has_sort && ui.button(i18n.t("table.clear_sort")).clicked() {
+                        if has_sort
+                            && ui
+                                .button(ui_menu_text(ui, i18n.t("table.clear_sort"), ui_dir))
+                                .clicked()
+                        {
                             table_cmd = Some(TableUiCmd::SetSort(None));
                             ui.close();
                         }
@@ -421,6 +443,8 @@ impl TableViewState {
         zoom: ZoomState,
         i18n: &I18n,
     ) {
+        let ui_dir = i18n.direction();
+        let is_rtl = ui_dir.is_rtl();
         let border = palette.ui.border.to_color32();
         let frame = egui::Frame::NONE
             .fill(palette.ui.bg_toolbar.to_color32())
@@ -433,7 +457,7 @@ impl TableViewState {
 
         frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
+            ui.with_layout(bidi::row_layout(is_rtl).with_main_wrap(true), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(zoom.scaled(6.0).round(), 4.0);
                 let font_sz = scaled_font(zoom, 12.0);
 
@@ -450,11 +474,17 @@ impl TableViewState {
                         } else {
                             palette.ui.text_primary.to_color32()
                         };
-                        let btn = egui::Button::new(
-                            RichText::new(&ds.label)
-                                .size(scaled_font(zoom, 11.5))
-                                .color(fg),
-                        )
+                        let ds_label = if is_rtl && !bidi::contains_rtl_char(&ds.label) {
+                            bidi::ltr_isolate(&ds.label)
+                        } else {
+                            ds.label.clone()
+                        };
+                        let btn = egui::Button::new(ui_widget_text(
+                            &ds_label,
+                            FontId::proportional(scaled_font(zoom, 11.5)),
+                            fg,
+                            ui_dir,
+                        ))
                         .fill(bg)
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(CornerRadius::same(4));
@@ -465,41 +495,47 @@ impl TableViewState {
                 }
 
                 let search_w = (ui.available_width() * 0.35).clamp(100.0, zoom.scaled(200.0));
+                let hint = ui_widget_text(
+                    i18n.t("table.filter_hint"),
+                    FontId::new(font_sz, FontFamily::Proportional),
+                    palette.ui.text_muted.to_color32(),
+                    ui_dir,
+                );
                 let search_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text(i18n.t("table.filter_hint"))
+                        .hint_text(hint)
                         .font(FontId::new(font_sz, FontFamily::Proportional))
                         .desired_width(search_w),
                 );
                 render_filter_text_edit_context_menu(&search_resp, &mut self.search_query, i18n);
-                if !self.search_query.is_empty()
-                    && ui
-                        .add(
-                            egui::Button::new(crate::ui_icons::atom(
-                                crate::ui_icons::UiIcon::Close,
-                                font_sz.clamp(11.0, 14.0),
-                                palette.ui.text_primary.to_color32(),
-                            ))
-                            .fill(palette.ui.bg_elevated.to_color32())
-                            .stroke(Stroke::new(1.0, border))
-                            .corner_radius(CornerRadius::same(4)),
-                        )
-                        .on_hover_text(i18n.t("table.clear_filter"))
-                        .clicked()
-                {
-                    self.search_query.clear();
+                if !self.search_query.is_empty() {
+                    let clear_resp = ui.add(
+                        egui::Button::new(crate::ui_icons::atom(
+                            crate::ui_icons::UiIcon::Close,
+                            font_sz.clamp(11.0, 14.0),
+                            palette.ui.text_primary.to_color32(),
+                        ))
+                        .fill(palette.ui.bg_elevated.to_color32())
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(4)),
+                    );
+                    if with_tooltip(clear_resp, i18n.t("table.clear_filter"), ui_dir).clicked() {
+                        self.search_query.clear();
+                    }
                 }
 
                 let vis_str = visible_rows.to_string();
                 let tot_str = total_rows.to_string();
-                ui.label(
-                    RichText::new(i18n.tf(
-                        "table.rows_count",
-                        &[("visible", &vis_str), ("total", &tot_str)],
-                    ))
-                    .size(scaled_font(zoom, 11.5))
-                    .color(palette.ui.text_muted.to_color32()),
+                let count_text = i18n.tf(
+                    "table.rows_count",
+                    &[("visible", &vis_str), ("total", &tot_str)],
                 );
+                ui.label(ui_widget_text(
+                    &count_text,
+                    FontId::proportional(scaled_font(zoom, 11.5)),
+                    palette.ui.text_muted.to_color32(),
+                    ui_dir,
+                ));
             });
         });
     }
@@ -736,6 +772,8 @@ fn render_table_header(
     table_cmd: &mut Option<TableUiCmd>,
     actions: &mut Vec<StructuredPreviewAction>,
 ) {
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let total_w = gutter_w + col_widths.iter().sum::<f32>();
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, header_h), Sense::hover());
 
@@ -746,8 +784,15 @@ fn render_table_header(
 
     let font_sz = scaled_font(zoom, 12.0);
 
-    // Gutter '#' cell
-    let gutter_rect = Rect::from_min_size(row_rect.min, Vec2::new(gutter_w, header_h));
+    // Gutter '#' cell (left edge in LTR, right edge in RTL)
+    let gutter_rect = if is_rtl {
+        Rect::from_min_max(
+            Pos2::new(row_rect.right() - gutter_w, row_rect.top()),
+            row_rect.max,
+        )
+    } else {
+        Rect::from_min_size(row_rect.min, Vec2::new(gutter_w, header_h))
+    };
     ui.painter().text(
         gutter_rect.center(),
         Align2::CENTER_CENTER,
@@ -756,7 +801,11 @@ fn render_table_header(
         palette.ui.text_muted.to_color32(),
     );
 
-    let mut x = row_rect.left() + gutter_w;
+    let mut x = if is_rtl {
+        row_rect.right() - gutter_w
+    } else {
+        row_rect.left() + gutter_w
+    };
     for (col_idx, (col, &col_w)) in dataset.columns.iter().zip(col_widths.iter()).enumerate() {
         ui.painter().vline(
             x,
@@ -764,7 +813,11 @@ fn render_table_header(
             Stroke::new(1.0, border_color),
         );
 
-        let cell_rect = Rect::from_min_size(Pos2::new(x, row_rect.top()), Vec2::new(col_w, header_h));
+        let cell_rect = if is_rtl {
+            Rect::from_min_size(Pos2::new(x - col_w, row_rect.top()), Vec2::new(col_w, header_h))
+        } else {
+            Rect::from_min_size(Pos2::new(x, row_rect.top()), Vec2::new(col_w, header_h))
+        };
         let col_diff_kind = diff
             .map(|d| d.status_for_line(d.line_of_byte(col.byte_offset)))
             .unwrap_or(LineDiffKind::Unchanged);
@@ -796,34 +849,53 @@ fn render_table_header(
         }
         resp.context_menu(|ui| {
             ui.set_min_width(195.0);
-            if ui.button(i18n.t("table.sort_asc")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("table.sort_asc"), ui_dir))
+                .clicked()
+            {
                 *table_cmd = Some(TableUiCmd::SetSort(Some((col_idx, SortDir::Asc))));
                 ui.close();
             }
-            if ui.button(i18n.t("table.sort_desc")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("table.sort_desc"), ui_dir))
+                .clicked()
+            {
                 *table_cmd = Some(TableUiCmd::SetSort(Some((col_idx, SortDir::Desc))));
                 ui.close();
             }
-            if sort_col.is_some() && ui.button(i18n.t("table.clear_sort")).clicked() {
+            if sort_col.is_some()
+                && ui
+                    .button(ui_menu_text(ui, i18n.t("table.clear_sort"), ui_dir))
+                    .clicked()
+            {
                 *table_cmd = Some(TableUiCmd::SetSort(None));
                 ui.close();
             }
             ui.separator();
-            if ui.button(i18n.t("table.copy_col_name")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("table.copy_col_name"), ui_dir))
+                .clicked()
+            {
                 actions.push(StructuredPreviewAction::CopyText {
                     label: i18n.t("table.label_col_name").to_owned(),
                     text: col.name.clone(),
                 });
                 ui.close();
             }
-            if ui.button(i18n.t("table.copy_col_values")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("table.copy_col_values"), ui_dir))
+                .clicked()
+            {
                 actions.push(StructuredPreviewAction::CopyText {
                     label: i18n.tf("table.label_col_values", &[("name", &col.name)]),
                     text: format_column_values(dataset, visible_indices, col_idx),
                 });
                 ui.close();
             }
-            if ui.button(i18n.t("table.jump_to_col")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("table.jump_to_col"), ui_dir))
+                .clicked()
+            {
                 actions.push(StructuredPreviewAction::JumpToByte(col.byte_offset));
                 ui.close();
             }
@@ -831,8 +903,20 @@ fn render_table_header(
         });
 
         let sort_indicator = match sort_col {
-            Some((c, SortDir::Asc)) if c == col_idx => " ▲",
-            Some((c, SortDir::Desc)) if c == col_idx => " ▼",
+            Some((c, SortDir::Asc)) if c == col_idx => {
+                if is_rtl {
+                    "▲ "
+                } else {
+                    " ▲"
+                }
+            }
+            Some((c, SortDir::Desc)) if c == col_idx => {
+                if is_rtl {
+                    "▼ "
+                } else {
+                    " ▼"
+                }
+            }
             _ => "",
         };
 
@@ -855,42 +939,97 @@ fn render_table_header(
         let ind_w = ind_galley.as_ref().map_or(0.0, |g| g.size().x);
 
         let avail_name_w = (col_w - cell_pad_x * 2.0 - ind_w).max(8.0);
-        let name_galley = ui.painter().layout_no_wrap(
-            col.name.clone(),
-            FontId::new(font_sz, prose_family),
-            text_color,
-        );
-
-        let name_clip = Rect::from_min_max(
-            Pos2::new(cell_rect.left() + cell_pad_x, cell_rect.top()),
-            Pos2::new(cell_rect.left() + cell_pad_x + avail_name_w, cell_rect.bottom()),
-        );
-        let name_pos = if col.numeric {
-            let drawn_w = name_galley.size().x.min(avail_name_w);
-            Pos2::new(
-                cell_rect.right() - cell_pad_x - ind_w - drawn_w,
-                cell_rect.center().y - name_galley.size().y * 0.5,
+        let name_galley = if is_rtl {
+            let name_text = if bidi::contains_rtl_char(&col.name) {
+                col.name.clone()
+            } else {
+                bidi::ltr_isolate(&col.name)
+            };
+            ui_galley(
+                ui,
+                &name_text,
+                FontId::new(font_sz, prose_family),
+                text_color,
+                ui_dir,
+            )
+        } else if bidi::contains_rtl_char(&col.name) {
+            ui_galley(
+                ui,
+                &col.name,
+                FontId::new(font_sz, prose_family),
+                text_color,
+                TextDir::Rtl,
             )
         } else {
-            Pos2::new(
-                cell_rect.left() + cell_pad_x,
-                cell_rect.center().y - name_galley.size().y * 0.5,
+            ui.painter().layout_no_wrap(
+                col.name.clone(),
+                FontId::new(font_sz, prose_family),
+                text_color,
             )
         };
-        ui.painter()
-            .with_clip_rect(ui.clip_rect().intersect(name_clip))
-            .galley(name_pos, name_galley, text_color);
 
-        if let Some(ig) = ind_galley {
-            let ix = cell_rect.right() - cell_pad_x - ig.size().x;
-            ui.painter().galley(
-                Pos2::new(ix, cell_rect.center().y - ig.size().y * 0.5),
-                ig,
-                text_color,
+        if is_rtl {
+            let name_clip = Rect::from_min_max(
+                Pos2::new(cell_rect.left() + cell_pad_x + ind_w, cell_rect.top()),
+                Pos2::new(cell_rect.right() - cell_pad_x, cell_rect.bottom()),
             );
-        }
+            let name_pos = if col.numeric {
+                Pos2::new(
+                    cell_rect.left() + cell_pad_x + ind_w,
+                    cell_rect.center().y - name_galley.size().y * 0.5,
+                )
+            } else {
+                Pos2::new(
+                    cell_rect.right() - cell_pad_x - name_galley.size().x,
+                    cell_rect.center().y - name_galley.size().y * 0.5,
+                )
+            };
+            ui.painter()
+                .with_clip_rect(ui.clip_rect().intersect(name_clip))
+                .galley(name_pos, name_galley, text_color);
 
-        x += col_w;
+            if let Some(ig) = ind_galley {
+                let ix = cell_rect.left() + cell_pad_x;
+                ui.painter().galley(
+                    Pos2::new(ix, cell_rect.center().y - ig.size().y * 0.5),
+                    ig,
+                    text_color,
+                );
+            }
+
+            x -= col_w;
+        } else {
+            let name_clip = Rect::from_min_max(
+                Pos2::new(cell_rect.left() + cell_pad_x, cell_rect.top()),
+                Pos2::new(cell_rect.left() + cell_pad_x + avail_name_w, cell_rect.bottom()),
+            );
+            let name_pos = if col.numeric {
+                let drawn_w = name_galley.size().x.min(avail_name_w);
+                Pos2::new(
+                    cell_rect.right() - cell_pad_x - ind_w - drawn_w,
+                    cell_rect.center().y - name_galley.size().y * 0.5,
+                )
+            } else {
+                Pos2::new(
+                    cell_rect.left() + cell_pad_x,
+                    cell_rect.center().y - name_galley.size().y * 0.5,
+                )
+            };
+            ui.painter()
+                .with_clip_rect(ui.clip_rect().intersect(name_clip))
+                .galley(name_pos, name_galley, text_color);
+
+            if let Some(ig) = ind_galley {
+                let ix = cell_rect.right() - cell_pad_x - ig.size().x;
+                ui.painter().galley(
+                    Pos2::new(ix, cell_rect.center().y - ig.size().y * 0.5),
+                    ig,
+                    text_color,
+                );
+            }
+
+            x += col_w;
+        }
     }
 
     ui.painter().rect_stroke(
@@ -987,12 +1126,21 @@ fn render_table_data_row(
         ui.painter().add(shape);
     }
 
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let border_color = palette.preview.table_border.to_color32();
     let font_sz = scaled_font(zoom, 12.0);
     let row = &dataset.rows[src_row_idx];
 
-    // Row index gutter '#'
-    let gutter_rect = Rect::from_min_size(row_rect.min, Vec2::new(gutter_w, row_h));
+    // Row index gutter '#' (left edge in LTR, right edge in RTL)
+    let gutter_rect = if is_rtl {
+        Rect::from_min_max(
+            Pos2::new(row_rect.right() - gutter_w, row_rect.top()),
+            row_rect.max,
+        )
+    } else {
+        Rect::from_min_size(row_rect.min, Vec2::new(gutter_w, row_h))
+    };
     let gutter_resp = ui.interact(
         gutter_rect,
         ui.scope_id().with(("mymd_tbl_gutter", vis_idx)),
@@ -1006,7 +1154,13 @@ fn render_table_data_row(
         );
     }
     if row_diff_kind != LineDiffKind::Unchanged {
-        let bar_x = if is_row_highlighted {
+        let bar_x = if is_rtl {
+            if is_row_highlighted {
+                gutter_rect.right() - 8.5
+            } else {
+                gutter_rect.right() - 5.0
+            }
+        } else if is_row_highlighted {
             gutter_rect.left() + 3.5
         } else {
             gutter_rect.left()
@@ -1015,17 +1169,41 @@ fn render_table_data_row(
         paint_diff_bar(ui.painter(), bar, pattern_anchor, row_diff_kind, palette);
     }
     if is_row_highlighted {
-        let bar = Rect::from_min_size(gutter_rect.min, Vec2::new(3.0, row_h));
+        let bar_x = if is_rtl {
+            gutter_rect.right() - 3.0
+        } else {
+            gutter_rect.left()
+        };
+        let bar = Rect::from_min_size(Pos2::new(bar_x, gutter_rect.top()), Vec2::new(3.0, row_h));
         ui.painter()
             .rect_filled(bar, CornerRadius::ZERO, palette.ui.accent.to_color32());
     }
-    ui.painter().text(
-        Pos2::new(gutter_rect.right() - cell_pad_x, gutter_rect.center().y),
-        Align2::RIGHT_CENTER,
-        (src_row_idx + 1).to_string(),
-        FontId::new(scaled_font(zoom, 11.0), FontFamily::Monospace),
-        palette.ui.text_muted.to_color32(),
-    );
+    let row_num_str = (src_row_idx + 1).to_string();
+    if is_rtl {
+        let num_galley = ui_galley(
+            ui,
+            &bidi::ltr_isolate(&row_num_str),
+            FontId::new(scaled_font(zoom, 11.0), FontFamily::Monospace),
+            palette.ui.text_muted.to_color32(),
+            TextDir::Ltr,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                gutter_rect.left() + cell_pad_x,
+                gutter_rect.center().y - num_galley.size().y * 0.5,
+            ),
+            num_galley,
+            palette.ui.text_muted.to_color32(),
+        );
+    } else {
+        ui.painter().text(
+            Pos2::new(gutter_rect.right() - cell_pad_x, gutter_rect.center().y),
+            Align2::RIGHT_CENTER,
+            row_num_str,
+            FontId::new(scaled_font(zoom, 11.0), FontFamily::Monospace),
+            palette.ui.text_muted.to_color32(),
+        );
+    }
     if gutter_resp.clicked() {
         *new_highlight = Some((dataset_idx, src_row_idx, None));
         if let Some(byte_offset) = row_byte_offset {
@@ -1038,19 +1216,27 @@ fn render_table_data_row(
     gutter_resp.context_menu(|ui| {
         ui.set_min_width(195.0);
         if let Some(byte_offset) = row_byte_offset
-            && ui.button(i18n.t("table.jump_to_row")).clicked()
+            && ui
+                .button(ui_menu_text(ui, i18n.t("table.jump_to_row"), ui_dir))
+                .clicked()
         {
             actions.push(StructuredPreviewAction::JumpToByte(byte_offset));
             ui.close();
         }
-        if ui.button(i18n.t("table.copy_row_tsv")).clicked() {
+        if ui
+            .button(ui_menu_text(ui, i18n.t("table.copy_row_tsv"), ui_dir))
+            .clicked()
+        {
             actions.push(StructuredPreviewAction::CopyText {
                 label: i18n.t("table.label_row_tsv").to_owned(),
                 text: format_row_tsv(row),
             });
             ui.close();
         }
-        if ui.button(i18n.t("table.copy_row_json")).clicked() {
+        if ui
+            .button(ui_menu_text(ui, i18n.t("table.copy_row_json"), ui_dir))
+            .clicked()
+        {
             actions.push(StructuredPreviewAction::CopyText {
                 label: i18n.t("table.label_row_json").to_owned(),
                 text: format_row_json(&dataset.columns, row),
@@ -1060,7 +1246,11 @@ fn render_table_data_row(
         render_structured_common_menu_items(ui, menu_ctx, true, i18n, actions);
     });
 
-    let mut x = row_rect.left() + gutter_w;
+    let mut x = if is_rtl {
+        row_rect.right() - gutter_w
+    } else {
+        row_rect.left() + gutter_w
+    };
     for (col_idx, (col, &col_w)) in dataset.columns.iter().zip(col_widths.iter()).enumerate() {
         ui.painter().vline(
             x,
@@ -1068,7 +1258,11 @@ fn render_table_data_row(
             Stroke::new(1.0, border_color),
         );
 
-        let cell_rect = Rect::from_min_size(Pos2::new(x, row_rect.top()), Vec2::new(col_w, row_h));
+        let cell_rect = if is_rtl {
+            Rect::from_min_size(Pos2::new(x - col_w, row_rect.top()), Vec2::new(col_w, row_h))
+        } else {
+            Rect::from_min_size(Pos2::new(x, row_rect.top()), Vec2::new(col_w, row_h))
+        };
         let cell_text = row.get(col_idx).map(String::as_str).unwrap_or("");
         let cell_resp = ui.interact(
             cell_rect,
@@ -1118,17 +1312,63 @@ fn render_table_data_row(
             palette.preview.text.to_color32()
         };
         let data_family = preview_data_family(ui);
-        let galley = ui.painter().layout_no_wrap(
-            cell_text.to_owned(),
-            FontId::new(font_sz, data_family),
-            text_color,
-        );
+        let galley = if col.numeric {
+            if is_rtl {
+                ui_galley(
+                    ui,
+                    &bidi::ltr_isolate(cell_text),
+                    FontId::new(font_sz, data_family),
+                    text_color,
+                    TextDir::Ltr,
+                )
+            } else {
+                ui.painter().layout_no_wrap(
+                    cell_text.to_owned(),
+                    FontId::new(font_sz, data_family),
+                    text_color,
+                )
+            }
+        } else if bidi::contains_rtl_char(cell_text) {
+            ui_galley(
+                ui,
+                cell_text,
+                FontId::new(font_sz, data_family),
+                text_color,
+                TextDir::Rtl,
+            )
+        } else if is_rtl {
+            ui_galley(
+                ui,
+                &bidi::ltr_isolate(cell_text),
+                FontId::new(font_sz, data_family),
+                text_color,
+                ui_dir,
+            )
+        } else {
+            ui.painter().layout_no_wrap(
+                cell_text.to_owned(),
+                FontId::new(font_sz, data_family),
+                text_color,
+            )
+        };
         let avail_w = (col_w - cell_pad_x * 2.0).max(4.0);
         let text_clip = Rect::from_min_max(
             Pos2::new(cell_rect.left() + cell_pad_x, cell_rect.top()),
             Pos2::new(cell_rect.right() - cell_pad_x, cell_rect.bottom()),
         );
-        let text_pos = if col.numeric {
+        let text_pos = if is_rtl {
+            if col.numeric {
+                Pos2::new(
+                    cell_rect.left() + cell_pad_x,
+                    cell_rect.center().y - galley.size().y * 0.5,
+                )
+            } else {
+                Pos2::new(
+                    cell_rect.right() - cell_pad_x - galley.size().x,
+                    cell_rect.center().y - galley.size().y * 0.5,
+                )
+            }
+        } else if col.numeric {
             let w = galley.size().x.min(avail_w);
             Pos2::new(
                 cell_rect.right() - cell_pad_x - w,
@@ -1173,33 +1413,48 @@ fn render_table_data_row(
         }
         cell_resp.context_menu(|ui| {
             ui.set_min_width(195.0);
-            if ui.button(i18n.t("table.copy_cell")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("table.copy_cell"), ui_dir))
+                .clicked()
+            {
                 actions.push(StructuredPreviewAction::CopyText {
                     label: i18n.t("table.label_cell").to_owned(),
                     text: cell_text.to_owned(),
                 });
                 ui.close();
             }
-            if ui.button(i18n.t("table.copy_row_tsv")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("table.copy_row_tsv"), ui_dir))
+                .clicked()
+            {
                 actions.push(StructuredPreviewAction::CopyText {
                     label: i18n.t("table.label_row_tsv").to_owned(),
                     text: format_row_tsv(row),
                 });
                 ui.close();
             }
-            if ui.button(i18n.t("table.copy_row_json")).clicked() {
+            if ui
+                .button(ui_menu_text(ui, i18n.t("table.copy_row_json"), ui_dir))
+                .clicked()
+            {
                 actions.push(StructuredPreviewAction::CopyText {
                     label: i18n.t("table.label_row_json").to_owned(),
                     text: format_row_json(&dataset.columns, row),
                 });
                 ui.close();
             }
-            if !cell_text.is_empty() && ui.button(i18n.t("table.filter_by_value")).clicked() {
+            if !cell_text.is_empty()
+                && ui
+                    .button(ui_menu_text(ui, i18n.t("table.filter_by_value"), ui_dir))
+                    .clicked()
+            {
                 *table_cmd = Some(TableUiCmd::SetFilter(cell_text.to_owned()));
                 ui.close();
             }
             if let Some(byte_offset) = cell_byte_offset
-                && ui.button(i18n.t("table.jump_to_source")).clicked()
+                && ui
+                    .button(ui_menu_text(ui, i18n.t("table.jump_to_source"), ui_dir))
+                    .clicked()
             {
                 actions.push(StructuredPreviewAction::JumpToByte(byte_offset));
                 ui.close();
@@ -1207,10 +1462,19 @@ fn render_table_data_row(
             render_structured_common_menu_items(ui, menu_ctx, true, i18n, actions);
         });
         if !cell_text.is_empty() {
-            cell_resp.on_hover_text(cell_text);
+            let tip = if col.numeric || (is_rtl && !bidi::contains_rtl_char(cell_text)) {
+                bidi::ltr_isolate(cell_text)
+            } else {
+                cell_text.to_owned()
+            };
+            with_tooltip(cell_resp, &tip, ui_dir);
         }
 
-        x += col_w;
+        if is_rtl {
+            x -= col_w;
+        } else {
+            x += col_w;
+        }
     }
 
     ui.painter().hline(

@@ -4013,6 +4013,7 @@ impl eframe::App for MyMdApp {
                         &mut self.config.side_panel_tab,
                         &tabs,
                         palette,
+                        ui_dir,
                     );
                     ui.add_space(6.0);
                     let active_title = match self.config.side_panel_tab {

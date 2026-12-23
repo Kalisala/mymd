@@ -4,7 +4,7 @@
 //! `EditorState` so undo, multi-cursor, and column selections behave the same for all of them.
 
 use egui::text::CCursor;
-use egui::{Area, Event, Frame, Id, Key, Margin, Modifiers, Order, RichText, TextEdit, pos2};
+use egui::{Area, Event, Frame, Id, Key, Margin, Modifiers, Order, TextEdit, pos2};
 
 use super::EditorState;
 use super::multi_select::{MultiSelection, SelectionSpan};
@@ -1381,7 +1381,20 @@ impl EditorState {
                             edit = edit.text_color(ui.visuals().error_fg_color);
                         }
                         let resp = ui.add(edit);
-                        ui.label(RichText::new(hint).small());
+                        let ui_dir = i18n.direction();
+                        let hint_font = egui::TextStyle::Small.resolve(ui.style());
+                        let hint_color = ui.visuals().text_color();
+                        ui.with_layout(
+                            egui::Layout::top_down(crate::bidi::start_align(ui_dir.is_rtl())),
+                            |ui| {
+                                ui.label(crate::toolbar::ui_widget_text(
+                                    &hint,
+                                    hint_font,
+                                    hint_color,
+                                    ui_dir,
+                                ));
+                            },
+                        );
                         // Widgets in an Area's first (sizing) pass cannot hold focus yet.
                         if !ui.is_sizing_pass() && !goto.focus_requested {
                             goto.focus_requested = true;
@@ -1438,61 +1451,79 @@ pub fn render_line_menu(
     auto_close: bool,
     i18n: &I18n,
 ) -> Option<EditAction> {
+    let ui_dir = i18n.direction();
     let mut chosen = None;
-    ui.menu_button(i18n.t("edit_menu.lines"), |ui| {
-        ui.set_min_width(215.0);
-        for (key, shortcut, action, enabled) in [
-            (
-                "edit_menu.toggle_comment",
-                "Ctrl+/",
-                EditAction::ToggleComment,
-                supports_comments(file_type),
-            ),
-            (
-                "edit_menu.indent",
-                "Tab",
-                EditAction::Indent,
-                file_type != FileType::Csv,
-            ),
-            (
-                "edit_menu.outdent",
-                "Shift+Tab",
-                EditAction::Outdent,
-                file_type != FileType::Csv,
-            ),
-            (
-                "edit_menu.move_line_up",
-                "Alt+↑",
-                EditAction::MoveLineUp,
-                true,
-            ),
-            (
-                "edit_menu.move_line_down",
-                "Alt+↓",
-                EditAction::MoveLineDown,
-                true,
-            ),
-            (
-                "edit_menu.duplicate_line",
-                "Ctrl+Shift+D",
-                EditAction::DuplicateLine,
-                true,
-            ),
-        ] {
-            let button = egui::Button::new(i18n.t(key)).shortcut_text(shortcut);
-            if ui.add_enabled(enabled, button).clicked() {
-                chosen = Some(action);
-                ui.close();
+    ui.menu_button(
+        crate::toolbar::ui_menu_text(ui, i18n.t("edit_menu.lines"), ui_dir),
+        |ui| {
+            ui.set_min_width(215.0);
+            for (key, shortcut, action, enabled) in [
+                (
+                    "edit_menu.toggle_comment",
+                    "Ctrl+/",
+                    EditAction::ToggleComment,
+                    supports_comments(file_type),
+                ),
+                (
+                    "edit_menu.indent",
+                    "Tab",
+                    EditAction::Indent,
+                    file_type != FileType::Csv,
+                ),
+                (
+                    "edit_menu.outdent",
+                    "Shift+Tab",
+                    EditAction::Outdent,
+                    file_type != FileType::Csv,
+                ),
+                (
+                    "edit_menu.move_line_up",
+                    "Alt+↑",
+                    EditAction::MoveLineUp,
+                    true,
+                ),
+                (
+                    "edit_menu.move_line_down",
+                    "Alt+↓",
+                    EditAction::MoveLineDown,
+                    true,
+                ),
+                (
+                    "edit_menu.duplicate_line",
+                    "Ctrl+Shift+D",
+                    EditAction::DuplicateLine,
+                    true,
+                ),
+            ] {
+                let button = egui::Button::new(crate::toolbar::ui_menu_text(
+                    ui,
+                    i18n.t(key),
+                    ui_dir,
+                ))
+                .shortcut_text(shortcut);
+                if ui.add_enabled(enabled, button).clicked() {
+                    chosen = Some(action);
+                    ui.close();
+                }
             }
-        }
-    });
-    let goto = egui::Button::new(i18n.t("edit_menu.go_to_line")).shortcut_text("Ctrl+G");
+        },
+    );
+    let goto = egui::Button::new(crate::toolbar::ui_menu_text(
+        ui,
+        i18n.t("edit_menu.go_to_line"),
+        ui_dir,
+    ))
+    .shortcut_text("Ctrl+G");
     if ui.add(goto).clicked() {
         chosen = Some(EditAction::GoToLine);
         ui.close();
     }
-    let bracket =
-        egui::Button::new(i18n.t("edit_menu.go_to_bracket")).shortcut_text("Ctrl+Shift+\\");
+    let bracket = egui::Button::new(crate::toolbar::ui_menu_text(
+        ui,
+        i18n.t("edit_menu.go_to_bracket"),
+        ui_dir,
+    ))
+    .shortcut_text("Ctrl+Shift+\\");
     if ui
         .add_enabled(supports_brackets(file_type), bracket)
         .clicked()
@@ -1500,8 +1531,12 @@ pub fn render_line_menu(
         chosen = Some(EditAction::GoToBracket);
         ui.close();
     }
-    let select =
-        egui::Button::new(i18n.t("edit_menu.select_to_bracket")).shortcut_text("Ctrl+Shift+M");
+    let select = egui::Button::new(crate::toolbar::ui_menu_text(
+        ui,
+        i18n.t("edit_menu.select_to_bracket"),
+        ui_dir,
+    ))
+    .shortcut_text("Ctrl+Shift+M");
     if ui
         .add_enabled(supports_brackets(file_type), select)
         .clicked()
@@ -1511,7 +1546,10 @@ pub fn render_line_menu(
     }
     let mut on = auto_close;
     if ui
-        .checkbox(&mut on, i18n.t("edit_menu.auto_close_brackets"))
+        .checkbox(
+            &mut on,
+            crate::toolbar::ui_menu_text(ui, i18n.t("edit_menu.auto_close_brackets"), ui_dir),
+        )
         .clicked()
     {
         chosen = Some(EditAction::ToggleAutoClose);

@@ -4,10 +4,12 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
+use crate::bidi::{self, TextDir};
 use crate::document::Document;
 use crate::editor::diff::{LineDiffKind, diff_bar_color, diff_delete_color};
 use crate::i18n::I18n;
 use crate::model::{ThemeMode, ThemePalette, ZoomState};
+use crate::toolbar::{ui_galley, ui_menu_text, ui_widget_text, with_tooltip};
 
 use super::engine::{RowKind, SideBySideItem, UnifiedItem};
 use super::{CompareLayout, CompareSession};
@@ -166,9 +168,12 @@ fn render_header_bar(
     i18n: &I18n,
     actions: &mut Vec<CompareAction>,
 ) {
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let border_color = palette.ui.border.to_color32();
     let muted = palette.ui.text_muted.to_color32();
     let accent = palette.ui.accent.to_color32();
+    let small_font = egui::TextStyle::Small.resolve(ui.style());
 
     Frame::new()
         .fill(palette.ui.bg_toolbar.to_color32())
@@ -176,58 +181,87 @@ fn render_header_bar(
         .stroke(Stroke::NONE)
         .show(ui, |ui| {
             ui.set_min_height(HEADER_BAR_H - 8.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.with_layout(bidi::row_layout(is_rtl).with_main_wrap(true), |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
 
                 // Pick comparison source buttons
-                if ui
-                    .button(i18n.t("compare.pick_file"))
-                    .on_hover_text(i18n.t("compare.pick_file_tooltip"))
-                    .clicked()
-                {
+                let pick_resp = ui.button(ui_menu_text(ui, i18n.t("compare.pick_file"), ui_dir));
+                if with_tooltip(pick_resp, i18n.t("compare.pick_file_tooltip"), ui_dir).clicked() {
                     actions.push(CompareAction::PickFile);
                 }
 
-                if ui
-                    .button(i18n.t("compare.swap"))
-                    .on_hover_text(i18n.t("compare.swap_tooltip"))
-                    .clicked()
-                {
+                let swap_resp = ui.button(ui_menu_text(ui, i18n.t("compare.swap"), ui_dir));
+                if with_tooltip(swap_resp, i18n.t("compare.swap_tooltip"), ui_dir).clicked() {
                     session.swapped = !session.swapped;
                     session.reset_navigation();
                 }
 
                 ui.separator();
 
-                // Stats badge
+                // Stats badge (keep `+N`, `-N`, `~N` LTR-isolated)
                 let stats = session.diff.stats;
                 if stats.is_identical() {
-                    ui.label(
-                        RichText::new(i18n.t("compare.identical"))
-                            .small()
-                            .strong()
-                            .color(colors.added_bar),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(format!("+{}", stats.added))
-                            .small()
-                            .strong()
-                            .color(colors.added_bar),
-                    );
-                    ui.label(
-                        RichText::new(format!("-{}", stats.deleted))
-                            .small()
-                            .strong()
-                            .color(colors.deleted_bar),
-                    );
-                    if stats.modified > 0 {
+                    if is_rtl {
+                        ui.label(ui_widget_text(
+                            i18n.t("compare.identical"),
+                            small_font.clone(),
+                            colors.added_bar,
+                            ui_dir,
+                        ));
+                    } else {
                         ui.label(
-                            RichText::new(format!("~{}", stats.modified))
+                            RichText::new(i18n.t("compare.identical"))
                                 .small()
                                 .strong()
-                                .color(colors.modified_bar),
+                                .color(colors.added_bar),
                         );
+                    }
+                } else {
+                    let added_text = format!("+{}", stats.added);
+                    let deleted_text = format!("-{}", stats.deleted);
+                    if is_rtl {
+                        ui.label(ui_widget_text(
+                            &bidi::ltr_isolate(&added_text),
+                            small_font.clone(),
+                            colors.added_bar,
+                            TextDir::Ltr,
+                        ));
+                        ui.label(ui_widget_text(
+                            &bidi::ltr_isolate(&deleted_text),
+                            small_font.clone(),
+                            colors.deleted_bar,
+                            TextDir::Ltr,
+                        ));
+                        if stats.modified > 0 {
+                            let mod_text = format!("~{}", stats.modified);
+                            ui.label(ui_widget_text(
+                                &bidi::ltr_isolate(&mod_text),
+                                small_font.clone(),
+                                colors.modified_bar,
+                                TextDir::Ltr,
+                            ));
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(added_text)
+                                .small()
+                                .strong()
+                                .color(colors.added_bar),
+                        );
+                        ui.label(
+                            RichText::new(deleted_text)
+                                .small()
+                                .strong()
+                                .color(colors.deleted_bar),
+                        );
+                        if stats.modified > 0 {
+                            ui.label(
+                                RichText::new(format!("~{}", stats.modified))
+                                    .small()
+                                    .strong()
+                                    .color(colors.modified_bar),
+                            );
+                        }
                     }
                 }
 
@@ -237,32 +271,26 @@ fn render_header_bar(
                 let hunk_count = session.diff.hunks.len();
                 let nav_enabled = hunk_count > 0;
                 let nav_fg = palette.ui.text_primary.to_color32();
-                if ui
-                    .add_enabled(
-                        nav_enabled,
-                        Button::new(crate::ui_icons::atom(
-                            crate::ui_icons::UiIcon::ChevronUp,
-                            13.0,
-                            nav_fg,
-                        )),
-                    )
-                    .on_hover_text(i18n.t("compare.prev_change"))
-                    .clicked()
-                {
+                let prev_resp = ui.add_enabled(
+                    nav_enabled,
+                    Button::new(crate::ui_icons::atom(
+                        crate::ui_icons::UiIcon::ChevronUp,
+                        13.0,
+                        nav_fg,
+                    )),
+                );
+                if with_tooltip(prev_resp, i18n.t("compare.prev_change"), ui_dir).clicked() {
                     session.prev_hunk();
                 }
-                if ui
-                    .add_enabled(
-                        nav_enabled,
-                        Button::new(crate::ui_icons::atom(
-                            crate::ui_icons::UiIcon::ChevronDown,
-                            13.0,
-                            nav_fg,
-                        )),
-                    )
-                    .on_hover_text(i18n.t("compare.next_change"))
-                    .clicked()
-                {
+                let next_resp = ui.add_enabled(
+                    nav_enabled,
+                    Button::new(crate::ui_icons::atom(
+                        crate::ui_icons::UiIcon::ChevronDown,
+                        13.0,
+                        nav_fg,
+                    )),
+                );
+                if with_tooltip(next_resp, i18n.t("compare.next_change"), ui_dir).clicked() {
                     session.next_hunk();
                 }
                 let counter_text = if hunk_count == 0 {
@@ -270,20 +298,35 @@ fn render_header_bar(
                 } else {
                     format!("{} / {}", session.active_hunk + 1, hunk_count)
                 };
-                ui.label(RichText::new(counter_text).small().color(muted));
+                if is_rtl {
+                    ui.label(ui_widget_text(
+                        &bidi::ltr_isolate(&counter_text),
+                        small_font.clone(),
+                        muted,
+                        TextDir::Ltr,
+                    ));
+                } else {
+                    ui.label(RichText::new(counter_text).small().color(muted));
+                }
 
                 ui.separator();
 
                 // Layout toggle: Side-by-Side / Unified
                 let sbs_active = session.layout == CompareLayout::SideBySide;
                 if ui
-                    .selectable_label(sbs_active, i18n.t("compare.side_by_side"))
+                    .selectable_label(
+                        sbs_active,
+                        ui_menu_text(ui, i18n.t("compare.side_by_side"), ui_dir),
+                    )
                     .clicked()
                 {
                     session.layout = CompareLayout::SideBySide;
                 }
                 if ui
-                    .selectable_label(!sbs_active, i18n.t("compare.unified"))
+                    .selectable_label(
+                        !sbs_active,
+                        ui_menu_text(ui, i18n.t("compare.unified"), ui_dir),
+                    )
                     .clicked()
                 {
                     session.layout = CompareLayout::Unified;
@@ -292,21 +335,25 @@ fn render_header_bar(
                 ui.separator();
 
                 // Filter toggles
-                if ui
-                    .selectable_label(session.only_changes, i18n.t("compare.only_changes"))
-                    .on_hover_text(i18n.t("compare.only_changes_tooltip"))
-                    .clicked()
+                let only_resp = ui.selectable_label(
+                    session.only_changes,
+                    ui_menu_text(ui, i18n.t("compare.only_changes"), ui_dir),
+                );
+                if with_tooltip(only_resp, i18n.t("compare.only_changes_tooltip"), ui_dir).clicked()
                 {
                     session.only_changes = !session.only_changes;
                 }
 
-                if ui
-                    .selectable_label(
-                        session.options.ignore_whitespace,
-                        i18n.t("compare.ignore_whitespace"),
-                    )
-                    .on_hover_text(i18n.t("compare.ignore_whitespace_tooltip"))
-                    .clicked()
+                let ws_resp = ui.selectable_label(
+                    session.options.ignore_whitespace,
+                    ui_menu_text(ui, i18n.t("compare.ignore_whitespace"), ui_dir),
+                );
+                if with_tooltip(
+                    ws_resp,
+                    i18n.t("compare.ignore_whitespace_tooltip"),
+                    ui_dir,
+                )
+                .clicked()
                 {
                     session.options.ignore_whitespace = !session.options.ignore_whitespace;
                     session.reset_navigation();
@@ -314,36 +361,33 @@ fn render_header_bar(
 
                 ui.separator();
 
-                if ui
-                    .add_enabled(
-                        !stats.is_identical(),
-                        Button::new(i18n.t("compare.copy_patch")),
-                    )
-                    .on_hover_text(i18n.t("compare.copy_patch_tooltip"))
-                    .clicked()
-                {
+                let copy_resp = ui.add_enabled(
+                    !stats.is_identical(),
+                    Button::new(ui_menu_text(ui, i18n.t("compare.copy_patch"), ui_dir)),
+                );
+                if with_tooltip(copy_resp, i18n.t("compare.copy_patch_tooltip"), ui_dir).clicked() {
                     actions.push(CompareAction::CopyPatch(session.build_patch(doc, i18n)));
                 }
 
-                // Right-aligned Close button
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(i18n.t("compare.close")).color(accent),
-                            ),
-                        )
-                        .on_hover_text(i18n.t("compare.close_tooltip"))
-                        .clicked()
-                    {
+                // End-aligned Close button (right in LTR, left in RTL)
+                ui.with_layout(bidi::opposite_row_layout(is_rtl), |ui| {
+                    let close_btn = Button::new(ui_widget_text(
+                        i18n.t("compare.close"),
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        accent,
+                        ui_dir,
+                    ));
+                    let close_resp = ui.add(close_btn);
+                    if with_tooltip(close_resp, i18n.t("compare.close_tooltip"), ui_dir).clicked() {
                         actions.push(CompareAction::Close);
                     }
                     if session.diff.truncated {
-                        ui.label(
-                            RichText::new(i18n.t("compare.truncated"))
-                                .small()
-                                .color(palette.ui.warning.to_color32()),
-                        );
+                        ui.label(ui_widget_text(
+                            i18n.t("compare.truncated"),
+                            small_font.clone(),
+                            palette.ui.warning.to_color32(),
+                            ui_dir,
+                        ));
                     }
                 });
             });
@@ -357,6 +401,14 @@ fn render_header_bar(
     );
 }
 
+fn format_pane_label(label: &str, is_rtl: bool) -> String {
+    if is_rtl && !bidi::contains_rtl_char(label) {
+        bidi::ltr_isolate(label)
+    } else {
+        label.to_owned()
+    }
+}
+
 fn render_pane_labels(
     ui: &mut Ui,
     session: &CompareSession,
@@ -365,6 +417,8 @@ fn render_pane_labels(
     i18n: &I18n,
     body_width: f32,
 ) {
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let (left_label, right_label) = session.left_and_right_labels(doc, i18n);
     let (left_tip, right_tip) = session.left_and_right_tooltips(doc, i18n);
     let bg = palette.ui.bg_panel.to_color32();
@@ -373,61 +427,122 @@ fn render_pane_labels(
     let muted = palette.ui.text_muted.to_color32();
 
     let (rect, _) = ui.allocate_exact_size(vec2(body_width, PANE_LABEL_H), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::ZERO, bg);
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
 
     let font = FontId::proportional(12.0);
+    let content_left = if is_rtl {
+        rect.left() + OVERVIEW_BAR_W
+    } else {
+        rect.left()
+    };
+    let content_right = if is_rtl {
+        rect.right()
+    } else {
+        rect.right() - OVERVIEW_BAR_W
+    };
+
     match session.layout {
         CompareLayout::SideBySide => {
-            let half = ((rect.width() - OVERVIEW_BAR_W) * 0.5).max(40.0);
-            let left_rect = Rect::from_min_max(rect.min, pos2(rect.left() + half, rect.bottom()));
+            let half = ((content_right - content_left) * 0.5).max(40.0);
+            let left_rect = Rect::from_min_max(
+                pos2(content_left, rect.top()),
+                pos2(content_left + half, rect.bottom()),
+            );
             let right_rect = Rect::from_min_max(
-                pos2(rect.left() + half, rect.top()),
-                pos2(rect.right() - OVERVIEW_BAR_W, rect.bottom()),
+                pos2(content_left + half, rect.top()),
+                pos2(content_right, rect.bottom()),
             );
 
-            painter.with_clip_rect(left_rect).text(
-                pos2(left_rect.left() + 10.0, left_rect.center().y),
-                Align2::LEFT_CENTER,
-                &left_label,
-                font.clone(),
+            let left_disp = format_pane_label(&left_label, is_rtl);
+            let right_disp = format_pane_label(&right_label, is_rtl);
+            let left_galley = ui_galley(ui, &left_disp, font.clone(), text_col, ui_dir);
+            let right_galley = ui_galley(ui, &right_disp, font, text_col, ui_dir);
+
+            let painter = ui.painter();
+            painter.with_clip_rect(left_rect).galley(
+                pos2(
+                    left_rect.left() + 10.0,
+                    left_rect.center().y - left_galley.size().y * 0.5,
+                ),
+                left_galley,
                 text_col,
             );
-            painter.with_clip_rect(right_rect).text(
-                pos2(right_rect.left() + 10.0, right_rect.center().y),
-                Align2::LEFT_CENTER,
-                &right_label,
-                font,
+            painter.with_clip_rect(right_rect).galley(
+                pos2(
+                    right_rect.left() + 10.0,
+                    right_rect.center().y - right_galley.size().y * 0.5,
+                ),
+                right_galley,
                 text_col,
             );
             painter.line_segment(
-                [pos2(left_rect.right(), rect.top()), pos2(left_rect.right(), rect.bottom())],
+                [
+                    pos2(left_rect.right(), rect.top()),
+                    pos2(left_rect.right(), rect.bottom()),
+                ],
                 Stroke::new(1.0, border),
             );
 
-            let _ = ui
-                .interact(left_rect, ui.scope_id().with("cmp_left_hdr"), Sense::hover())
-                .on_hover_text(left_tip);
-            let _ = ui
-                .interact(right_rect, ui.scope_id().with("cmp_right_hdr"), Sense::hover())
-                .on_hover_text(right_tip);
+            let left_tip_disp = format_pane_label(&left_tip, is_rtl);
+            let right_tip_disp = format_pane_label(&right_tip, is_rtl);
+            let left_resp =
+                ui.interact(left_rect, ui.scope_id().with("cmp_left_hdr"), Sense::hover());
+            let _ = with_tooltip(left_resp, &left_tip_disp, ui_dir);
+            let right_resp =
+                ui.interact(right_rect, ui.scope_id().with("cmp_right_hdr"), Sense::hover());
+            let _ = with_tooltip(right_resp, &right_tip_disp, ui_dir);
         }
         CompareLayout::Unified => {
-            let label = format!("{left_label}  →  {right_label}");
-            painter.with_clip_rect(rect).text(
-                pos2(rect.left() + 10.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                font,
+            let label = bidi::ltr_isolate(&format!("{left_label}  →  {right_label}"));
+            let galley = ui_galley(ui, &label, font, muted, ui_dir);
+            ui.painter().with_clip_rect(rect).galley(
+                pos2(
+                    content_left + 10.0,
+                    rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
                 muted,
             );
         }
     }
 
-    painter.line_segment(
-        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+    ui.painter().line_segment(
+        [
+            pos2(rect.left(), rect.bottom()),
+            pos2(rect.right(), rect.bottom()),
+        ],
         Stroke::new(1.0, border),
     );
+}
+
+fn compute_body_rects(body_rect: Rect, is_rtl: bool) -> (Rect, Rect) {
+    if is_rtl {
+        let strip_rect = Rect::from_min_max(
+            body_rect.min,
+            pos2(
+                (body_rect.left() + OVERVIEW_BAR_W).min(body_rect.right()),
+                body_rect.bottom(),
+            ),
+        );
+        let content_rect = Rect::from_min_max(
+            pos2(strip_rect.right(), body_rect.top()),
+            body_rect.max,
+        );
+        (content_rect, strip_rect)
+    } else {
+        let content_rect = Rect::from_min_max(
+            body_rect.min,
+            pos2(
+                (body_rect.right() - OVERVIEW_BAR_W).max(body_rect.left() + 1.0),
+                body_rect.bottom(),
+            ),
+        );
+        let strip_rect = Rect::from_min_max(
+            pos2(content_rect.right(), body_rect.top()),
+            body_rect.max,
+        );
+        (content_rect, strip_rect)
+    }
 }
 
 fn find_hunk_starting_at(session: &CompareSession, row_idx: usize) -> Option<usize> {
@@ -444,13 +559,19 @@ fn render_overview_strip(
     session: &mut CompareSession,
     palette: &ThemePalette,
     colors: &CompareColors,
+    is_rtl: bool,
 ) {
     let painter = ui.painter();
     painter.rect_filled(strip_rect, CornerRadius::ZERO, palette.editor.gutter_bg.to_color32());
+    let divider_x = if is_rtl {
+        strip_rect.right()
+    } else {
+        strip_rect.left()
+    };
     painter.line_segment(
         [
-            pos2(strip_rect.left(), strip_rect.top()),
-            pos2(strip_rect.left(), strip_rect.bottom()),
+            pos2(divider_x, strip_rect.top()),
+            pos2(divider_x, strip_rect.bottom()),
         ],
         Stroke::new(1.0, palette.ui.border.to_color32()),
     );
@@ -522,6 +643,8 @@ pub fn render_compare_view(
     editor_font_family: &FontFamily,
     i18n: &I18n,
 ) -> Vec<CompareAction> {
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let mut actions = Vec::new();
     session.ensure_up_to_date(doc);
 
@@ -537,16 +660,9 @@ pub fn render_compare_view(
     let body_width = ui.available_width();
     render_pane_labels(ui, session, doc, palette, i18n, body_width);
 
-    // 3. Diff body + overview strip
+    // 3. Diff body + overview strip (left edge in RTL so it avoids the right-docked Sidebar)
     let body_rect = ui.available_rect_before_wrap();
-    let content_rect = Rect::from_min_max(
-        body_rect.min,
-        pos2((body_rect.right() - OVERVIEW_BAR_W).max(body_rect.left() + 1.0), body_rect.bottom()),
-    );
-    let strip_rect = Rect::from_min_max(
-        pos2(content_rect.right(), body_rect.top()),
-        body_rect.max,
-    );
+    let (content_rect, strip_rect) = compute_body_rects(body_rect, is_rtl);
 
     let font_size = (14.0 * zoom.factor).clamp(9.0, 32.0);
     let row_height = (font_size * 1.48).ceil();
@@ -649,17 +765,26 @@ pub fn render_compare_view(
                             } else {
                                 colors.collapsed_bg
                             };
+                            let expand_text = format!(
+                                "⋯  {} ({})  ⋯",
+                                i18n.t("compare.expand_unchanged"),
+                                hidden
+                            );
+                            let expand_galley = ui_galley(
+                                ui,
+                                &expand_text,
+                                FontId::proportional(11.5),
+                                accent,
+                                ui_dir,
+                            );
                             let p = ui.painter();
                             p.rect_filled(row_rect, CornerRadius::ZERO, bg);
-                            p.text(
-                                row_rect.center(),
-                                Align2::CENTER_CENTER,
-                                format!(
-                                    "⋯  {} ({})  ⋯",
-                                    i18n.t("compare.expand_unchanged"),
-                                    hidden
+                            p.galley(
+                                pos2(
+                                    row_rect.center().x - expand_galley.size().x * 0.5,
+                                    row_rect.center().y - expand_galley.size().y * 0.5,
                                 ),
-                                FontId::proportional(11.5),
+                                expand_galley,
                                 accent,
                             );
                             if resp.clicked() {
@@ -838,14 +963,16 @@ pub fn render_compare_view(
                                     pos2(left_rect.right(), row_rect.center().y),
                                     vec2(btn_w, btn_h),
                                 );
-                                let resp = ui
-                                    .interact(
+                                let resp = with_tooltip(
+                                    ui.interact(
                                         btn_rect,
                                         ui.scope_id().with(("cmp_apply", hunk_idx)),
                                         Sense::click(),
                                     )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(i18n.t("compare.apply_hunk_tooltip"));
+                                    .on_hover_cursor(CursorIcon::PointingHand),
+                                    i18n.t("compare.apply_hunk_tooltip"),
+                                    ui_dir,
+                                );
                                 let bg = if resp.hovered() {
                                     accent
                                 } else {
@@ -902,17 +1029,26 @@ pub fn render_compare_view(
                             } else {
                                 colors.collapsed_bg
                             };
+                            let expand_text = format!(
+                                "⋯  {} ({})  ⋯",
+                                i18n.t("compare.expand_unchanged"),
+                                hidden
+                            );
+                            let expand_galley = ui_galley(
+                                ui,
+                                &expand_text,
+                                FontId::proportional(11.5),
+                                accent,
+                                ui_dir,
+                            );
                             let p = ui.painter();
                             p.rect_filled(row_rect, CornerRadius::ZERO, bg);
-                            p.text(
-                                row_rect.center(),
-                                Align2::CENTER_CENTER,
-                                format!(
-                                    "⋯  {} ({})  ⋯",
-                                    i18n.t("compare.expand_unchanged"),
-                                    hidden
+                            p.galley(
+                                pos2(
+                                    row_rect.center().x - expand_galley.size().x * 0.5,
+                                    row_rect.center().y - expand_galley.size().y * 0.5,
                                 ),
-                                FontId::proportional(11.5),
+                                expand_galley,
                                 accent,
                             );
                             if resp.clicked() {
@@ -1101,7 +1237,7 @@ pub fn render_compare_view(
     });
 
     // Overview minimap strip
-    render_overview_strip(ui, strip_rect, session, palette, &colors);
+    render_overview_strip(ui, strip_rect, session, palette, &colors, is_rtl);
 
     if let Some((s, e)) = expand_request {
         session.expand_range(s, e);
@@ -1113,4 +1249,26 @@ pub fn render_compare_view(
     }
 
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_strip_moves_to_left_edge_in_rtl() {
+        let body = Rect::from_min_max(pos2(20.0, 100.0), pos2(820.0, 600.0));
+
+        let (ltr_content, ltr_strip) = compute_body_rects(body, false);
+        assert_eq!(ltr_content.left(), body.left());
+        assert_eq!(ltr_strip.right(), body.right());
+        assert!((ltr_strip.width() - OVERVIEW_BAR_W).abs() < 0.01);
+        assert_eq!(ltr_content.right(), ltr_strip.left());
+
+        let (rtl_content, rtl_strip) = compute_body_rects(body, true);
+        assert_eq!(rtl_strip.left(), body.left());
+        assert!((rtl_strip.width() - OVERVIEW_BAR_W).abs() < 0.01);
+        assert_eq!(rtl_strip.right(), rtl_content.left());
+        assert_eq!(rtl_content.right(), body.right());
+    }
 }
