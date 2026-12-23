@@ -686,3 +686,9 @@ cant_save_body = "This file is stored as {encoding}, which can't store the chara
 [zen]
 exit_button = "Exit Zen (Esc)"
 exit_tooltip = "Exit Zen Mode (Esc / F11 / Ctrl+Shift+Z)"
+
+[menu]
+direction = "Text Direction"
+direction_auto = "Auto (Detect)"
+direction_ltr = "Left to Right (LTR)"
+direction_rtl = "Right to Left (RTL)"

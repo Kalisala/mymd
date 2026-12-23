@@ -22,6 +22,8 @@ roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
+unicode-bidi = "0.3"
+unicode-bidi-mirroring = "0.4"
 
 [dev-dependencies]
 # Headless UI tests build a bare `egui::Context`, which needs fonts without `FontManager`.

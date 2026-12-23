@@ -686,3 +686,9 @@ cant_save_body = "Este archivo está en {encoding}, que no puede almacenar el ca
 [zen]
 exit_button = "Salir de Zen (Esc)"
 exit_tooltip = "Salir del Modo Zen (Esc / F11 / Ctrl+Shift+Z)"
+
+[menu]
+direction = "Dirección del texto"
+direction_auto = "Automática (Detectar)"
+direction_ltr = "Izquierda a derecha (LTR)"
+direction_rtl = "Derecha a izquierda (RTL)"

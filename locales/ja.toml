@@ -686,3 +686,9 @@ cant_save_body = "このファイルは {encoding} で保存されています�
 [zen]
 exit_button = "Zen 終了 (Esc)"
 exit_tooltip = "Zen モードを終了 (Esc / F11 / Ctrl+Shift+Z)"
+
+[menu]
+direction = "文字の方向"
+direction_auto = "自動 (検出)"
+direction_ltr = "左から右 (LTR)"
+direction_rtl = "右から左 (RTL)"

@@ -266,6 +266,8 @@ const REFERENCE_MONO_BELOW_BASELINE: f32 = 0.236;
 
 const DEFAULT_UI_DATA_KEY: &str = "mymd_default_ui";
 const DEFAULT_MONO_DATA_KEY: &str = "mymd_default_mono";
+const DEFAULT_ARABIC_FALLBACK_KEY: &str = "mymd_fallback_arabic";
+const DEFAULT_HEBREW_FALLBACK_KEY: &str = "mymd_fallback_hebrew";
 const EGUI_ICONS_DATA_KEY: &str = "egui-icons";
 
 /// Default prose font files, best first.
@@ -288,6 +290,39 @@ fn default_mono_font_candidates() -> Vec<PathBuf> {
             "/System/Library/Fonts/Menlo.ttc",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
             "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        ],
+    )
+}
+
+/// Curated Arabic fallback font files, best first.
+fn arabic_fallback_font_candidates() -> Vec<PathBuf> {
+    font_candidates(
+        &["segoeui.ttf", "tahoma.ttf", "arial.ttf"],
+        &[
+            "/System/Library/Fonts/GeezaPro.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+            "/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ],
+    )
+}
+
+/// Curated Hebrew fallback font files, best first.
+fn hebrew_fallback_font_candidates() -> Vec<PathBuf> {
+    font_candidates(
+        &["segoeui.ttf", "tahoma.ttf", "arial.ttf"],
+        &[
+            "/System/Library/Fonts/Supplemental/ArialHB.ttc",
+            "/System/Library/Fonts/SFHebrew.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
         ],
     )
 }
@@ -334,34 +369,96 @@ fn load_default_face(
     })
 }
 
-/// The default prose and monospace faces, read from disk once per `FontManager`.
+/// Load the first fallback font among `candidates` that covers `required_char`, normalizing
+/// its vertical metrics with the widened Arabic/Hebrew bounds so stacked diacritics are not clipped.
+fn load_rtl_fallback_face(candidates: &[PathBuf], required_char: char) -> Option<Arc<FontData>> {
+    candidates.iter().find_map(|path| {
+        let mut raw = std::fs::read(path).ok()?;
+        strip_monochrome_bitmap_tables(&mut raw);
+        let face = inspect_sfnt_face(&raw, 0);
+        if !face.usable_text || !sfnt_face_covers_char(&raw, 0, required_char) {
+            return None;
+        }
+        let scale = measure_visual_height_ratio(&raw, 0)
+            .filter(|&vh| vh > 0.05)
+            .map_or(1.0, |vh| (REFERENCE_PREVIEW_VH / vh).clamp(0.8, 1.25));
+        let ((min_asc, max_asc), (min_desc, max_desc)) = preview_vertical_metric_bounds(true);
+        let raw_v = read_sfnt_vertical_metrics(&raw, 0);
+        let target_asc_scaled = (raw_v.map_or(1.05, |v| v.ascent_ratio) * scale).clamp(min_asc, max_asc);
+        let target_desc_scaled = (raw_v.map_or(0.30, |v| v.descent_ratio) * scale).clamp(min_desc, max_desc);
+        normalize_sfnt_vertical_metrics(
+            &mut raw,
+            0,
+            target_asc_scaled / scale,
+            target_desc_scaled / scale,
+        );
+        let mut data = FontData::from_blob(Arc::new(raw), 0);
+        if (scale - 1.0).abs() > 0.01 {
+            data = data.tweak(FontTweak {
+                scale,
+                ..Default::default()
+            });
+        }
+        Some(Arc::new(data))
+    })
+}
+
+/// The default prose, monospace, and RTL fallback faces, read from disk once per `FontManager`.
 struct DefaultFaces {
     ui: Option<Arc<FontData>>,
     mono: Option<Arc<FontData>>,
+    arabic_fallback: Option<Arc<FontData>>,
+    hebrew_fallback: Option<Arc<FontData>>,
 }
 
 impl DefaultFaces {
     fn load() -> Self {
+        let ui = load_default_face(
+            &default_ui_font_candidates(),
+            false,
+            REFERENCE_PREVIEW_VH,
+            REFERENCE_PREVIEW_ASCENT,
+            REFERENCE_PREVIEW_BELOW_BASELINE,
+        );
+        let mono = load_default_face(
+            &default_mono_font_candidates(),
+            true,
+            REFERENCE_MONO_VH,
+            REFERENCE_MONO_ASCENT,
+            REFERENCE_MONO_BELOW_BASELINE,
+        );
+        let ui_covers_arabic = ui
+            .as_ref()
+            .is_some_and(|f| sfnt_face_covers_arabic(f.bytes(), f.index));
+        let ui_covers_hebrew = ui
+            .as_ref()
+            .is_some_and(|f| sfnt_face_covers_hebrew(f.bytes(), f.index));
+
+        let arabic_fallback = if ui_covers_arabic {
+            None
+        } else {
+            load_rtl_fallback_face(&arabic_fallback_font_candidates(), '\u{0627}')
+        };
+
+        let arabic_also_covers_hebrew = arabic_fallback
+            .as_ref()
+            .is_some_and(|f| sfnt_face_covers_hebrew(f.bytes(), f.index));
+        let hebrew_fallback = if ui_covers_hebrew || arabic_also_covers_hebrew {
+            None
+        } else {
+            load_rtl_fallback_face(&hebrew_fallback_font_candidates(), '\u{05D0}')
+        };
+
         Self {
-            ui: load_default_face(
-                &default_ui_font_candidates(),
-                false,
-                REFERENCE_PREVIEW_VH,
-                REFERENCE_PREVIEW_ASCENT,
-                REFERENCE_PREVIEW_BELOW_BASELINE,
-            ),
-            mono: load_default_face(
-                &default_mono_font_candidates(),
-                true,
-                REFERENCE_MONO_VH,
-                REFERENCE_MONO_ASCENT,
-                REFERENCE_MONO_BELOW_BASELINE,
-            ),
+            ui,
+            mono,
+            arabic_fallback,
+            hebrew_fallback,
         }
     }
 
-    /// `FontDefinitions` with only the default faces and egui's icon glyphs. Characters they
-    /// lack (CJK, emoji, ...) come from eframe's system font fallback.
+    /// `FontDefinitions` with the default faces, Arabic/Hebrew fallbacks when needed, and egui's
+    /// icon glyphs. Other missing scripts (CJK, emoji, ...) come from eframe's system font fallback.
     fn definitions(&self) -> FontDefinitions {
         let mut defs = FontDefinitions::empty();
         let mut mono_chain = Vec::new();
@@ -377,6 +474,18 @@ impl DefaultFaces {
             // Also the monospace fallback, for symbols such as `√`.
             mono_chain.push(DEFAULT_UI_DATA_KEY.to_owned());
             prop_chain.push(DEFAULT_UI_DATA_KEY.to_owned());
+        }
+        if let Some(ar) = &self.arabic_fallback {
+            defs.font_data
+                .insert(DEFAULT_ARABIC_FALLBACK_KEY.to_owned(), Arc::clone(ar));
+            mono_chain.push(DEFAULT_ARABIC_FALLBACK_KEY.to_owned());
+            prop_chain.push(DEFAULT_ARABIC_FALLBACK_KEY.to_owned());
+        }
+        if let Some(he) = &self.hebrew_fallback {
+            defs.font_data
+                .insert(DEFAULT_HEBREW_FALLBACK_KEY.to_owned(), Arc::clone(he));
+            mono_chain.push(DEFAULT_HEBREW_FALLBACK_KEY.to_owned());
+            prop_chain.push(DEFAULT_HEBREW_FALLBACK_KEY.to_owned());
         }
         // The few `egui::special_emojis` icons, which no platform font has.
         defs.font_data.insert(
@@ -407,6 +516,27 @@ const MIN_PREVIEW_ASCENT_RATIO: f32 = 0.88;
 const MAX_PREVIEW_ASCENT_RATIO: f32 = 1.15;
 const MIN_PREVIEW_DESCENT_RATIO: f32 = 0.15;
 const MAX_PREVIEW_DESCENT_RATIO: f32 = 0.30;
+const MIN_RTL_PREVIEW_ASCENT_RATIO: f32 = 0.95;
+const MAX_RTL_PREVIEW_ASCENT_RATIO: f32 = 1.30;
+const MIN_RTL_PREVIEW_DESCENT_RATIO: f32 = 0.25;
+const MAX_RTL_PREVIEW_DESCENT_RATIO: f32 = 0.45;
+
+/// Vertical metric clamp bounds `((min_ascent, max_ascent), (min_descent, max_descent))` as
+/// fractions of em. Faces covering Arabic or Hebrew receive widened bounds so stacked harakat,
+/// Arabic descenders, and Hebrew niqqud are not clipped.
+pub(crate) fn preview_vertical_metric_bounds(covers_arabic_or_hebrew: bool) -> ((f32, f32), (f32, f32)) {
+    if covers_arabic_or_hebrew {
+        (
+            (MIN_RTL_PREVIEW_ASCENT_RATIO, MAX_RTL_PREVIEW_ASCENT_RATIO),
+            (MIN_RTL_PREVIEW_DESCENT_RATIO, MAX_RTL_PREVIEW_DESCENT_RATIO),
+        )
+    } else {
+        (
+            (MIN_PREVIEW_ASCENT_RATIO, MAX_PREVIEW_ASCENT_RATIO),
+            (MIN_PREVIEW_DESCENT_RATIO, MAX_PREVIEW_DESCENT_RATIO),
+        )
+    }
+}
 
 /// Manages asynchronous system font discovery, file byte caching, and `egui::FontDefinitions` updates.
 pub struct FontManager {
@@ -559,10 +689,13 @@ impl FontManager {
             // `descent + lineGap` makes `y_code == y_prose`).
             let raw_asc = read_sfnt_vertical_metrics(regular_data.bytes(), regular_data.index)
                 .map_or(0.95, |v| v.ascent_ratio);
-            let target_asc_scaled =
-                (raw_asc * preview_scale).clamp(MIN_PREVIEW_ASCENT_RATIO, MAX_PREVIEW_ASCENT_RATIO);
+            let covers_rtl = sfnt_face_covers_arabic(regular_data.bytes(), regular_data.index)
+                || sfnt_face_covers_hebrew(regular_data.bytes(), regular_data.index);
+            let ((min_asc, max_asc), (min_desc, max_desc)) =
+                preview_vertical_metric_bounds(covers_rtl);
+            let target_asc_scaled = (raw_asc * preview_scale).clamp(min_asc, max_asc);
             let target_desc_scaled = (ref_mono_below_baseline * preview_inline_code_scale)
-                .clamp(MIN_PREVIEW_DESCENT_RATIO, MAX_PREVIEW_DESCENT_RATIO);
+                .clamp(min_desc, max_desc);
             let target_asc_ratio = target_asc_scaled / preview_scale;
             let target_desc_ratio = target_desc_scaled / preview_scale;
 
@@ -688,6 +821,31 @@ pub struct SfntFaceMetrics {
     pub strict_monospace: bool,
 }
 
+/// Returns `true` if the SFNT face at `face_index` maps `ch` to a non-zero glyph ID in its
+/// Unicode `cmap` subtable.
+pub fn sfnt_face_covers_char(data: &[u8], face_index: u32, ch: char) -> bool {
+    let Some(sfnt_offset) = resolve_sfnt_face_offset(data, face_index) else {
+        return false;
+    };
+    let Some(tables) = parse_sfnt_tables(data, sfnt_offset) else {
+        return false;
+    };
+    let Some(unicode_cmap) = tables.cmap.and_then(find_best_unicode_cmap_subtable) else {
+        return false;
+    };
+    lookup_cmap_glyph(unicode_cmap, ch as u32).is_some_and(|gid| gid != 0)
+}
+
+/// Returns `true` if the SFNT face covers Arabic (`U+0627` ARABIC LETTER ALEF).
+pub fn sfnt_face_covers_arabic(data: &[u8], face_index: u32) -> bool {
+    sfnt_face_covers_char(data, face_index, '\u{0627}')
+}
+
+/// Returns `true` if the SFNT face covers Hebrew (`U+05D0` HEBREW LETTER ALEF).
+pub fn sfnt_face_covers_hebrew(data: &[u8], face_index: u32) -> bool {
+    sfnt_face_covers_char(data, face_index, '\u{05D0}')
+}
+
 /// Inspect a raw TrueType/OpenType/TTC font buffer at `face_index` to determine whether it is a
 /// usable text font and whether it is strictly equal-width across all printable ASCII characters.
 pub fn inspect_sfnt_face(data: &[u8], face_index: u32) -> SfntFaceMetrics {
@@ -723,11 +881,17 @@ pub fn inspect_sfnt_face(data: &[u8], face_index: u32) -> SfntFaceMetrics {
         (adv > 0).then_some(adv)
     };
 
-    // Basic usability check: must map core Latin letters, digits, and space via Unicode cmap.
+    // Basic usability check: must map core Latin letters/digits/space, OR core Arabic letters
+    // (U+0627..=U+063A, U+0641..=U+064A), OR core Hebrew letters (U+05D0..=U+05EA).
     const REQUIRED_TEXT_CHARS: &[char] = &[' ', '0', '9', 'A', 'Z', 'a', 'z'];
-    let usable_text = REQUIRED_TEXT_CHARS
+    let covers_latin = REQUIRED_TEXT_CHARS
         .iter()
         .all(|&ch| advance_for_char(ch).is_some());
+    let covers_arabic = ('\u{0627}'..='\u{063A}')
+        .chain('\u{0641}'..='\u{064A}')
+        .all(|ch| advance_for_char(ch).is_some());
+    let covers_hebrew = ('\u{05D0}'..='\u{05EA}').all(|ch| advance_for_char(ch).is_some());
+    let usable_text = covers_latin || covers_arabic || covers_hebrew;
     if !usable_text {
         return SfntFaceMetrics {
             usable_text: false,
@@ -738,19 +902,21 @@ pub fn inspect_sfnt_face(data: &[u8], face_index: u32) -> SfntFaceMetrics {
     // Strict equal-width check: every printable ASCII character 0x20..=0x7E must exist
     // and share the exact same positive horizontal advance width.
     let mut expected_advance: Option<u16> = None;
-    let mut strict_monospace = true;
-    for byte in 0x20u8..=0x7Eu8 {
-        let Some(adv) = advance_for_char(byte as char) else {
-            strict_monospace = false;
-            break;
-        };
-        match expected_advance {
-            None => expected_advance = Some(adv),
-            Some(first) if first != adv => {
+    let mut strict_monospace = covers_latin;
+    if strict_monospace {
+        for byte in 0x20u8..=0x7Eu8 {
+            let Some(adv) = advance_for_char(byte as char) else {
                 strict_monospace = false;
                 break;
+            };
+            match expected_advance {
+                None => expected_advance = Some(adv),
+                Some(first) if first != adv => {
+                    strict_monospace = false;
+                    break;
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
     }
 
@@ -1749,5 +1915,61 @@ mod tests {
         }
 
         assert!(tested > 0, "Expected at least one test preview font on this OS");
+    }
+
+    #[test]
+    fn arabic_hebrew_coverage_and_widened_vertical_metric_bounds() {
+        let ((lat_min_a, lat_max_a), (lat_min_d, lat_max_d)) =
+            preview_vertical_metric_bounds(false);
+        assert_eq!((lat_min_a, lat_max_a), (0.88, 1.15));
+        assert_eq!((lat_min_d, lat_max_d), (0.15, 0.30));
+
+        let ((rtl_min_a, rtl_max_a), (rtl_min_d, rtl_max_d)) =
+            preview_vertical_metric_bounds(true);
+        assert_eq!((rtl_min_a, rtl_max_a), (0.95, 1.30));
+        assert_eq!((rtl_min_d, rtl_max_d), (0.25, 0.45));
+        assert!(rtl_max_a > lat_max_a && rtl_max_d > lat_max_d);
+
+        // Verify glyph coverage detection on system default faces.
+        let faces = DefaultFaces::load();
+        let ui = faces.ui.as_ref().expect("default UI face");
+        let mono = faces.mono.as_ref().expect("default mono face");
+
+        #[cfg(windows)]
+        {
+            // Segoe UI covers both Arabic and Hebrew; Consolas covers neither.
+            assert!(sfnt_face_covers_arabic(ui.bytes(), ui.index));
+            assert!(sfnt_face_covers_hebrew(ui.bytes(), ui.index));
+            assert!(!sfnt_face_covers_arabic(mono.bytes(), mono.index));
+            assert!(!sfnt_face_covers_hebrew(mono.bytes(), mono.index));
+        }
+
+        // Verify fallback chain placement when dedicated Arabic/Hebrew fallbacks are present.
+        let synthetic = DefaultFaces {
+            ui: Some(Arc::clone(mono)),
+            mono: Some(Arc::clone(mono)),
+            arabic_fallback: Some(Arc::clone(ui)),
+            hebrew_fallback: Some(Arc::clone(ui)),
+        };
+        let defs = synthetic.definitions();
+        assert_eq!(
+            defs.families[&FontFamily::Proportional],
+            [
+                DEFAULT_UI_DATA_KEY,
+                DEFAULT_ARABIC_FALLBACK_KEY,
+                DEFAULT_HEBREW_FALLBACK_KEY,
+                EGUI_ICONS_DATA_KEY,
+            ]
+        );
+        assert_eq!(
+            defs.families[&FontFamily::Monospace],
+            [
+                DEFAULT_MONO_DATA_KEY,
+                DEFAULT_UI_DATA_KEY,
+                DEFAULT_ARABIC_FALLBACK_KEY,
+                DEFAULT_HEBREW_FALLBACK_KEY,
+                EGUI_ICONS_DATA_KEY,
+            ]
+        );
     }
 }

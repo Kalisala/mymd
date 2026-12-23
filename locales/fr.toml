@@ -686,3 +686,9 @@ cant_save_body = "Ce fichier est en {encoding}, qui ne peut pas stocker le carac
 [zen]
 exit_button = "Quitter Zen (Esc)"
 exit_tooltip = "Quitter le Mode Zen (Esc / F11 / Ctrl+Shift+Z)"
+
+[menu]
+direction = "Sens du texte"
+direction_auto = "Automatique (Détecter)"
+direction_ltr = "De gauche à droite (LTR)"
+direction_rtl = "De droite à gauche (RTL)"

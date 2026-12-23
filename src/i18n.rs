@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use crate::bidi::{TextDir, dir_from_locale_id};
 use crate::config;
 
 const BUILTIN_LOCALES: &[(&str, &str)] = &[
@@ -10,6 +11,8 @@ const BUILTIN_LOCALES: &[(&str, &str)] = &[
     ("es", include_str!("../locales/es.toml")),
     ("fr", include_str!("../locales/fr.toml")),
     ("de", include_str!("../locales/de.toml")),
+    ("ar", include_str!("../locales/ar.toml")),
+    ("he", include_str!("../locales/he.toml")),
 ];
 
 /// A single parsed TOML locale pack.
@@ -18,6 +21,7 @@ pub struct LocalePack {
     pub id: String,
     pub name: String,
     pub native_name: String,
+    pub direction: TextDir,
     pub source_path: Option<PathBuf>,
     strings: HashMap<String, String>,
 }
@@ -38,6 +42,7 @@ pub struct I18n {
     locale_id: String,
     name: String,
     native_name: String,
+    direction: TextDir,
     strings: HashMap<String, String>,
     fallback: HashMap<String, String>,
 }
@@ -60,6 +65,14 @@ impl I18n {
 
     pub fn native_name(&self) -> &str {
         &self.native_name
+    }
+
+    pub fn direction(&self) -> TextDir {
+        self.direction
+    }
+
+    pub fn is_rtl(&self) -> bool {
+        self.direction.is_rtl()
     }
 
     /// Look up a localized string by dot-separated key, falling back to English and then the key itself.
@@ -309,6 +322,21 @@ impl LocaleRegistry {
             .map(str::to_owned)
             .unwrap_or_else(|| name.clone());
 
+        let direction = meta_table
+            .and_then(|m| m.get("direction").or_else(|| m.get("dir")))
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .and_then(|raw| {
+                if raw.eq_ignore_ascii_case("rtl") {
+                    Some(TextDir::Rtl)
+                } else if raw.eq_ignore_ascii_case("ltr") {
+                    Some(TextDir::Ltr)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| dir_from_locale_id(&id));
+
         let mut strings = HashMap::new();
         for (key, val) in root_table {
             if key == "meta" {
@@ -332,6 +360,7 @@ impl LocaleRegistry {
         {
             existing.name = name;
             existing.native_name = native_name;
+            existing.direction = direction;
             if source_path.is_some() {
                 existing.source_path = source_path;
             }
@@ -342,6 +371,7 @@ impl LocaleRegistry {
                 id: id.clone(),
                 name,
                 native_name,
+                direction,
                 source_path,
                 strings,
             });
@@ -386,6 +416,11 @@ impl LocaleRegistry {
         out.push_str(&format!(
             "native_name = {}\n",
             toml::Value::String(pack.native_name.clone())
+        ));
+        let dir_str = if pack.direction.is_rtl() { "rtl" } else { "ltr" };
+        out.push_str(&format!(
+            "direction = {}\n",
+            toml::Value::String(dir_str.to_owned())
         ));
 
         for (k, v) in root_keys {
@@ -462,6 +497,7 @@ impl LocaleRegistry {
             locale_id: pack.id.clone(),
             name: pack.name.clone(),
             native_name: pack.native_name.clone(),
+            direction: pack.direction,
             strings: pack.strings.clone(),
             fallback: self.fallback_strings.clone(),
         }
@@ -660,5 +696,81 @@ file = "Custom File"
         let ja = reg2.build_i18n("ja");
         assert_eq!(ja.t("toolbar.file"), "ファイル");
         assert_eq!(ja.t("modal.save"), "保存");
+        assert_eq!(ja.direction(), TextDir::Ltr);
+        assert!(!ja.is_rtl());
+
+        // Round-trip an RTL locale through export -> import
+        let exported_ar = reg.export_locale_toml("ar").unwrap();
+        assert!(exported_ar.contains("direction = \"rtl\""));
+        let mut reg3 = LocaleRegistry::new_with_builtins();
+        reg3.import_locale_toml(&exported_ar, None).unwrap();
+        let ar = reg3.build_i18n("ar");
+        assert_eq!(ar.direction(), TextDir::Rtl);
+        assert!(ar.is_rtl());
+    }
+
+    #[test]
+    fn builtin_and_custom_locales_resolve_text_direction() {
+        let mut reg = LocaleRegistry::new_with_builtins();
+
+        for rtl_id in ["ar", "he"] {
+            let loc = reg.build_i18n(rtl_id);
+            assert!(loc.is_rtl(), "Expected {rtl_id} to be RTL");
+            assert_eq!(loc.direction(), TextDir::Rtl);
+        }
+        for ltr_id in ["en", "zh-TW", "ja", "es", "fr", "de"] {
+            let loc = reg.build_i18n(ltr_id);
+            assert!(!loc.is_rtl(), "Expected {ltr_id} to be LTR");
+            assert_eq!(loc.direction(), TextDir::Ltr);
+        }
+
+        // Explicit `direction = "rtl"`
+        reg.import_locale_toml(
+            r#"
+[meta]
+id = "x-custom-rtl"
+name = "Custom RTL"
+direction = "RTL"
+
+[toolbar]
+file = "File"
+"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reg.build_i18n("x-custom-rtl").direction(), TextDir::Rtl);
+
+        // Alias `dir = "rtl"`
+        reg.import_locale_toml(
+            r#"
+[meta]
+id = "x-alias-rtl"
+name = "Alias RTL"
+dir = "rtl"
+
+[toolbar]
+file = "File"
+"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reg.build_i18n("x-alias-rtl").direction(), TextDir::Rtl);
+
+        // Omitted direction inferred from BCP-47 locale id (`fa` -> Persian -> RTL)
+        reg.import_locale_toml(
+            r#"
+[meta]
+id = "fa"
+name = "Persian"
+native_name = "فارسی"
+
+[toolbar]
+file = "پرونده"
+"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reg.build_i18n("fa").direction(), TextDir::Rtl);
+        assert!(reg.build_i18n("fa").is_rtl());
     }
 }

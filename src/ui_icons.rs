@@ -96,14 +96,30 @@ fn texture(ui: &Ui, icon: UiIcon, size: f32) -> Option<TextureHandle> {
     Some(handle)
 }
 
-/// Paint a crisp, physical-pixel-snapped SVG icon centered at `center`.
-pub fn paint(ui: &Ui, icon: UiIcon, center: Pos2, size: f32, color: Color32) {
+/// Compute UV coordinates for an icon texture, swapping horizontal UVs when `mirror_x` is true.
+pub fn icon_uv(mirror_x: bool) -> Rect {
+    if mirror_x {
+        Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0))
+    } else {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+    }
+}
+
+/// Paint a crisp, physical-pixel-snapped SVG icon centered at `center`, optionally mirrored horizontally.
+pub fn paint_with_flip(
+    ui: &Ui,
+    icon: UiIcon,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    mirror_x: bool,
+) {
     if let Some(tex) = texture(ui, icon, size) {
         let ppp = ui.ctx().pixels_per_point();
         let min = center - vec2(size, size) * 0.5;
         let min = pos2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
         let px_size = (size * ppp).round().max(1.0) / ppp;
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let uv = icon_uv(mirror_x);
         ui.painter().image(
             tex.id(),
             Rect::from_min_size(min, vec2(px_size, px_size)),
@@ -113,22 +129,42 @@ pub fn paint(ui: &Ui, icon: UiIcon, center: Pos2, size: f32, color: Color32) {
     }
 }
 
-/// Wrap a `UiIcon` as an `egui::Atom` so it composes cleanly inside `Button::new(...)` tuples
-/// with exact vertical centering alongside text labels.
-pub fn atom(icon: UiIcon, size: f32, color: Color32) -> Atom<'static> {
+/// Paint a crisp, physical-pixel-snapped SVG icon centered at `center`.
+pub fn paint(ui: &Ui, icon: UiIcon, center: Pos2, size: f32, color: Color32) {
+    paint_with_flip(ui, icon, center, size, color, false);
+}
+
+/// Paint a horizontally mirrored SVG icon centered at `center` (for RTL directional icons).
+pub fn paint_mirrored(ui: &Ui, icon: UiIcon, center: Pos2, size: f32, color: Color32) {
+    paint_with_flip(ui, icon, center, size, color, true);
+}
+
+/// Wrap a `UiIcon` as an `egui::Atom` with optional horizontal mirroring.
+pub fn atom_with_flip(icon: UiIcon, size: f32, color: Color32, mirror_x: bool) -> Atom<'static> {
     AtomKind::closure(move |_ui, _args| {
         let sz = Vec2::splat(size);
         IntoSizedResult {
             intrinsic_size: sz,
             sized: SizedAtomKind::Paint {
                 paint: std::sync::Arc::new(move |ui: &Ui, args: AtomPaintArgs| {
-                    paint(ui, icon, args.rect.center(), size, color);
+                    paint_with_flip(ui, icon, args.rect.center(), size, color, mirror_x);
                 }),
                 size: sz,
             },
         }
     })
     .into()
+}
+
+/// Wrap a `UiIcon` as an `egui::Atom` so it composes cleanly inside `Button::new(...)` tuples
+/// with exact vertical centering alongside text labels.
+pub fn atom(icon: UiIcon, size: f32, color: Color32) -> Atom<'static> {
+    atom_with_flip(icon, size, color, false)
+}
+
+/// Wrap a horizontally mirrored `UiIcon` as an `egui::Atom`.
+pub fn atom_mirrored(icon: UiIcon, size: f32, color: Color32) -> Atom<'static> {
+    atom_with_flip(icon, size, color, true)
 }
 
 /// Compact ghost icon button with tactile hover/press states and crisp SVG rendering.
@@ -193,8 +229,20 @@ mod tests {
             for &icon in UiIcon::ALL {
                 let _ = ghost_button(ui, icon, 14.0, vec2(24.0, 24.0), &palette);
             }
+            paint_mirrored(ui, UiIcon::ChevronRight, pos2(12.0, 12.0), 14.0, Color32::WHITE);
         });
         assert!(!out.shapes.is_empty());
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn icon_uv_swaps_horizontal_coordinates_when_mirrored() {
+        let normal = icon_uv(false);
+        assert_eq!(normal.min, pos2(0.0, 0.0));
+        assert_eq!(normal.max, pos2(1.0, 1.0));
+
+        let mirrored = icon_uv(true);
+        assert_eq!(mirrored.min, pos2(1.0, 0.0));
+        assert_eq!(mirrored.max, pos2(0.0, 1.0));
     }
 }

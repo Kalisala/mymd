@@ -686,3 +686,9 @@ cant_save_body = "Diese Datei ist als {encoding} gespeichert, das das Zeichen \"
 [zen]
 exit_button = "Zen beenden (Esc)"
 exit_tooltip = "Zen-Modus beenden (Esc / F11 / Ctrl+Shift+Z)"
+
+[menu]
+direction = "Textrichtung"
+direction_auto = "Automatisch (Erkennen)"
+direction_ltr = "Links nach rechts (LTR)"
+direction_rtl = "Rechts nach links (RTL)"
