@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, FullOutput, Key,
-    KeyboardShortcut, Margin, Modifiers, MouseWheelUnit, Order, OutputCommand, Plugin, Rect,
-    ScrollArea, Sense, Stroke, UiBuilder, pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Event, FontId, Frame, FullOutput, Key, KeyboardShortcut,
+    Margin, Modifiers, MouseWheelUnit, Order, OutputCommand, Plugin, Rect, ScrollArea, Sense,
+    Stroke, UiBuilder, pos2, vec2,
 };
 
+use crate::bidi::{self, DirHint};
 use crate::compare::{CompareAction, CompareSession, render_compare_view};
 use crate::config;
 use crate::dnd;
@@ -54,7 +55,8 @@ use crate::toolbar::{
     UpdateToastAction, ZenHudAction, render_about_modal, render_dirty_modal,
     render_disk_conflict_banner, render_large_file_modal, render_outline_panel, render_status_bar,
     render_toasts, render_top_toolbar, render_update_notes_modal, render_update_toast,
-    render_zen_hud_pill,
+    render_zen_hud_pill, ui_galley, ui_widget_text, ui_widget_text_fmt, ui_wrapped_widget_text,
+    with_tooltip,
 };
 use crate::updater::{CURRENT_VERSION, UpdateNotice, UpdaterController, launch_msi_installer};
 
@@ -139,6 +141,7 @@ pub struct MyMdApp {
     pending_jump: Option<PendingJump>,
     zen_mode: bool,
     zen_entered_at: Option<Instant>,
+    cached_doc_has_rtl: Option<(TabId, u64, bool)>,
 }
 
 /// Overlay / modal guards that take priority over `Escape` exiting Zen Mode.
@@ -431,6 +434,7 @@ impl MyMdApp {
             pending_jump: None,
             zen_mode: false,
             zen_entered_at: None,
+            cached_doc_has_rtl: None,
         };
 
         app.ensure_active_hydrated();
@@ -471,6 +475,26 @@ impl MyMdApp {
         self.tabs[self.active_tab]
             .doc_mut()
             .expect("active tab must always be hydrated")
+    }
+
+    fn active_doc_has_rtl(&mut self) -> bool {
+        let tab = &self.tabs[self.active_tab];
+        let Some(doc) = tab.doc() else {
+            return false;
+        };
+        if doc.file_type() != FileType::Markdown {
+            return false;
+        }
+        let key = (tab.id, doc.revision);
+        if let Some((cached_id, cached_rev, has_rtl)) = self.cached_doc_has_rtl
+            && cached_id == key.0
+            && cached_rev == key.1
+        {
+            return has_rtl;
+        }
+        let has_rtl = bidi::contains_rtl_char(&doc.content);
+        self.cached_doc_has_rtl = Some((key.0, key.1, has_rtl));
+        has_rtl
     }
 
     fn ensure_active_hydrated(&mut self) {
@@ -2563,6 +2587,16 @@ impl MyMdApp {
                 ToolbarAction::SetCsvDelimiter(delim) => {
                     self.active_tab_mut().csv_delimiter = delim;
                 }
+                ToolbarAction::SetContentDirection(dir) => {
+                    let tab = self.active_tab_mut();
+                    if tab.content_direction != dir {
+                        tab.content_direction = dir;
+                        if let Some(caches) = tab.caches.as_mut() {
+                            caches.preview.set_content_direction(dir);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
                 ToolbarAction::SetViewMode(mode) => {
                     self.config.view_mode = mode;
                     self.compare = None;
@@ -3159,6 +3193,8 @@ impl MyMdApp {
 
         let tab = self.active_tab();
         let doc = tab.doc().expect("hydrated");
+        let mut callout_labels = crate::preview::pdf::CalloutLabels::from_i18n(&self.i18n);
+        callout_labels.content_direction = tab.content_direction;
         let req = crate::preview::pdf::PdfExportRequest {
             title: stem,
             content: doc.content.clone(),
@@ -3168,7 +3204,7 @@ impl MyMdApp {
             mermaid_style: self.config.mermaid_style.clone(),
             csv_delimiter: tab.csv_delimiter,
             csv_has_header: tab.csv_has_header,
-            callout_labels: crate::preview::pdf::CalloutLabels::from_i18n(&self.i18n),
+            callout_labels,
         };
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3461,13 +3497,15 @@ impl MyMdApp {
                         Stroke::new(2.0, accent),
                         egui::StrokeKind::Inside,
                     );
-                    painter.text(
-                        screen.center(),
-                        Align2::CENTER_CENTER,
+                    let dnd_galley = ui_galley(
+                        ui,
                         self.i18n.t("app.dnd_overlay"),
                         FontId::proportional(20.0),
                         Color32::WHITE,
+                        self.i18n.direction(),
                     );
+                    let pos = screen.center() - dnd_galley.size() * 0.5;
+                    ui.painter().galley(pos, dnd_galley, Color32::WHITE);
                 });
         }
 
@@ -3658,6 +3696,7 @@ impl MyMdApp {
         };
 
         let mut pane_actions = Vec::new();
+        let content_direction = tab.content_direction;
         let caches = tab.caches.get_or_insert_with(|| crate::tab::TabRenderCaches::new(&applied));
         let doc = match &tab.content {
             crate::tab::TabContent::Loaded(d) => d,
@@ -3701,6 +3740,7 @@ impl MyMdApp {
                     .show(ui, |ui| {
                         let mut render_inner = |ui: &mut egui::Ui| {
                             caches.preview.set_load_remote_images(menu_ctx.load_remote_images);
+                            caches.preview.set_content_direction(content_direction);
                             caches.preview.render(
                                 ui,
                                 &doc.content,
@@ -3819,6 +3859,7 @@ impl eframe::App for MyMdApp {
             let active_is_dirty = self.active_doc().is_dirty();
             let active_csv_delim = self.active_tab().csv_delimiter;
             let active_csv_header = self.active_tab().csv_has_header;
+            let active_content_dir = self.active_tab().content_direction;
             egui::Panel::top("mymd_top_toolbar")
                 .frame(
                     Frame::new()
@@ -3846,6 +3887,7 @@ impl eframe::App for MyMdApp {
                         active_csv_delim,
                         detected_csv_delim,
                         active_csv_header,
+                        active_content_dir,
                         self.compare.is_some(),
                     ));
                 });
@@ -3868,6 +3910,7 @@ impl eframe::App for MyMdApp {
 
             // 2. Bottom Status Bar
             let indent = self.current_indent();
+            let active_doc_has_rtl = self.active_doc_has_rtl();
             let structured_status = if file_type == FileType::Mermaid {
                 self.active_tab()
                     .caches
@@ -3906,12 +3949,14 @@ impl eframe::App for MyMdApp {
                         structured_status,
                         indent,
                         self.updater.state(),
+                        active_content_dir,
+                        active_doc_has_rtl,
                         &self.i18n,
                     ));
                 });
         }
 
-        // 3. Left sidebar: Files, Outline and (with the MyMagni engine) Backlinks / Related tabs.
+        // 3. Sidebar: Files, Outline and (with the MyMagni engine) Backlinks / Related tabs.
         let backlinks_tab_available = self.knowledge.engine_available();
         let related_tab_available = self.knowledge.semantic_available();
         if self.knowledge.probe_done()
@@ -3933,7 +3978,14 @@ impl eframe::App for MyMdApp {
         let mut backlink_click: Option<(PathBuf, usize, usize)> = None;
         let mut related_click: Option<(PathBuf, Option<usize>)> = None;
         if !self.zen_mode && self.config.show_outline {
-            egui::Panel::left("mymd_outline_panel")
+            let ui_dir = self.i18n.direction();
+            let is_rtl = ui_dir.is_rtl();
+            let side_panel = if is_rtl {
+                egui::Panel::right("mymd_outline_panel")
+            } else {
+                egui::Panel::left("mymd_outline_panel")
+            };
+            side_panel
                 .resizable(true)
                 .default_size(240.0)
                 .min_size(160.0)
@@ -3969,11 +4021,11 @@ impl eframe::App for MyMdApp {
                         SidePanelTab::Backlinks => self.i18n.t("backlinks.title"),
                         SidePanelTab::Related => self.i18n.t("related.title"),
                     };
-                    // Unified view header: localized view title on the left, contextual action
-                    // icons on the right so the separator stays fixed across every tab.
+                    // Unified view header: localized view title on the start side, contextual
+                    // action icons on the end side so the separator stays fixed across every tab.
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), 24.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
+                        bidi::opposite_row_layout(is_rtl),
                         |ui| {
                             if self.config.side_panel_tab == SidePanelTab::Files {
                                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -3984,20 +4036,17 @@ impl eframe::App for MyMdApp {
                                     &self.i18n,
                                 );
                             }
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(active_title)
-                                                .size(11.5)
-                                                .strong()
-                                                .color(palette.ui.text_muted.to_color32()),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
+                            ui.with_layout(bidi::row_layout(is_rtl), |ui| {
+                                ui.add(
+                                    egui::Label::new(ui_widget_text(
+                                        active_title,
+                                        FontId::proportional(11.5),
+                                        palette.ui.text_muted.to_color32(),
+                                        ui_dir,
+                                    ))
+                                    .truncate(),
+                                );
+                            });
                         },
                     );
                     ui.add_space(2.0);
@@ -4021,11 +4070,20 @@ impl eframe::App for MyMdApp {
                         }
                         SidePanelTab::Outline => {
                             ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(self.i18n.t("outline.unsupported"))
-                                    .italics()
-                                    .size(12.5)
-                                    .color(palette.ui.text_muted.to_color32()),
+                            ui.with_layout(
+                                egui::Layout::top_down(bidi::start_align(is_rtl)),
+                                |ui| {
+                                    let mut fmt = egui::TextFormat::simple(
+                                        FontId::proportional(12.5),
+                                        palette.ui.text_muted.to_color32(),
+                                    );
+                                    fmt.italics = true;
+                                    ui.label(ui_widget_text_fmt(
+                                        self.i18n.t("outline.unsupported"),
+                                        fmt,
+                                        ui_dir,
+                                    ));
+                                },
                             );
                         }
                         SidePanelTab::Backlinks => {
@@ -4233,28 +4291,12 @@ impl eframe::App for MyMdApp {
                         tab.suppress_sync_for_jump = false;
                     }
                     ViewMode::Split => {
-                        let total_w = avail.width();
-                        let usable_w = (total_w - SPLITTER_WIDTH).max(2.0);
+                        let is_rtl = self.i18n.is_rtl();
                         self.config.split_ratio = self.config.split_ratio.clamp(0.2, 0.8);
-                        let left_w = usable_w * self.config.split_ratio;
+                        let (editor_rect, splitter_rect, preview_rect) =
+                            compute_split_rects(avail, self.config.split_ratio, is_rtl);
 
-                        let left_rect = Rect::from_min_max(
-                            avail.min,
-                            pos2((avail.left() + left_w).min(avail.right()), avail.bottom()),
-                        );
-                        let splitter_rect = Rect::from_min_max(
-                            pos2(left_rect.right(), avail.top()),
-                            pos2(
-                                (left_rect.right() + SPLITTER_WIDTH).min(avail.right()),
-                                avail.bottom(),
-                            ),
-                        );
-                        let right_rect = Rect::from_min_max(
-                            pos2(splitter_rect.right(), avail.top()),
-                            avail.max,
-                        );
-
-                        // Left: Editor pane
+                        // Editor pane (left in LTR, right in RTL)
                         let ed_out = {
                             let tab = &mut self.tabs[self.active_tab];
                             let csv_delimiter = tab.csv_delimiter;
@@ -4269,9 +4311,9 @@ impl eframe::App for MyMdApp {
                                 .scope_builder(
                                     UiBuilder::new()
                                         .id_salt("mymd_split_editor")
-                                        .max_rect(left_rect),
+                                        .max_rect(editor_rect),
                                     |ui| {
-                                        ui.set_clip_rect(left_rect);
+                                        ui.set_clip_rect(editor_rect);
                                         tab.editor.show_for_file_type(
                                             ui,
                                             &mut doc.content,
@@ -4314,7 +4356,7 @@ impl eframe::App for MyMdApp {
                                 && (ed_out.scroll_offset_y - tab.last_editor_scroll_y).abs() > 0.5;
                             let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
                             let pointer_in_preview =
-                                pointer_pos.is_some_and(|p| right_rect.contains(p));
+                                pointer_pos.is_some_and(|p| preview_rect.contains(p));
                             let mut editor_drove_sync = false;
 
                             if scroll_sync_active && !jumped && editor_moved && !pointer_in_preview {
@@ -4348,9 +4390,8 @@ impl eframe::App for MyMdApp {
                             self.config.split_ratio = 0.5;
                         } else if splitter_resp.dragged() {
                             if let Some(pointer) = splitter_resp.interact_pointer_pos() {
-                                let new_ratio =
-                                    ((pointer.x - avail.left()) / usable_w).clamp(0.2, 0.8);
-                                self.config.split_ratio = new_ratio;
+                                self.config.split_ratio =
+                                    compute_split_drag_ratio(avail, pointer.x, is_rtl);
                             }
                         }
 
@@ -4384,14 +4425,14 @@ impl eframe::App for MyMdApp {
                             );
                         }
 
-                        // Right: Preview pane
+                        // Preview pane (right in LTR, left in RTL)
                         let pane = ui
                             .scope_builder(
                                 UiBuilder::new()
                                     .id_salt("mymd_split_preview")
-                                    .max_rect(right_rect),
+                                    .max_rect(preview_rect),
                                 |ui| {
-                                    ui.set_clip_rect(right_rect);
+                                    ui.set_clip_rect(preview_rect);
                                     self.render_preview_pane(ui, self.config.zoom)
                                 },
                             )
@@ -4683,7 +4724,13 @@ impl eframe::App for MyMdApp {
         }
 
         // Standard auto-fading toast notifications (stacked cleanly above any update toast card)
-        render_toasts(&ctx, &mut self.toasts, toast_bottom_offset, &self.active_palette);
+        render_toasts(
+            &ctx,
+            &mut self.toasts,
+            toast_bottom_offset,
+            &self.active_palette,
+            self.i18n.direction(),
+        );
 
         self.sync_native_window_theme(&ctx, frame);
         self.update_window_title(&ctx);
@@ -4697,6 +4744,53 @@ impl eframe::App for MyMdApp {
         self.persist_session_if_changed(true);
         self.persist_config_if_changed(true);
     }
+}
+
+/// Compute `(editor_rect, splitter_rect, preview_rect)` inside `avail` for `ViewMode::Split`.
+///
+/// In LTR: `[Editor | Splitter | Preview]`.
+/// In RTL: `[Preview | Splitter | Editor]`, where `split_ratio` always represents Editor's share.
+pub(crate) fn compute_split_rects(
+    avail: Rect,
+    split_ratio: f32,
+    is_rtl: bool,
+) -> (Rect, Rect, Rect) {
+    let usable_w = (avail.width() - SPLITTER_WIDTH).max(2.0);
+    let ratio = split_ratio.clamp(0.2, 0.8);
+    let editor_w = usable_w * ratio;
+    if is_rtl {
+        let editor_left = (avail.right() - editor_w).max(avail.left());
+        let splitter_left = (editor_left - SPLITTER_WIDTH).max(avail.left());
+        let preview_rect = Rect::from_min_max(avail.min, pos2(splitter_left, avail.bottom()));
+        let splitter_rect = Rect::from_min_max(
+            pos2(splitter_left, avail.top()),
+            pos2(editor_left, avail.bottom()),
+        );
+        let editor_rect = Rect::from_min_max(pos2(editor_left, avail.top()), avail.max);
+        (editor_rect, splitter_rect, preview_rect)
+    } else {
+        let editor_right = (avail.left() + editor_w).min(avail.right());
+        let splitter_right = (editor_right + SPLITTER_WIDTH).min(avail.right());
+        let editor_rect = Rect::from_min_max(avail.min, pos2(editor_right, avail.bottom()));
+        let splitter_rect = Rect::from_min_max(
+            pos2(editor_right, avail.top()),
+            pos2(splitter_right, avail.bottom()),
+        );
+        let preview_rect = Rect::from_min_max(pos2(splitter_right, avail.top()), avail.max);
+        (editor_rect, splitter_rect, preview_rect)
+    }
+}
+
+/// Compute updated `split_ratio` (always Editor's share, clamped to `[0.2, 0.8]`) when dragging
+/// the split divider to `pointer_x` inside `avail`.
+pub(crate) fn compute_split_drag_ratio(avail: Rect, pointer_x: f32, is_rtl: bool) -> f32 {
+    let usable_w = (avail.width() - SPLITTER_WIDTH).max(2.0);
+    let raw = if is_rtl {
+        (avail.right() - pointer_x) / usable_w
+    } else {
+        (pointer_x - avail.left()) / usable_w
+    };
+    raw.clamp(0.2, 0.8)
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -4729,6 +4823,8 @@ fn render_annotations(
     if !has_tags && annotations.note.is_none() {
         return;
     }
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let muted = palette.ui.text_muted.to_color32();
     let accent_pill_bg = blend_tint(
         palette.ui.bg_panel.to_color32(),
@@ -4738,8 +4834,13 @@ fn render_annotations(
     let hint = i18n.t("backlinks.annotations_hint");
     ui.add_space(6.0);
     if has_tags {
+        let chip_layout = if is_rtl {
+            egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true)
+        };
         let resp = ui
-            .horizontal_wrapped(|ui| {
+            .with_layout(chip_layout, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let user_keys: Vec<String> =
                     annotations.tags.iter().map(|t| t.to_lowercase()).collect();
@@ -4761,12 +4862,18 @@ fn render_annotations(
                         .corner_radius(4.0)
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(format!("#{tag}")).size(11.0).color(fg));
+                            let tag_text = format!("#{tag}");
+                            ui.label(ui_widget_text(
+                                &tag_text,
+                                FontId::proportional(11.0),
+                                fg,
+                                ui_dir,
+                            ));
                         });
                 }
             })
             .response;
-        resp.on_hover_text(hint);
+        with_tooltip(resp, hint, ui_dir);
     }
     if let Some(note) = &annotations.note {
         ui.add_space(4.0);
@@ -4775,15 +4882,23 @@ fn render_annotations(
         if note.body.lines().count() > 6 {
             text.push_str("\n…");
         }
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(text)
-                    .size(11.8)
-                    .color(palette.ui.text_primary.to_color32()),
-            )
-            .wrap(),
-        )
-        .on_hover_text(hint);
+        let wrap_w = ui.available_width().max(40.0);
+        let resp = ui
+            .with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+                ui.add(
+                    egui::Label::new(ui_wrapped_widget_text(
+                        ui,
+                        &text,
+                        FontId::proportional(11.8),
+                        palette.ui.text_primary.to_color32(),
+                        wrap_w,
+                        ui_dir,
+                    ))
+                    .wrap(),
+                )
+            })
+            .inner;
+        with_tooltip(resp, hint, ui_dir);
     }
     ui.add_space(4.0);
     ui.separator();
@@ -4797,10 +4912,16 @@ fn render_backlinks_panel(
     palette: &ThemePalette,
     i18n: &I18n,
 ) -> Option<(PathBuf, usize, usize)> {
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let muted = palette.ui.text_muted.to_color32();
     let note = |ui: &mut egui::Ui, text: &str| {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(text).italics().size(12.5).color(muted));
+        ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+            let mut fmt = egui::TextFormat::simple(FontId::proportional(12.5), muted);
+            fmt.italics = true;
+            ui.label(ui_widget_text_fmt(text, fmt, ui_dir));
+        });
     };
     if !has_note {
         note(ui, i18n.t("backlinks.unsupported"));
@@ -4817,7 +4938,20 @@ fn render_backlinks_panel(
         BacklinksState::Unavailable(msg) => {
             note(ui, i18n.t("backlinks.not_in_collection"));
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(msg).size(11.0).color(muted));
+            let wrap_w = ui.available_width().max(40.0);
+            ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+                ui.add(
+                    egui::Label::new(ui_wrapped_widget_text(
+                        ui,
+                        msg,
+                        FontId::proportional(11.0),
+                        muted,
+                        wrap_w,
+                        ui_dir,
+                    ))
+                    .wrap(),
+                );
+            });
             return None;
         }
         BacklinksState::Ready(resp) => resp,
@@ -4825,11 +4959,15 @@ fn render_backlinks_panel(
 
     ui.add_space(2.0);
     let count = resp.backlinks.len().to_string();
-    ui.label(
-        egui::RichText::new(i18n.tf("backlinks.count", &[("count", &count)]))
-            .size(11.5)
-            .color(muted),
-    );
+    let count_text = i18n.tf("backlinks.count", &[("count", &count)]);
+    ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+        ui.label(ui_widget_text(
+            &count_text,
+            FontId::proportional(11.5),
+            muted,
+            ui_dir,
+        ));
+    });
     if resp.backlinks.is_empty() {
         note(ui, i18n.t("backlinks.empty"));
         return None;
@@ -4851,13 +4989,23 @@ fn render_backlinks_panel(
                     if idx > 0 {
                         ui.add_space(4.0);
                     }
-                    let title = egui::RichText::new(&b.source_title)
-                        .size(12.5)
-                        .strong()
-                        .color(palette.ui.accent.to_color32());
+                    let title = ui_widget_text(
+                        &b.source_title,
+                        FontId::proportional(12.5),
+                        palette.ui.accent.to_color32(),
+                        ui_dir,
+                    );
                     let r = ui
-                        .add(egui::Label::new(title).sense(Sense::click()))
-                        .on_hover_text(&b.source_full_path);
+                        .with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+                            ui.add(egui::Label::new(title).sense(Sense::click()))
+                        })
+                        .inner;
+                    let path_tip = if is_rtl {
+                        bidi::ltr_isolate(&b.source_full_path)
+                    } else {
+                        b.source_full_path.clone()
+                    };
+                    let r = with_tooltip(r, &path_tip, ui_dir);
                     if r.clicked() {
                         clicked = Some((
                             PathBuf::from(&b.source_full_path),
@@ -4877,35 +5025,57 @@ fn render_backlinks_panel(
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.set_min_width((ui.available_width()).max(40.0));
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            &format!("L{}  ", b.link.line),
-                            0.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::monospace(11.0),
-                                color: muted,
-                                ..Default::default()
-                            },
-                        );
-                        job.append(
-                            &b.link.context,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::proportional(11.8),
-                                color: palette.ui.text_primary.to_color32(),
-                                ..Default::default()
-                            },
-                        );
-                        ui.add(egui::Label::new(job).wrap().selectable(false));
+                        let card_w = ui.available_width().max(40.0);
+                        ui.set_min_width(card_w);
+                        let line_tok = format!("L{}", b.link.line);
+                        let needs_bidi = is_rtl || bidi::contains_rtl_char(&b.link.context);
+                        let line_span_text = if needs_bidi {
+                            format!("{}  ", bidi::ltr_isolate(&line_tok))
+                        } else {
+                            format!("{line_tok}  ")
+                        };
+                        let spans = [
+                            bidi::StyledSpan::new(
+                                line_span_text,
+                                egui::TextFormat {
+                                    font_id: FontId::monospace(11.0),
+                                    color: muted,
+                                    ..Default::default()
+                                },
+                            ),
+                            bidi::StyledSpan::new(
+                                b.link.context.clone(),
+                                egui::TextFormat {
+                                    font_id: FontId::proportional(11.8),
+                                    color: palette.ui.text_primary.to_color32(),
+                                    ..Default::default()
+                                },
+                            ),
+                        ];
+                        let job = ui.fonts_mut(|f| {
+                            bidi::build_bidi_layout_job(
+                                f,
+                                &spans,
+                                card_w,
+                                DirHint::Auto,
+                                ui_dir,
+                                is_rtl.then_some(egui::Align::RIGHT),
+                            )
+                        });
+                        ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+                            ui.add(egui::Label::new(job).wrap().selectable(false));
+                        });
                     })
                     .response;
-                let click_resp = ui
-                    .interact(frame_resp.rect, card_id, Sense::click())
-                    .on_hover_text(i18n.tf(
-                        "backlinks.line_tooltip",
-                        &[("line", &b.link.line.to_string())],
-                    ));
+                let line_tip = i18n.tf(
+                    "backlinks.line_tooltip",
+                    &[("line", &b.link.line.to_string())],
+                );
+                let click_resp = with_tooltip(
+                    ui.interact(frame_resp.rect, card_id, Sense::click()),
+                    &line_tip,
+                    ui_dir,
+                );
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(card_id, click_resp.hovered()));
                 if click_resp.hovered() {
@@ -4958,12 +5128,28 @@ fn render_related_panel(
     palette: &ThemePalette,
     i18n: &I18n,
 ) -> Option<(PathBuf, Option<usize>)> {
+    let ui_dir = i18n.direction();
+    let is_rtl = ui_dir.is_rtl();
     let muted = palette.ui.text_muted.to_color32();
     let note = |ui: &mut egui::Ui, text: &str| {
         ui.add_space(8.0);
-        ui.add(
-            egui::Label::new(egui::RichText::new(text).italics().size(12.2).color(muted)).wrap(),
-        );
+        let wrap_w = ui.available_width().max(40.0);
+        ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+            let mut fmt = egui::TextFormat::simple(FontId::proportional(12.2), muted);
+            fmt.italics = true;
+            let span = bidi::StyledSpan::new(text, fmt);
+            let job = ui.fonts_mut(|f| {
+                bidi::build_bidi_layout_job(
+                    f,
+                    &[span],
+                    wrap_w,
+                    DirHint::Auto,
+                    ui_dir,
+                    Some(bidi::start_align(is_rtl)),
+                )
+            });
+            ui.add(egui::Label::new(job).wrap());
+        });
     };
     if !has_note {
         note(ui, i18n.t("related.unsupported"));
@@ -4977,7 +5163,20 @@ fn render_related_panel(
         RelatedState::Unavailable(msg) => {
             note(ui, i18n.t("related.not_indexed"));
             ui.add_space(4.0);
-            ui.add(egui::Label::new(egui::RichText::new(msg).size(11.0).color(muted)).wrap());
+            let wrap_w = ui.available_width().max(40.0);
+            ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+                ui.add(
+                    egui::Label::new(ui_wrapped_widget_text(
+                        ui,
+                        msg,
+                        FontId::proportional(11.0),
+                        muted,
+                        wrap_w,
+                        ui_dir,
+                    ))
+                    .wrap(),
+                );
+            });
             return None;
         }
         RelatedState::Ready(resp) => resp,
@@ -4985,22 +5184,34 @@ fn render_related_panel(
 
     ui.add_space(2.0);
     let count = resp.items.len().to_string();
-    ui.label(
-        egui::RichText::new(i18n.tf("related.count", &[("count", &count)]))
-            .size(11.5)
-            .color(muted),
-    );
+    let count_text = i18n.tf("related.count", &[("count", &count)]);
+    ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+        ui.label(ui_widget_text(
+            &count_text,
+            FontId::proportional(11.5),
+            muted,
+            ui_dir,
+        ));
+    });
     if !resp.semantic_available {
         ui.add_space(3.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(i18n.t("related.semantic_off"))
-                    .italics()
-                    .size(11.2)
-                    .color(muted),
-            )
-            .wrap(),
-        );
+        let wrap_w = ui.available_width().max(40.0);
+        ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+            let mut fmt = egui::TextFormat::simple(FontId::proportional(11.2), muted);
+            fmt.italics = true;
+            let span = bidi::StyledSpan::new(i18n.t("related.semantic_off"), fmt);
+            let job = ui.fonts_mut(|f| {
+                bidi::build_bidi_layout_job(
+                    f,
+                    &[span],
+                    wrap_w,
+                    DirHint::Auto,
+                    ui_dir,
+                    Some(bidi::start_align(is_rtl)),
+                )
+            });
+            ui.add(egui::Label::new(job).wrap());
+        });
     }
     if resp.items.is_empty() {
         note(ui, i18n.t("related.empty"));
@@ -5016,6 +5227,11 @@ fn render_related_panel(
         palette.ui.accent.to_color32(),
         36,
     );
+    let chip_layout = if is_rtl {
+        egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true)
+    };
     ScrollArea::vertical()
         .id_salt("mymd_related_scroll")
         .auto_shrink([false, false])
@@ -5035,26 +5251,44 @@ fn render_related_panel(
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
-                        ui.set_min_width((ui.available_width()).max(40.0));
+                        let card_w = ui.available_width().max(40.0);
+                        ui.set_min_width(card_w);
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        let title = egui::RichText::new(&display_name)
-                            .size(12.5)
-                            .strong()
-                            .color(palette.ui.accent.to_color32());
-                        ui.add(egui::Label::new(title).truncate().selectable(false));
+                        let title = ui_widget_text(
+                            &display_name,
+                            FontId::proportional(12.5),
+                            palette.ui.accent.to_color32(),
+                            ui_dir,
+                        );
+                        ui.with_layout(egui::Layout::top_down(bidi::start_align(is_rtl)), |ui| {
+                            ui.add(egui::Label::new(title).truncate().selectable(false));
+                        });
 
                         // Reason pills + anchor
-                        ui.horizontal_wrapped(|ui| {
+                        ui.with_layout(chip_layout, |ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
                             for reason in &item.reasons {
                                 let (label, accent) = match reason {
                                     magni_proto::RelatedReason::Similar => {
                                         let text = match item.similarity {
-                                            Some(sim) => format!(
-                                                "{} ~{}%",
-                                                i18n.t("related.reason_similar"),
-                                                (sim.clamp(0.0, 1.0) * 100.0).round() as u32
-                                            ),
+                                            Some(sim) => {
+                                                let pct = format!(
+                                                    "~{}%",
+                                                    (sim.clamp(0.0, 1.0) * 100.0).round() as u32
+                                                );
+                                                if is_rtl {
+                                                    format!(
+                                                        "{} {}",
+                                                        i18n.t("related.reason_similar"),
+                                                        bidi::ltr_isolate(&pct)
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{} {pct}",
+                                                        i18n.t("related.reason_similar")
+                                                    )
+                                                }
+                                            }
                                             None => i18n.t("related.reason_similar").to_string(),
                                         };
                                         (text, true)
@@ -5077,36 +5311,61 @@ fn render_related_panel(
                                     .inner_margin(Margin::symmetric(5, 1))
                                     .show(ui, |ui| {
                                         ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(label).size(10.8).color(fg),
-                                            )
+                                            egui::Label::new(ui_widget_text(
+                                                &label,
+                                                FontId::proportional(10.8),
+                                                fg,
+                                                ui_dir,
+                                            ))
                                             .selectable(false),
                                         );
                                     });
                             }
                             if let Some(anchor) = item.anchor.as_deref().filter(|a| !a.is_empty()) {
+                                let anchor_text = format!("· {anchor}");
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!("· {anchor}"))
-                                            .size(11.0)
-                                            .color(muted),
-                                    )
+                                    egui::Label::new(ui_widget_text(
+                                        &anchor_text,
+                                        FontId::proportional(11.0),
+                                        muted,
+                                        ui_dir,
+                                    ))
                                     .selectable(false),
                                 );
                             }
                         });
 
                         if let Some(snippet) = item.snippet.as_deref().filter(|s| !s.is_empty()) {
-                            let text = egui::RichText::new(snippet)
-                                .size(11.6)
-                                .color(palette.ui.text_primary.to_color32());
-                            ui.add(egui::Label::new(text).wrap().selectable(false));
+                            ui.with_layout(
+                                egui::Layout::top_down(bidi::start_align(is_rtl)),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(ui_wrapped_widget_text(
+                                            ui,
+                                            snippet,
+                                            FontId::proportional(11.6),
+                                            palette.ui.text_primary.to_color32(),
+                                            card_w,
+                                            ui_dir,
+                                        ))
+                                        .wrap()
+                                        .selectable(false),
+                                    );
+                                },
+                            );
                         }
                     })
                     .response;
-                let click_resp = ui
-                    .interact(frame_resp.rect, card_id, Sense::click())
-                    .on_hover_text(&item.full_path);
+                let path_tip = if is_rtl {
+                    bidi::ltr_isolate(&item.full_path)
+                } else {
+                    item.full_path.clone()
+                };
+                let click_resp = with_tooltip(
+                    ui.interact(frame_resp.rect, card_id, Sense::click()),
+                    &path_tip,
+                    ui_dir,
+                );
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(card_id, click_resp.hovered()));
                 if click_resp.hovered() {
@@ -5325,5 +5584,127 @@ mod related_tests {
         });
         assert!(!zen_mode);
         assert!(entered_at.is_none());
+    }
+
+    #[test]
+    fn split_pane_rects_and_drag_ratio_mirror_cleanly_in_rtl() {
+        let avail = Rect::from_min_max(pos2(100.0, 40.0), pos2(1106.0, 800.0));
+        // usable_w = 1006 - 6 = 1000.0
+
+        // LTR at 0.3: Editor on left (300px), Splitter (6px), Preview on right (700px)
+        let (ed_ltr, split_ltr, prev_ltr) = compute_split_rects(avail, 0.3, false);
+        assert!((ed_ltr.left() - 100.0).abs() < 1e-4);
+        assert!((ed_ltr.width() - 300.0).abs() < 1e-4);
+        assert!((split_ltr.left() - 400.0).abs() < 1e-4);
+        assert!((split_ltr.width() - SPLITTER_WIDTH).abs() < 1e-4);
+        assert!((prev_ltr.left() - 406.0).abs() < 1e-4);
+        assert!((prev_ltr.right() - 1106.0).abs() < 1e-4);
+        assert!((prev_ltr.width() - 700.0).abs() < 1e-4);
+
+        // RTL at 0.3: Preview on left (700px), Splitter (6px), Editor on right (300px)
+        let (ed_rtl, split_rtl, prev_rtl) = compute_split_rects(avail, 0.3, true);
+        assert!((prev_rtl.left() - 100.0).abs() < 1e-4);
+        assert!((prev_rtl.width() - 700.0).abs() < 1e-4);
+        assert!((split_rtl.left() - 800.0).abs() < 1e-4);
+        assert!((split_rtl.width() - SPLITTER_WIDTH).abs() < 1e-4);
+        assert!((ed_rtl.left() - 806.0).abs() < 1e-4);
+        assert!((ed_rtl.right() - 1106.0).abs() < 1e-4);
+        assert!((ed_rtl.width() - 300.0).abs() < 1e-4);
+
+        // Scroll-sync hit-test invariant: pointer in left half hits Editor in LTR, Preview in RTL.
+        let left_point = pos2(200.0, 200.0);
+        let right_point = pos2(1000.0, 200.0);
+        assert!(ed_ltr.contains(left_point) && !prev_ltr.contains(left_point));
+        assert!(prev_rtl.contains(left_point) && !ed_rtl.contains(left_point));
+        assert!(prev_ltr.contains(right_point) && !ed_ltr.contains(right_point));
+        assert!(ed_rtl.contains(right_point) && !prev_rtl.contains(right_point));
+
+        // Drag ratio calculation (Editor's share) and clamping to [0.2, 0.8]
+        // Dragging splitter leftward (smaller pointer_x) shrinks Editor in LTR, grows Editor in RTL.
+        let r_ltr_left = compute_split_drag_ratio(avail, 400.0, false);
+        let r_rtl_left = compute_split_drag_ratio(avail, 400.0, true);
+        assert!((r_ltr_left - 0.3).abs() < 1e-4);
+        assert!((r_rtl_left - 0.706).abs() < 1e-3);
+
+        // Extreme clamping
+        assert_eq!(compute_split_drag_ratio(avail, 50.0, false), 0.2);
+        assert_eq!(compute_split_drag_ratio(avail, 1500.0, false), 0.8);
+        assert_eq!(compute_split_drag_ratio(avail, 50.0, true), 0.8);
+        assert_eq!(compute_split_drag_ratio(avail, 1500.0, true), 0.2);
+    }
+
+    #[test]
+    fn headless_renders_backlinks_and_related_panels_in_rtl_locales() {
+        let ctx = egui::Context::default();
+        let themes = ThemeRegistry::new_with_builtins();
+        let locales = LocaleRegistry::new_with_builtins();
+        let palette = themes.get("one-dark");
+        let annotations = magni_proto::FileAnnotations {
+            full_path: "C:/vault/target.md".into(),
+            volume_id: "v1".into(),
+            rel_path: "target.md".into(),
+            tags: vec!["مهم".into(), "rust".into()],
+            file_tags: vec!["doc".into()],
+            note: Some(magni_proto::FileNote {
+                body: "ملاحظة اختبارية على الملف".into(),
+                updated_ms: 0,
+            }),
+            highlights: vec![],
+            missing: false,
+        };
+        let backlinks = BacklinksState::Ready(magni_proto::BacklinksResponse {
+            full_path: "C:/vault/target.md".into(),
+            collection_root: "C:/vault".into(),
+            backlinks: vec![magni_proto::Backlink {
+                source_full_path: "C:/vault/arabic_note.md".into(),
+                source_rel_path: "arabic_note.md".into(),
+                source_title: "ملاحظة عربية".into(),
+                link: magni_proto::NoteLink {
+                    kind: magni_proto::LinkKind::Wiki,
+                    target: "target".into(),
+                    anchor: None,
+                    alias: None,
+                    line: 12,
+                    col: 3,
+                    context: "انظر [[target]] للمزيد من التفاصيل".into(),
+                },
+            }],
+            elapsed_us: 100,
+        });
+        let related = RelatedState::Ready(magni_proto::RelatedResponse {
+            items: vec![magni_proto::RelatedItem {
+                full_path: "C:/vault/مقال.md".into(),
+                rel_path: "مقال.md".into(),
+                score: 0.04,
+                similarity: Some(0.87),
+                reasons: vec![
+                    magni_proto::RelatedReason::Similar,
+                    magni_proto::RelatedReason::LinksTo,
+                ],
+                line: Some(5),
+                anchor: Some("مقدمة".into()),
+                snippet: Some("نص عربي مع Rust في المنتصف".into()),
+            }],
+            semantic_available: true,
+        });
+
+        for locale_id in ["ar", "he"] {
+            let i18n = locales.build_i18n(locale_id);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::Panel::right(("test_rtl_sidebar", locale_id)).show(ui, |ui| {
+                    let _ = render_backlinks_panel(
+                        ui,
+                        &backlinks,
+                        Some(&annotations),
+                        true,
+                        palette,
+                        &i18n,
+                    );
+                    let _ = render_related_panel(ui, &related, true, palette, &i18n);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
     }
 }
