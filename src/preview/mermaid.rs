@@ -1530,7 +1530,7 @@ fn render_mermaid_source_view(
     (0x4D4D_u64, block_idx, code).hash(&mut hasher);
     let cache_key = hasher.finish();
 
-    let galley = if let Some(cached_job) = ctx.block_jobs.get(&cache_key) {
+    let galley = if let Some((cached_job, _)) = ctx.block_jobs.get(&cache_key) {
         ui.fonts_mut(|f| f.layout_job(cached_job.clone()))
     } else {
         let highlighted =
@@ -1574,7 +1574,7 @@ fn render_mermaid_source_view(
                 }
             }
         }
-        ctx.block_jobs.insert(cache_key, job.clone());
+        ctx.block_jobs.insert(cache_key, (job.clone(), None));
         ui.fonts_mut(|f| f.layout_job(job))
     };
     egui::ScrollArea::horizontal()

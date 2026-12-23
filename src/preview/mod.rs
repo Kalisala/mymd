@@ -1,4 +1,5 @@
 pub mod ast;
+pub(crate) mod copy;
 pub mod math;
 pub mod mermaid;
 pub mod mermaid_templates;
@@ -12,7 +13,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
-use egui::text::LayoutJob;
 use egui::{Button, FontFamily};
 
 use crate::bidi::{DirHint, TextDir};
@@ -100,7 +100,7 @@ pub struct PreviewCache {
     layout_key: Option<(u64, u32, u32, String, String, TextDir, DirHint)>,
     block_heights: Vec<Option<f32>>,
     block_y_offsets: Vec<Option<f32>>,
-    block_jobs: HashMap<u64, LayoutJob>,
+    block_jobs: renderer::BlockJobs,
     table_metrics_key: Option<(u64, String, TextDir, DirHint)>,
     table_base_metrics: HashMap<usize, (Vec<f32>, Vec<f32>)>,
     highlighted_block: Option<usize>,

@@ -12,6 +12,7 @@
 //! - Never calls `LayoutJob::append()` (which silently merges adjacent equal-format sections).
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
 use egui::{Align, Align2, InnerResponse, Layout, Rect, TextFormat, Ui, pos2, vec2};
@@ -102,7 +103,7 @@ pub(crate) fn is_rtl_script_char(ch: char) -> bool {
 }
 
 #[inline]
-fn is_bidi_control(ch: char) -> bool {
+pub(crate) fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
@@ -128,6 +129,34 @@ pub fn contains_rtl_char(text: &str) -> bool {
 #[inline]
 fn is_arabic_indic_digit(ch: char) -> bool {
     matches!(ch, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}')
+}
+
+/// Whether `harfrust` will shape `text` right to left: it takes the direction from the first
+/// character that belongs to a script of its own.
+pub(crate) fn shapes_rtl(text: &str) -> bool {
+    text.chars()
+        .find_map(|ch| {
+            // Arabic punctuation and tatweel are shared between scripts, as marks are.
+            if is_rtl_script_block_char(ch)
+                && !matches!(ch, '\u{060C}' | '\u{061B}' | '\u{061F}' | '\u{0640}')
+                && !is_combining_mark(ch)
+            {
+                Some(true)
+            } else {
+                ch.is_alphabetic().then_some(false)
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// Where each character of a BiDi job's `text`, which is in visual order, came from.
+#[derive(Debug, Clone)]
+pub struct SourceMap {
+    /// The text in logical order.
+    pub source: Arc<str>,
+    /// One entry per `char` of the job's text: the byte offset of that character in `source`, or
+    /// `None` for the line break of a soft wrap.
+    pub chars: Vec<Option<u32>>,
 }
 
 /// Returns `true` if `text` must go through the BiDi builder to shape correctly: it has strong RTL
@@ -354,19 +383,29 @@ fn split_odd_level_subtokens(slice: &str) -> Vec<(OddSubTokenKind, &str)> {
 /// - Mirrors paired brackets via `unicode_bidi_mirroring::get_mirrored`.
 /// - Isolates any RTL-script-block punctuation character (e.g. `U+066A` Arabic percent sign)
 ///   into its own piece so `harfrust` never flips `Direction::RightToLeft` on adjacent brackets.
-fn emit_odd_neutral_sections(job: &mut LayoutJob, neutral: &str, format: &TextFormat) {
+fn emit_odd_neutral_sections(
+    job: &mut LayoutJob,
+    neutral: &str,
+    origin: &[u32],
+    format: &TextFormat,
+    map: &mut Vec<Option<u32>>,
+) {
     // Group into base + trailing combining marks so combining marks stay attached to their base.
     let mut clusters: Vec<String> = Vec::new();
-    for ch in neutral.chars() {
+    let mut origins: Vec<Vec<u32>> = Vec::new();
+    for (ch, &at) in neutral.chars().zip(origin) {
         if is_combining_mark(ch) && !clusters.is_empty() {
             clusters.last_mut().unwrap().push(ch);
+            origins.last_mut().unwrap().push(at);
         } else {
             let mapped = get_mirrored(ch).unwrap_or(ch);
             let mut s = String::with_capacity(mapped.len_utf8());
             s.push(mapped);
             clusters.push(s);
+            origins.push(vec![at]);
         }
     }
+    map.extend(origins.into_iter().rev().flatten().map(Some));
 
     clusters.reverse();
 
@@ -390,14 +429,13 @@ fn emit_odd_neutral_sections(job: &mut LayoutJob, neutral: &str, format: &TextFo
     }
 }
 
-/// Push a slice that reads left to right. `harfrust` guesses right-to-left for a run of
-/// Arabic-Indic or Persian digits on their own (their script is Arabic), so each such digit gets its
-/// own section: a one-character run has nothing to reorder, and `job.text` (which is what egui copies)
-/// keeps the digits in logical order.
+/// Push a slice that reads left to right. `harfrust` guesses right-to-left for a section that
+/// starts with an Arabic-script character, such as an Arabic-Indic digit or the Arabic percent sign,
+/// so each of those gets its own section: a one-character run has nothing to reorder.
 fn push_ltr_sections(job: &mut LayoutJob, text: &str, format: &TextFormat) {
     let mut plain_start = 0;
     for (start, ch) in text.char_indices() {
-        if !is_arabic_indic_digit(ch) {
+        if !is_rtl_script_block_char(ch) || is_combining_mark(ch) {
             continue;
         }
         let end = start + ch.len_utf8();
@@ -418,6 +456,18 @@ pub fn push_visual_line_sections(
     job: &mut LayoutJob,
     line_spans: &[StyledSpan],
     base_dir: TextDir,
+) {
+    push_visual_line(job, line_spans, base_dir, 0, &mut Vec::new());
+}
+
+/// [`push_visual_line_sections`], also appending to `map` the source offset of every pushed char.
+/// `line_start` is the offset of this line in the source.
+fn push_visual_line(
+    job: &mut LayoutJob,
+    line_spans: &[StyledSpan],
+    base_dir: TextDir,
+    line_start: usize,
+    map: &mut Vec<Option<u32>>,
 ) {
     if line_spans.is_empty() {
         return;
@@ -470,29 +520,39 @@ pub fn push_visual_line_sections(
 
             if is_rtl_run {
                 for (range, fmt) in overlaps.into_iter().rev() {
-                    let cleaned = strip_bidi_controls(&full_text[range]);
+                    let (cleaned, origin) =
+                        strip_with_origin(&full_text[range.clone()], line_start + range.start);
                     if cleaned.is_empty() {
                         continue;
                     }
-                    let subtokens = split_odd_level_subtokens(&cleaned);
-                    for (kind, sub) in subtokens.into_iter().rev() {
+                    let mut subtokens = Vec::new();
+                    let mut start = 0;
+                    for (kind, sub) in split_odd_level_subtokens(&cleaned) {
+                        let end = start + sub.chars().count();
+                        subtokens.push((kind, sub, &origin[start..end]));
+                        start = end;
+                    }
+                    for (kind, sub, origin) in subtokens.into_iter().rev() {
                         match kind {
                             OddSubTokenKind::StrongRtl => {
                                 push_section(job, sub, fmt.clone());
+                                map.extend(origin.iter().copied().map(Some));
                             }
                             OddSubTokenKind::Neutral => {
-                                emit_odd_neutral_sections(job, sub, fmt);
+                                emit_odd_neutral_sections(job, sub, origin, fmt, map);
                             }
                         }
                     }
                 }
             } else {
                 for (range, fmt) in overlaps {
-                    let cleaned = strip_bidi_controls(&full_text[range]);
+                    let (cleaned, origin) =
+                        strip_with_origin(&full_text[range.clone()], line_start + range.start);
                     if cleaned.is_empty() {
                         continue;
                     }
                     push_ltr_sections(job, &cleaned, fmt);
+                    map.extend(origin.into_iter().map(Some));
                 }
             }
         }
@@ -502,6 +562,15 @@ pub fn push_visual_line_sections(
 // ---------------------------------------------------------------------------
 // Logical-order pre-wrapping + BiDi LayoutJob builder
 // ---------------------------------------------------------------------------
+
+/// [`strip_bidi_controls`], with the source offset of every character kept. `start` is the offset
+/// of `text` in the source.
+fn strip_with_origin(text: &str, start: usize) -> (String, Vec<u32>) {
+    text.char_indices()
+        .filter(|&(_, ch)| !is_bidi_control(ch))
+        .map(|(at, ch)| (ch, (start + at) as u32))
+        .unzip()
+}
 
 /// Split a slice of styled spans on `'\n'` into logical paragraphs (preserving empty lines).
 fn split_spans_into_paragraphs(spans: &[StyledSpan]) -> Vec<Vec<StyledSpan>> {
@@ -754,6 +823,27 @@ pub fn build_bidi_layout_job(
     fallback_dir: TextDir,
     align_override: Option<Align>,
 ) -> LayoutJob {
+    build_bidi_layout_job_mapped(
+        fonts,
+        spans,
+        wrap_width,
+        hint,
+        fallback_dir,
+        align_override,
+    )
+    .0
+}
+
+/// [`build_bidi_layout_job`], with the map back to logical order when the job was reordered. The
+/// source is the text of `spans`, joined.
+pub fn build_bidi_layout_job_mapped(
+    fonts: &mut egui::epaint::text::FontsView<'_>,
+    spans: &[StyledSpan],
+    wrap_width: f32,
+    hint: DirHint,
+    fallback_dir: TextDir,
+    align_override: Option<Align>,
+) -> (LayoutJob, Option<SourceMap>) {
     let default_fmt = spans
         .first()
         .map(|s| s.format.clone())
@@ -774,7 +864,7 @@ pub fn build_bidi_layout_job(
                 push_section(&mut job, &span.text, span.format.clone());
             }
         }
-        return job;
+        return (job, None);
     }
 
     let paragraphs = split_spans_into_paragraphs(spans);
@@ -783,6 +873,8 @@ pub fn build_bidi_layout_job(
 
     let mut first_dir: Option<TextDir> = None;
     let mut emitted_any_line = false;
+    let mut map = Vec::new();
+    let mut para_start = 0;
 
     for para_spans in &paragraphs {
         let para_text: String = para_spans.iter().map(|s| s.text.as_str()).collect();
@@ -797,23 +889,51 @@ pub fn build_bidi_layout_job(
             .unwrap_or_else(|| default_fmt.clone());
 
         let wrapped_lines = wrap_paragraph_logical(fonts, para_spans, wrap_width);
-        for line in wrapped_lines {
+        // Wrapping only drops whitespace, so each line is found after the one before it.
+        let mut line_end = 0;
+        for (line_idx, line) in wrapped_lines.into_iter().enumerate() {
             if emitted_any_line {
                 push_section(&mut job, "\n", para_fmt.clone());
+                // Only a paragraph break is in the source.
+                map.push((line_idx == 0).then(|| para_start as u32 - 1));
             }
             emitted_any_line = true;
-            push_visual_line_sections(&mut job, &line, para_dir);
+            let line_text: String = line.iter().map(|s| s.text.as_str()).collect();
+            let line_start = para_text[line_end..]
+                .find(&line_text)
+                .map_or(line_end, |at| line_end + at);
+            line_end = line_start + line_text.len();
+            push_visual_line(&mut job, &line, para_dir, para_start + line_start, &mut map);
         }
+        para_start += para_text.len() + 1;
     }
 
     let resolved_dir = first_dir.unwrap_or(fallback_dir);
     job.halign = align_override.unwrap_or_else(|| start_align(resolved_dir.is_rtl()));
-    job
+    let source: String = spans.iter().map(|s| s.text.as_str()).collect();
+    let map = SourceMap {
+        source: source.into(),
+        chars: map,
+    };
+    (job, Some(map))
 }
 
 /// Single-line (or explicit-`\n` multi-line) helper for localized UI chrome labels, buttons,
 /// menus, tooltips, and locale picker rows. Always strips BiDi controls cleanly.
 pub fn layout_ui_text(text: &str, format: TextFormat, ui_dir: TextDir) -> LayoutJob {
+    layout_ui_text_mapped(text, format, ui_dir).0
+}
+
+/// [`layout_ui_text`], with the map back to logical order.
+pub fn layout_ui_text_mapped(
+    text: &str,
+    format: TextFormat,
+    ui_dir: TextDir,
+) -> (LayoutJob, SourceMap) {
+    let mut map = SourceMap {
+        source: text.into(),
+        chars: Vec::new(),
+    };
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     // Always LEFT, so the galley spans `0..width`: buttons, checkboxes, menu atoms, text-edit hints
@@ -822,33 +942,35 @@ pub fn layout_ui_text(text: &str, format: TextFormat, ui_dir: TextDir) -> Layout
     job.halign = Align::LEFT;
 
     if text.is_empty() {
-        return job;
+        return (job, map);
     }
 
     if !ui_dir.is_rtl() && !needs_rtl_shaping(text) {
-        let cleaned = strip_bidi_controls(text);
+        let (cleaned, origin) = strip_with_origin(text, 0);
         if !cleaned.is_empty() {
             push_section(&mut job, &cleaned, format);
         }
-        return job;
+        map.chars = origin.into_iter().map(Some).collect();
+        return (job, map);
     }
 
-    let mut first = true;
+    let mut line_start = 0;
     for line in text.split('\n') {
-        if !first {
+        if line_start > 0 {
             push_section(&mut job, "\n", format.clone());
+            map.chars.push(Some(line_start as u32 - 1));
         }
-        first = false;
         if !line.is_empty() {
             let span = StyledSpan {
                 text: line.to_owned(),
                 format: format.clone(),
             };
-            push_visual_line_sections(&mut job, &[span], ui_dir);
+            push_visual_line(&mut job, &[span], ui_dir, line_start, &mut map.chars);
         }
+        line_start += line.len() + 1;
     }
 
-    job
+    (job, map)
 }
 
 /// Reorder arbitrary inline items on a single wrapped line according to UAX #9 embedding levels.

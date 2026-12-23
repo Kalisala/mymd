@@ -3,12 +3,13 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::epaint::text::VariationCoords;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Sense, Stroke, Vec2};
 
-use crate::bidi::{self, DirHint, StyledSpan, TextDir};
+use crate::bidi::{self, DirHint, SourceMap, StyledSpan, TextDir};
 use crate::editor::diff::{
     LineDiffKind, SourceDiffIndex, blend_diff_bg, diff_bg_pattern_shape, paint_diff_bar,
     paint_diff_deletion_ribbon,
@@ -24,7 +25,10 @@ use crate::preview::math::{
 };
 use crate::preview::mermaid::{MermaidRenderCache, is_mermaid_lang, render_mermaid_block};
 use crate::preview::syntax::SyntaxHighlighter;
-use crate::preview::PreviewContextTarget;
+use crate::preview::{PreviewContextTarget, copy};
+
+/// Laid-out block jobs by key, each with the map that copying it needs.
+pub type BlockJobs = HashMap<u64, (LayoutJob, Option<Arc<SourceMap>>)>;
 
 #[inline]
 fn scaled_font(zoom: ZoomState, base: f32) -> f32 {
@@ -421,7 +425,7 @@ pub(crate) struct RenderContext<'a> {
     pub actions: &'a mut Vec<PreviewAction>,
     pub block_heights: &'a mut Vec<Option<f32>>,
     pub block_y_offsets: &'a mut Vec<Option<f32>>,
-    pub block_jobs: &'a mut HashMap<u64, LayoutJob>,
+    pub block_jobs: &'a mut BlockJobs,
     pub table_base_metrics: &'a mut HashMap<usize, (Vec<f32>, Vec<f32>)>,
     pub highlighted_block: Option<usize>,
     pub force_measure_through: Option<usize>,
@@ -1302,7 +1306,7 @@ fn render_code_block(
             ui.add_space(ctx.zoom.scaled(6.0));
 
             let code_key = hash_value(&(0xC0DE_u64, block_idx, code));
-            let galley = if let Some(cached_job) = ctx.block_jobs.get(&code_key) {
+            let galley = if let Some((cached_job, _)) = ctx.block_jobs.get(&code_key) {
                 ui.fonts_mut(|f| f.layout_job(cached_job.clone()))
             } else {
                 let highlighted =
@@ -1348,7 +1352,7 @@ fn render_code_block(
                     }
                 }
 
-                ctx.block_jobs.insert(code_key, job.clone());
+                ctx.block_jobs.insert(code_key, (job.clone(), None));
                 ui.fonts_mut(|f| f.layout_job(job))
             };
 
@@ -2183,8 +2187,10 @@ struct InlineRun {
 fn place_galley_aligned(
     ui: &mut egui::Ui,
     galley: std::sync::Arc<egui::Galley>,
+    map: Option<&SourceMap>,
     effective_align: Align,
 ) {
+    let galley = copy::copyable(ui, galley, map);
     if effective_align != ui.layout().horizontal_placement() {
         let w = ui.available_width().max(1.0);
         ui.with_layout(egui::Layout::top_down(effective_align), |ui| {
@@ -2225,9 +2231,9 @@ fn render_inlines(
             para_dir,
             ctx.current_dir,
         ));
-        if let Some(cached_job) = ctx.block_jobs.get(&full_key) {
+        if let Some((cached_job, map)) = ctx.block_jobs.get(&full_key) {
             let galley = ui.fonts_mut(|f| f.layout_job(cached_job.clone()));
-            place_galley_aligned(ui, galley, effective_align);
+            place_galley_aligned(ui, galley, map.as_deref(), effective_align);
             return;
         }
     }
@@ -2269,8 +2275,8 @@ fn render_inlines(
         }
 
         if !spans.is_empty() {
-            let job = ui.fonts_mut(|f| {
-                bidi::build_bidi_layout_job(
+            let (job, map) = ui.fonts_mut(|f| {
+                bidi::build_bidi_layout_job_mapped(
                     f,
                     &spans,
                     avail_w,
@@ -2280,6 +2286,7 @@ fn render_inlines(
                 )
             });
             if !job.text.is_empty() {
+                let map = map.map(Arc::new);
                 if let Some(base_key) = cache_key {
                     let full_key = hash_value(&(
                         base_key,
@@ -2288,10 +2295,10 @@ fn render_inlines(
                         para_dir,
                         ctx.current_dir,
                     ));
-                    ctx.block_jobs.insert(full_key, job.clone());
+                    ctx.block_jobs.insert(full_key, (job.clone(), map.clone()));
                 }
                 let galley = ui.fonts_mut(|f| f.layout_job(job));
-                place_galley_aligned(ui, galley, effective_align);
+                place_galley_aligned(ui, galley, map.as_deref(), effective_align);
             }
         }
         return;
@@ -2317,6 +2324,8 @@ enum BidiInlinePiece {
         link_url: Option<String>,
         link_title: String,
         force_ltr: bool,
+        /// Where `text` starts in the line's logical text.
+        offset: usize,
     },
     Image {
         image: ImageRun,
@@ -2404,6 +2413,8 @@ fn render_inline_line_wrapped_bidi(
 ) {
     let avail_w = ui.available_width().max(1.0);
     let mut logical_items: Vec<(String, BidiInlinePiece, f32)> = Vec::new();
+    // The line's text in logical order, which its labels are copied from.
+    let mut source = String::new();
 
     for run in runs {
         if let Some(image) = &run.image {
@@ -2497,9 +2508,11 @@ fn render_inline_line_wrapped_bidi(
                     link_url: run.link_url.clone(),
                     link_title: run.link_title.clone(),
                     force_ltr: true,
+                    offset: source.len(),
                 },
                 w,
             ));
+            source.push_str(&run.text);
             continue;
         }
 
@@ -2530,11 +2543,14 @@ fn render_inline_line_wrapped_bidi(
                     link_url: run.link_url.clone(),
                     link_title: run.link_title.clone(),
                     force_ltr,
+                    offset: source.len(),
                 },
                 w,
             ));
+            source.push_str(token);
         }
     }
+    let source: Arc<str> = source.into();
 
     // Wrap atomic inline pieces in LOGICAL order before per-line UAX #9 visual reordering.
     let mut wrapped_lines: Vec<Vec<(String, (BidiInlinePiece, f32))>> = Vec::new();
@@ -2608,6 +2624,7 @@ fn render_inline_line_wrapped_bidi(
                         link_url,
                         link_title,
                         force_ltr,
+                        offset,
                     } => {
                         let is_link = link_url.is_some();
                         let mut fmt = text_format_for_style(style, is_link, ctx);
@@ -2619,8 +2636,13 @@ fn render_inline_line_wrapped_bidi(
                         } else {
                             TextDir::Ltr
                         };
-                        let job = bidi::layout_ui_text(&text, fmt, shape_dir);
+                        let (job, mut map) = bidi::layout_ui_text_mapped(&text, fmt, shape_dir);
+                        for at in map.chars.iter_mut().flatten() {
+                            *at += offset as u32;
+                        }
+                        map.source = Arc::clone(&source);
                         let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        let galley = copy::copyable(ui, galley, Some(&map));
                         if let Some(url) = &link_url {
                             let resp = ui.add(
                                 egui::Label::new(egui::WidgetText::Galley(galley))
@@ -2932,14 +2954,15 @@ fn paint_tooltip_spans(ui: &mut egui::Ui, spans: &[StyledSpan], max_w: f32) {
     if spans.is_empty() {
         return;
     }
-    let job = ui.fonts_mut(|f| {
-        bidi::build_bidi_layout_job(f, spans, max_w, DirHint::Auto, TextDir::Ltr, None)
+    let (job, map) = ui.fonts_mut(|f| {
+        bidi::build_bidi_layout_job_mapped(f, spans, max_w, DirHint::Auto, TextDir::Ltr, None)
     });
     if job.text.is_empty() {
         return;
     }
     let halign = job.halign;
     let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let galley = copy::copyable(ui, galley, map.as_ref());
     if halign == Align::RIGHT {
         ui.with_layout(egui::Layout::top_down(Align::RIGHT), |ui| {
             ui.set_min_width(ui.available_width().min(max_w));

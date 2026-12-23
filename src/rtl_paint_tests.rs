@@ -509,25 +509,81 @@ fn arabic_indic_and_persian_digits_paint_left_to_right() {
     assert_eq!(painted_digits(&probe.ctx, "۱۴۰۳", None), "۳۰۴۱");
 }
 
-/// Drag across the preview label holding the only painted `needle`, press Copy, and return what
-/// lands on the clipboard.
-fn drag_copy_preview(probe: &Probe, markdown: &str, needle: &str) -> String {
-    let mut cache = PreviewCache::new();
-    cache.set_fonts(
-        probe.fonts.preview_family.clone(),
-        probe.fonts.preview_bold_family.clone(),
-        probe.fonts.preview_inline_code_scale,
-        probe.fonts.generation,
-    );
-    let mut frame = 0;
-    let mut run = |events: Vec<egui::Event>| {
-        frame += 1;
+/// One painted line of the preview: its visible glyphs from left to right.
+struct Line(Vec<(char, Rect)>);
+
+impl Line {
+    /// A point just inside the left edge of glyph `i`.
+    fn before(&self, i: usize) -> Pos2 {
+        Pos2::new(self.0[i].1.left() + 0.5, self.0[i].1.center().y)
+    }
+
+    /// A point just inside the right edge of glyph `i`.
+    fn after(&self, i: usize) -> Pos2 {
+        Pos2::new(self.0[i].1.right() - 0.5, self.0[i].1.center().y)
+    }
+
+    fn end(&self) -> Pos2 {
+        self.after(self.0.len() - 1)
+    }
+
+    /// The first and last glyph of each space-separated word, from left to right.
+    fn words(&self) -> Vec<(usize, usize)> {
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        for (i, &(c, _)) in self.0.iter().enumerate() {
+            if c == ' ' {
+                continue;
+            }
+            match words.last_mut() {
+                Some((_, last)) if *last + 1 == i => *last = i,
+                _ => words.push((i, i)),
+            }
+        }
+        words
+    }
+}
+
+/// A preview of one document that takes pointer events.
+struct Preview {
+    probe: Probe,
+    cache: PreviewCache,
+    markdown: String,
+    frame: u32,
+}
+
+impl Preview {
+    fn new(locale: &str, markdown: &str) -> Self {
+        // A fresh context per document: egui's clock must not run backwards.
+        let probe = Probe::new(locale);
+        let mut cache = PreviewCache::new();
+        cache.set_fonts(
+            probe.fonts.preview_family.clone(),
+            probe.fonts.preview_bold_family.clone(),
+            probe.fonts.preview_inline_code_scale,
+            probe.fonts.generation,
+        );
+        Self {
+            probe,
+            cache,
+            markdown: markdown.to_owned(),
+            frame: 0,
+        }
+    }
+
+    fn run(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.frame += 1;
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
-            time: Some(f64::from(frame) * 0.1),
+            time: Some(f64::from(self.frame) * 0.05),
             events,
             ..Default::default()
         };
+        let Self {
+            probe,
+            cache,
+            markdown,
+            ..
+        } = self;
         let mut output = probe.ctx.run_ui(input, |ui| {
             cache.render(
                 ui,
@@ -542,49 +598,268 @@ fn drag_copy_preview(probe: &Probe, markdown: &str, needle: &str) -> String {
         });
         output.textures_delta.clear();
         output
-    };
-    let mut painted = Vec::new();
-    for _ in 0..4 {
-        painted.clear();
-        for clipped in &run(Vec::new()).shapes {
-            collect_text(&clipped.shape, clipped.clip_rect, &mut painted);
+    }
+
+    fn lines(&mut self) -> Vec<Line> {
+        for _ in 0..3 {
+            self.run(Vec::new());
+        }
+        let mut glyphs: Vec<(char, Rect)> = Vec::new();
+        for clipped in self.run(Vec::new()).shapes {
+            if let Shape::Text(text) = clipped.shape {
+                for row in &text.galley.rows {
+                    let origin = text.pos.to_vec2() + row.pos.to_vec2();
+                    glyphs.extend(
+                        row.glyphs
+                            .iter()
+                            .filter(|g| g.advance_width > 0.0)
+                            .map(|g| (g.chr, g.logical_rect().translate(origin))),
+                    );
+                }
+            }
+        }
+        glyphs.sort_by(|a, b| a.1.center().y.total_cmp(&b.1.center().y));
+        let mut lines: Vec<Line> = Vec::new();
+        for glyph in glyphs {
+            match lines.last_mut() {
+                Some(line) if (line.0[0].1.center().y - glyph.1.center().y).abs() < 6.0 => {
+                    line.0.push(glyph);
+                }
+                _ => lines.push(Line(vec![glyph])),
+            }
+        }
+        for line in &mut lines {
+            line.0.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        }
+        lines
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
         }
     }
-    let rect = find(&painted, needle).rect;
-    let start = Pos2::new(rect.left() + 0.5, rect.center().y);
-    let end = Pos2::new(rect.right() + 20.0, rect.center().y);
-    let button = |pos, pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    run(vec![egui::Event::PointerMoved(start)]);
-    run(vec![button(start, true)]);
-    run(vec![egui::Event::PointerMoved(end)]);
-    run(vec![button(end, false)]);
-    run(vec![egui::Event::Copy])
-        .platform_output
-        .commands
-        .iter()
-        .find_map(|command| match command {
-            egui::OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
+
+    /// Press Copy and return the clipboard text.
+    fn copy(&mut self) -> String {
+        self.run(vec![egui::Event::Copy])
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Drag from `start` to `end`, then Copy. Also checks that the selection egui reports for the
+    /// preview's Copy menu is the same text.
+    fn drag_copy(&mut self, start: Pos2, end: Pos2) -> String {
+        let mut settled = None;
+        for events in [
+            vec![egui::Event::PointerMoved(start)],
+            vec![Self::button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![Self::button(end, false)],
+            Vec::new(),
+        ] {
+            for command in self.run(events).platform_output.commands {
+                if let egui::OutputCommand::TextSelectionSettled(text) = command {
+                    settled = Some(text);
+                }
+            }
+        }
+        let copied = self.copy();
+        assert_eq!(settled.as_deref(), Some(copied.as_str()), "Copy menu text");
+        copied
+    }
+}
+
+/// Select everything `markdown` shows, in both UI languages, and check the clipboard.
+fn assert_copies(markdown: &str, expected: &str) {
+    for locale in LOCALES {
+        let mut preview = Preview::new(locale, markdown);
+        let lines = preview.lines();
+        let (first, last) = (&lines[0], &lines[lines.len() - 1]);
+        assert_eq!(
+            preview.drag_copy(first.before(0), last.end()),
+            expected,
+            "copy of {markdown:?} in the {locale} UI"
+        );
+    }
+}
+
+#[test]
+fn right_to_left_text_copies_in_logical_order() {
+    for text in [
+        "مرحبا بالعالم",
+        "السعر ١٢٣ ريال",
+        "هذا (مهم) جدا، أليس كذلك؟",
+        "مَرْحَبًا بِكُمْ لا إله",
+        "שָׁלוֹם עוֹלָם",
+        "مرحبا Rust 2024 اليوم",
+    ] {
+        assert_copies(text, text);
+    }
+    assert_copies("شغّل `cargo test` الآن", "شغّل cargo test الآن");
+    assert_copies("سطر أول  \nسطر ثان", "سطر أول\nسطر ثان");
+}
+
+#[test]
+fn a_selection_across_blocks_keeps_their_order() {
+    assert_copies(
+        "Intro line\n\nمرحبا بالعالم\n\nالسعر ١٢٣ ريال",
+        "Intro line\n\nمرحبا بالعالم\n\nالسعر ١٢٣ ريال",
+    );
+}
+
+#[test]
+fn right_to_left_lines_with_links_copy_in_logical_order() {
+    assert_copies(
+        "هذا هنا [Rust](https://rust-lang.org) اليوم",
+        "هذا هنا Rust اليوم",
+    );
+    assert_copies(
+        "السعر ١٢٣ ريال، [التفاصيل هنا](https://example.com) الآن",
+        "السعر ١٢٣ ريال، التفاصيل هنا الآن",
+    );
+    // Wide enough to wrap into several rows of labels.
+    let words = "كلمة أخرى ثم رقم ١٢٣ ".repeat(8);
+    let words = words.trim();
+    assert_copies(
+        &format!("{words} [رابط](https://example.com)"),
+        &format!("{words} رابط"),
+    );
+}
+
+#[test]
+fn an_image_placeholder_stays_in_its_place_in_copied_right_to_left_text() {
+    assert_copies(
+        "نص قبل ![شعار](https://example.com/a.png) بعد الصورة",
+        "نص قبل شعار بعد الصورة",
+    );
+}
+
+#[test]
+fn numbers_in_english_lines_copy_in_logical_order() {
+    for text in ["Pages ١٢-١٥", "Phone ٠٥٠ ١٢٣ ٤٥٦٧"] {
+        assert_copies(text, text);
+    }
+}
+
+#[test]
+fn partial_selection_of_a_right_to_left_line_copies_what_is_highlighted() {
+    for locale in LOCALES {
+        // Painted left to right as the third, second and first word.
+        let mut preview = Preview::new(locale, "واحد اثنان ثلاثة");
+        let line = &preview.lines()[0];
+        let (left, right) = line.words()[1];
+        assert_eq!(
+            preview.drag_copy(line.before(left), line.after(right)),
+            "اثنان"
+        );
+
+        // The two rightmost letters are the first two of the word.
+        let mut preview = Preview::new(locale, "مرحبا");
+        let line = &preview.lines()[0];
+        assert_eq!(preview.drag_copy(line.before(3), line.end()), "مر");
+
+        // From the number to the right edge: the first word and the number, in that order.
+        let mut preview = Preview::new(locale, "السعر ١٢٣ ريال");
+        let line = &preview.lines()[0];
+        let (number, _) = line.words()[1];
+        assert_eq!(
+            preview.drag_copy(line.before(number), line.end()),
+            "السعر ١٢٣"
+        );
+    }
+}
+
+#[test]
+fn soft_wraps_add_no_line_break_to_copied_text() {
+    let arabic = "هذه جملة طويلة فيها رقم ١٢٣ وكلمات أخرى ".repeat(6);
+    assert_copies(arabic.trim(), arabic.trim());
+    let english = "Call ٠٥٠ ١٢٣ ٤٥٦٧ and then read pages ١٢-١٥ again ".repeat(6);
+    assert_copies(english.trim(), english.trim());
+    // One number too long for a line is split by the wrapper.
+    let number = "١٢٣٤٥٦٧٨٩".repeat(20);
+    assert_copies(&number, &number);
+}
+
+#[test]
+fn a_selection_across_a_soft_wrap_copies_without_a_line_break() {
+    for locale in LOCALES {
+        // English: from a word on the first row to a word on the second.
+        let text = "alpha ١٢٣ bravo ".repeat(12);
+        let mut preview = Preview::new(locale, text.trim());
+        let lines = preview.lines();
+        assert!(lines.len() > 1, "the paragraph wraps");
+        let (first, second) = (&lines[0], &lines[1]);
+        let from = first.words()[first.words().len() - 3].0;
+        let to = second.words()[1].1;
+        let copied = preview.drag_copy(first.before(from), second.after(to));
+        assert!(!copied.contains('\n'), "{copied:?}");
+        assert!(text.contains(&copied), "{copied:?}");
+        assert_eq!(copied.split_whitespace().count(), 5, "{copied:?}");
+
+        // Arabic: the highlight is the end of the first row's glyphs (its first words) and the
+        // start of the second row's (its last words), so the two parts are joined by a space.
+        let words: Vec<String> = (10..40).map(|i| format!("كلمة{i}")).collect();
+        let mut preview = Preview::new(locale, &words.join(" "));
+        let lines = preview.lines();
+        let (first, second) = (&lines[0], &lines[1]);
+        let on_first = first.words().len();
+        let on_second = second.words().len();
+        let from = first.words()[on_first - 2].0;
+        let to = second.words()[1].1;
+        let mut expected = words[..2].to_vec();
+        expected.extend_from_slice(&words[on_first + on_second - 2..on_first + on_second]);
+        assert_eq!(
+            preview.drag_copy(first.before(from), second.after(to)),
+            expected.join(" ")
+        );
+    }
+}
+
+#[test]
+fn double_click_still_selects_a_word_in_a_line_with_arabic_digits() {
+    let mut preview = Preview::new("en", "Price ١٢٣ USD");
+    let line = &preview.lines()[0];
+    let (start, _) = line.words()[2];
+    let pos = line.before(start + 1);
+    preview.run(vec![egui::Event::PointerMoved(pos)]);
+    for _ in 0..2 {
+        preview.run(vec![Preview::button(pos, true)]);
+        preview.run(vec![Preview::button(pos, false)]);
+    }
+    preview.run(Vec::new());
+    assert_eq!(preview.copy(), "USD");
 }
 
 #[test]
 fn arabic_indic_and_persian_digits_copy_in_logical_order() {
-    for (text, needle) in [("Total price: ١٢٣ USD", "USD"), ("Year ۱۴۰۳ done", "done")] {
-        // A fresh context per string: egui's clock must not run backwards between them.
-        let probe = Probe::new("en");
-        let job = bidi::layout_ui_text(text, TextFormat::default(), TextDir::Ltr);
-        assert_eq!(job.text, text, "job.text of {text:?}");
-        assert_eq!(
-            drag_copy_preview(&probe, text, needle),
-            text,
-            "copy of {text:?}"
-        );
+    for text in ["Total price: ١٢٣ USD", "Year ۱۴۰۳ done"] {
+        assert_copies(text, text);
     }
+}
+
+#[test]
+fn arabic_percent_sign_leaves_the_english_after_it_readable() {
+    let text = "The discount is ٥٠٪ for all customers today";
+    for locale in LOCALES {
+        let mut preview = Preview::new(locale, text);
+        let painted: String = preview.lines()[0].0.iter().map(|g| g.0).collect();
+        assert_eq!(painted, text);
+    }
+    assert_copies(text, text);
+    // The Arabic decimal and thousands separators, too.
+    let separated = "Total ١٬٢٣٤٫٥ or so";
+    let mut preview = Preview::new("en", separated);
+    let painted: String = preview.lines()[0].0.iter().map(|g| g.0).collect();
+    assert_eq!(painted, separated);
+    assert_copies(separated, separated);
 }
