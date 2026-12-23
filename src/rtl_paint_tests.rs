@@ -548,6 +548,8 @@ struct Preview {
     probe: Probe,
     cache: PreviewCache,
     markdown: String,
+    /// Tells the cache that `markdown` changed.
+    version: u64,
     frame: u32,
 }
 
@@ -566,6 +568,7 @@ impl Preview {
             probe,
             cache,
             markdown: markdown.to_owned(),
+            version: 1,
             frame: 0,
         }
     }
@@ -582,13 +585,14 @@ impl Preview {
             probe,
             cache,
             markdown,
+            version,
             ..
         } = self;
         let mut output = probe.ctx.run_ui(input, |ui| {
             cache.render(
                 ui,
                 markdown,
-                1,
+                *version,
                 None,
                 None,
                 &probe.palette,
@@ -656,20 +660,16 @@ impl Preview {
             .unwrap_or_default()
     }
 
-    /// Drag from `start` to `end`, then Copy. Also checks that the selection egui reports for the
-    /// preview's Copy menu is the same text.
-    fn drag_copy(&mut self, start: Pos2, end: Pos2) -> String {
+    /// Run `frames`, then Copy. Also checks that the selection egui reports for the preview's
+    /// Copy menu is the same text.
+    fn gesture_copy(&mut self, frames: Vec<Vec<egui::Event>>) -> String {
         let mut settled = None;
-        for events in [
-            vec![egui::Event::PointerMoved(start)],
-            vec![Self::button(start, true)],
-            vec![egui::Event::PointerMoved(end)],
-            vec![Self::button(end, false)],
-            Vec::new(),
-        ] {
+        for events in frames.into_iter().chain([Vec::new(), Vec::new()]) {
             for command in self.run(events).platform_output.commands {
-                if let egui::OutputCommand::TextSelectionSettled(text) = command {
-                    settled = Some(text);
+                match command {
+                    egui::OutputCommand::TextSelectionSettled(text) => settled = Some(text),
+                    egui::OutputCommand::CopyText(text) => panic!("unasked copy of {text:?}"),
+                    _ => {}
                 }
             }
         }
@@ -677,9 +677,32 @@ impl Preview {
         assert_eq!(settled.as_deref(), Some(copied.as_str()), "Copy menu text");
         copied
     }
+
+    fn drag_copy(&mut self, start: Pos2, end: Pos2) -> String {
+        self.gesture_copy(vec![
+            vec![egui::Event::PointerMoved(start)],
+            vec![Self::button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![Self::button(end, false)],
+        ])
+    }
+
+    /// Click `count` times at `start`, holding the last press to drag to `end`.
+    fn multi_click_copy(&mut self, count: usize, start: Pos2, end: Pos2) -> String {
+        let mut frames = vec![vec![egui::Event::PointerMoved(start)]];
+        for _ in 1..count {
+            frames.push(vec![Self::button(start, true)]);
+            frames.push(vec![Self::button(start, false)]);
+        }
+        frames.push(vec![Self::button(start, true)]);
+        if end != start {
+            frames.push(vec![egui::Event::PointerMoved(end)]);
+        }
+        frames.push(vec![Self::button(end, false)]);
+        self.gesture_copy(frames)
+    }
 }
 
-/// Select everything `markdown` shows, in both UI languages, and check the clipboard.
 fn assert_copies(markdown: &str, expected: &str) {
     for locale in LOCALES {
         let mut preview = Preview::new(locale, markdown);
@@ -862,4 +885,135 @@ fn arabic_percent_sign_leaves_the_english_after_it_readable() {
     let painted: String = preview.lines()[0].0.iter().map(|g| g.0).collect();
     assert_eq!(painted, separated);
     assert_copies(separated, separated);
+}
+
+#[test]
+fn repeated_emoji_clusters_copy_every_word() {
+    for text in [
+        "Hello ❤️ ❤️ مرحبا and goodbye",
+        "مرحبا ❤️ ❤️ بالعالم",
+        "שלום❤️ ❤️",
+    ] {
+        assert_copies(text, text);
+    }
+}
+
+/// A point in the middle of the word `index`, counted from the left. Just left of it: from the
+/// right half of a one-letter word, egui selects on into the next word, in any language.
+fn word_center(line: &Line, index: usize) -> Pos2 {
+    let (first, last) = line.words()[index];
+    let word = line.0[first].1.union(line.0[last].1);
+    word.center() - Vec2::new(1.0, 0.0)
+}
+
+/// Double-click the word `index` of the first line.
+fn double_click_word(locale: &str, text: &str, index: usize) -> String {
+    let mut preview = Preview::new(locale, text);
+    let lines = preview.lines();
+    let at = word_center(&lines[0], index);
+    preview.multi_click_copy(2, at, at)
+}
+
+#[test]
+fn double_click_copies_exactly_the_clicked_word() {
+    for (text, words) in [
+        (
+            "alpha مرحبا beta gamma delta",
+            &["alpha", "مرحبا", "beta", "gamma", "delta"][..],
+        ),
+        (
+            "alpha ١ beta gamma delta",
+            &["alpha", "١", "beta", "gamma", "delta"],
+        ),
+        // Left to right, the digit comes before the Arabic word it follows.
+        (
+            "alpha مرحبا ١ beta gamma delta",
+            &["alpha", "١", "مرحبا", "beta", "gamma", "delta"],
+        ),
+    ] {
+        for locale in LOCALES {
+            for (index, &word) in words.iter().enumerate() {
+                if word == "١" {
+                    continue;
+                }
+                assert_eq!(
+                    double_click_word(locale, text, index),
+                    word,
+                    "word {index} of {text:?} in the {locale} UI"
+                );
+            }
+        }
+    }
+}
+
+/// egui extends a double click on a one-letter word to a neighbouring word, in any language.
+#[test]
+fn double_click_on_a_lone_digit_selects_what_it_does_in_english() {
+    for locale in LOCALES {
+        let arabic = double_click_word(locale, "alpha ١ beta gamma delta", 1);
+        let english = double_click_word(locale, "alpha 1 beta gamma delta", 1);
+        assert_eq!(arabic, english.replace('1', "١"), "{locale} UI");
+    }
+}
+
+#[test]
+fn triple_click_copies_the_whole_mixed_line() {
+    let text = "alpha مرحبا beta gamma delta ١٢٣ epsilon שָׁלוֹם ❤️ ❤️ eta zeta";
+    for locale in LOCALES {
+        for index in [0, 2, 6] {
+            let mut preview = Preview::new(locale, text);
+            let lines = preview.lines();
+            let at = word_center(&lines[0], index);
+            assert_eq!(preview.multi_click_copy(3, at, at), text, "{locale} UI");
+        }
+    }
+}
+
+#[test]
+fn double_click_drag_copies_whole_words() {
+    let text = "alpha مرحبا beta gamma delta";
+    for locale in LOCALES {
+        for (from, to, expected) in [
+            (2, 4, "beta gamma delta"),
+            (4, 2, "beta gamma delta"),
+            (0, 2, "alpha مرحبا beta"),
+            (1, 3, "مرحبا beta gamma"),
+        ] {
+            let mut preview = Preview::new(locale, text);
+            let lines = preview.lines();
+            let (start, end) = (word_center(&lines[0], from), word_center(&lines[0], to));
+            assert_eq!(
+                preview.multi_click_copy(2, start, end),
+                expected,
+                "words {from} to {to} in the {locale} UI"
+            );
+        }
+    }
+}
+
+#[test]
+fn dragging_over_random_paragraphs_copies_the_source() {
+    use crate::preview::copy::tests::{Rng, random_text};
+
+    let mut rng = Rng(0x0DD_BA11);
+    for locale in LOCALES {
+        let mut preview = Preview::new(locale, "");
+        for round in 0..30 {
+            let words = 2 + rng.below(40);
+            preview.markdown = random_text(&mut rng, words);
+            preview.version += 1;
+            // A click elsewhere drops the last round's selection, and the pause keeps the next
+            // press from counting as a double click.
+            let outside = Pos2::new(SCREEN.x - 2.0, SCREEN.y - 2.0);
+            preview.run(vec![egui::Event::PointerMoved(outside)]);
+            preview.run(vec![Preview::button(outside, true)]);
+            preview.run(vec![Preview::button(outside, false)]);
+            preview.frame += 20;
+            let lines = preview.lines();
+            // Ending below the text also takes zero-width glyphs at the end of the last row.
+            let below = Pos2::new(lines[lines.len() - 1].end().x, SCREEN.y - 2.0);
+            let copied = preview.drag_copy(lines[0].before(0), below);
+            assert_eq!(copied, preview.markdown, "round {round} in the {locale} UI");
+        }
+    }
 }

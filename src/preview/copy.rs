@@ -1,18 +1,26 @@
-//! Copying right-to-left text from the preview.
+//! Selecting and copying right-to-left text in the preview.
 //!
-//! egui copies a selection by slicing `galley.text()` with the selected cursor positions, one per
-//! glyph. For a BiDi galley that text is in visual order, has a line break at every soft wrap, and
-//! does not have one character per glyph. So on the passes in which egui reads label text, each
-//! label gets a text of private markers instead, one per cursor position, and the copied markers
-//! are then replaced with the logical text they stand for. Painting only reads the glyphs, so
-//! nothing on screen changes.
+//! egui assumes that a galley has one cursor position per `char` of its text: it finds the bounds
+//! of a word or line in the text, and copies a selection by slicing it. A BiDi galley breaks that.
+//! epaint adds extra positions to right-to-left runs, shows their glyphs in the reverse order of
+//! the text, and the text itself is in visual order with a line break at every soft wrap.
+//!
+//! So while a label can be selected, its galley is rebuilt with exactly one position per char and
+//! a text in the order the glyphs are shown. On a pass with a Copy event, that text is then
+//! replaced with private markers, one per position, and the copied markers are turned into the
+//! logical text they stand for. Painting only reads the meshes, so nothing on screen changes.
+//!
+//! egui also reports a settled selection (for the preview's Copy menu) on the pass of the release
+//! that ends it. egui still looks for word bounds in the label text on that pass, so it cannot hold
+//! markers: that report is dropped, and made again on the next quiet pass by adding a Copy event.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use egui::epaint::text::{ByteRangeExt, Glyph};
-use egui::{Event, Galley, OutputCommand, Plugin, PointerButton, Ui};
+use egui::epaint::text::{ByteRangeExt, Glyph, PlacedRow};
+use egui::text::{ByteIndex, LayoutJob, LayoutSection};
+use egui::{Context, Event, Galley, OutputCommand, Plugin, PointerButton, RawInput, Ui};
 
 use crate::bidi::{self, SourceMap};
 
@@ -20,10 +28,21 @@ use crate::bidi::{self, SourceMap};
 const FIRST_MARKER: u32 = 0x40000;
 const MARKER_COUNT: u32 = 0xA0000;
 
+/// A galley rebuilt with one cursor position per char.
+#[derive(Clone)]
+struct Aligned {
+    galley: Arc<Galley>,
+    /// For each position, the chars of the original job text it stands for.
+    chars: Arc<[Range<usize>]>,
+}
+
+/// Aligned galleys by the address of the original, which is kept so the address stays its own.
+type AlignedGalleys = HashMap<usize, (Arc<Galley>, Aligned)>;
+
 /// One cursor position of a registered galley.
 struct Unit {
     group: usize,
-    /// Its source offsets, as a range of `BidiCopy::offsets`. Empty for a filler glyph.
+    /// Its source offsets, as a range of `BidiCopy::offsets`. Empty for a soft wrap.
     offsets: Range<usize>,
 }
 
@@ -46,9 +65,18 @@ struct Run {
 
 #[derive(Default)]
 struct BidiCopy {
-    /// Whether egui reads label text in this pass.
+    /// Whether egui can work with cursor positions in this pass.
+    selecting: bool,
+    /// Those of this pass and of the pass before.
+    aligned: AlignedGalleys,
+    previous: AlignedGalleys,
+    /// Whether egui copies label text in this pass.
     capturing: bool,
-    released_last_pass: bool,
+    /// Whether a settled selection still has to be reported.
+    report_pending: bool,
+    /// Whether the Copy event of this pass was added to make that report.
+    reporting: bool,
+    pointer_down: bool,
     groups: Vec<Group>,
     group_ids: HashMap<usize, usize>,
     units: Vec<Unit>,
@@ -60,53 +88,98 @@ impl Plugin for BidiCopy {
         "MyMdBidiCopy"
     }
 
+    fn input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
+        // A new press starts another selection, which is reported by itself. A report still due
+        // could find that selection empty, and egui then copies a whole label.
+        if input.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                }
+            )
+        }) {
+            self.report_pending = false;
+        }
+        // A pointer or key in action may be changing the selection: wait until it is done.
+        let busy = self.pointer_down
+            || input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::PointerButton { .. } | Event::Key { .. } | Event::Copy | Event::Cut
+                )
+            });
+        self.reporting = self.report_pending && !busy;
+        if self.reporting {
+            self.report_pending = false;
+            input.events.push(Event::Copy);
+        }
+    }
+
     fn on_begin_pass(&mut self, ui: &mut Ui) {
         self.groups.clear();
         self.group_ids.clear();
         self.units.clear();
         self.offsets.clear();
 
-        let has_selection = ui
-            .ctx()
-            .plugin_opt::<egui::text_selection::LabelSelectionState>()
-            .is_some_and(|state| state.lock().has_selection());
-        let (copy, down, released, multi_click, key) = ui.input(|i| {
-            let pressed = |e: &Event| matches!(e, Event::Key { pressed: true, .. });
+        let (copy, down, pressed, released) = ui.input(|i| {
             (
                 i.events
                     .iter()
                     .any(|e| matches!(e, Event::Copy | Event::Cut)),
                 i.pointer.any_down(),
+                i.pointer.any_pressed(),
                 i.pointer.any_released(),
-                i.pointer.button_double_clicked(PointerButton::Primary)
-                    || i.pointer.button_triple_clicked(PointerButton::Primary),
-                i.events.iter().any(pressed),
             )
         });
-        // egui also reports a settled selection (for the preview's Copy menu) on the pass of the
-        // release or the one after it. A double or triple click, and a key that moves by words,
-        // look for word boundaries in the label text, so those passes must see the real text.
-        let settling = !down && !multi_click && !key && (released || self.released_last_pass);
-        self.capturing = copy || (settling && has_selection);
-        self.released_last_pass = released || key;
+        self.capturing = copy;
+        self.pointer_down = down;
+        self.selecting = copy || down || pressed || released || has_label_selection(ui.ctx());
+        if self.selecting {
+            std::mem::swap(&mut self.aligned, &mut self.previous);
+            self.aligned.clear();
+        }
     }
 
     // Runs after egui's `LabelSelectionState`, which was added first and emits the copied text.
     fn on_end_pass(&mut self, ui: &mut Ui) {
-        if self.units.is_empty() {
-            return;
-        }
+        // Without a copy in this pass, label text was read as it is shown.
+        let report_again =
+            !self.capturing && !self.aligned.is_empty() && has_label_selection(ui.ctx());
+        let mut dropped = false;
         ui.ctx().output_mut(|output| {
-            for command in &mut output.commands {
-                if let OutputCommand::CopyText(text) | OutputCommand::TextSelectionSettled(text) =
-                    command
-                    && let Some(logical) = self.resolve(text)
-                {
-                    *text = logical;
+            output.commands.retain_mut(|command| match command {
+                OutputCommand::TextSelectionSettled(_) if report_again => {
+                    dropped = true;
+                    false
                 }
-            }
+                OutputCommand::CopyText(text) if self.reporting => {
+                    // The added Copy event must not reach the clipboard.
+                    let report = self.resolve(text).map(OutputCommand::TextSelectionSettled);
+                    report.map(|report| *command = report).is_some()
+                }
+                OutputCommand::CopyText(text) | OutputCommand::TextSelectionSettled(text) => {
+                    if let Some(logical) = self.resolve(text) {
+                        *text = logical;
+                    }
+                    true
+                }
+                _ => true,
+            });
         });
+        if dropped {
+            self.report_pending = true;
+            ui.ctx().request_repaint();
+        }
+        self.reporting = false;
     }
+}
+
+fn has_label_selection(ctx: &Context) -> bool {
+    ctx.plugin_opt::<egui::text_selection::LabelSelectionState>()
+        .is_some_and(|state| state.lock().has_selection())
 }
 
 impl BidiCopy {
@@ -115,8 +188,22 @@ impl BidiCopy {
         self.units.get(index as usize)
     }
 
-    fn register(&mut self, galley: &Galley, map: &SourceMap) -> Option<String> {
-        let positions = chars_per_position(galley);
+    /// [`align`], remembered from the pass before.
+    fn aligned(&mut self, ui: &Ui, galley: &Arc<Galley>) -> Option<Aligned> {
+        let key = Arc::as_ptr(galley) as usize;
+        if let Some((_, aligned)) = self.aligned.get(&key) {
+            return Some(aligned.clone());
+        }
+        let entry = match self.previous.remove(&key) {
+            Some(entry) => entry,
+            None => (Arc::clone(galley), align(ui, galley)?),
+        };
+        Some(self.aligned.entry(key).or_insert(entry).1.clone())
+    }
+
+    /// The markers for the positions of `aligned`.
+    fn register(&mut self, aligned: &Aligned, map: &SourceMap) -> Option<String> {
+        let positions = &aligned.chars;
         if self.units.len() + positions.len() > MARKER_COUNT as usize {
             return None;
         }
@@ -134,11 +221,11 @@ impl BidiCopy {
             .extend(map.chars.iter().flatten().copied());
 
         let mut markers = String::with_capacity(positions.len() * 4);
-        for chars in positions {
+        for chars in positions.iter() {
             let start = self.offsets.len();
             self.offsets.extend(
                 map.chars
-                    .get(chars)
+                    .get(chars.clone())
                     .into_iter()
                     .flatten()
                     .filter_map(|&offset| offset),
@@ -257,126 +344,272 @@ impl Group {
     }
 }
 
-/// For each cursor position of `galley` (one per glyph and one per line break), the range of
-/// `char`s of the job's text that it stands for.
-fn chars_per_position(galley: &Galley) -> Vec<Range<usize>> {
-    // `None` is a line break.
-    let mut glyphs: Vec<Option<&Glyph>> = Vec::new();
-    for row in &galley.rows {
-        glyphs.extend(row.glyphs.iter().map(Some));
-        if row.ends_with_newline {
-            glyphs.push(None);
-        }
+/// `galley` rebuilt with one cursor position per char of its job's text, which becomes the
+/// shown characters in the order they are shown. `None` if its glyphs cannot be told apart by
+/// section, in which case egui is left with the galley as it is.
+///
+/// Which glyphs belong to which chars comes from the sections and their glyph counts, never from
+/// the glyphs' `chr`: several glyphs of one cluster report the same one.
+fn align(ui: &Ui, galley: &Arc<Galley>) -> Option<Aligned> {
+    let job = &galley.job;
+    let text_of = |section: &LayoutSection| job.text.get(section.byte_range.as_usize());
+    let length = job.text.chars().count();
+    let positions: usize = galley
+        .rows
+        .iter()
+        .map(|row| row.glyphs.len() + usize::from(row.ends_with_newline))
+        .sum();
+    let reordered = job
+        .sections
+        .iter()
+        .any(|section| text_of(section).is_some_and(is_reordered));
+    if positions == length && !reordered {
+        return Some(Aligned {
+            galley: Arc::clone(galley),
+            chars: (0..length).map(|i| i..i + 1).collect(),
+        });
     }
 
-    let mut positions = vec![0..0; glyphs.len()];
-    let mut next = 0;
+    let probed = probe(ui, job)?;
+    let mut counts = probed.rows.iter().map(|row| &row.glyphs[..]);
+    let mut aligned = Galley::clone(galley);
+    let mut text = String::with_capacity(job.text.len());
+    let mut chars = Vec::with_capacity(length);
+    // The row being rebuilt, its new glyphs, and how many of its old ones are used.
+    let (mut row, mut glyphs, mut used) = (0, Vec::new(), 0);
     let mut first_char = 0;
-    for section in &galley.job.sections {
-        let range = section.byte_range.as_usize();
-        let Some(text) = galley.job.text.get(range) else {
-            break;
-        };
-        let chars: Vec<char> = text.chars().collect();
-        let (rest, out) = (&glyphs[next..], &mut positions[next..]);
+    for section in &job.sections {
+        let section_text = text_of(section)?;
+        let section_chars: Vec<char> = section_text.chars().collect();
+        let old = galley.rows.get(row)?;
+        if section_text == "\n" {
+            if !old.ends_with_newline || used != old.glyphs.len() {
+                return None;
+            }
+            set_glyphs(aligned.rows.get_mut(row)?, std::mem::take(&mut glyphs));
+            (row, used) = (row + 1, 0);
+            text.push('\n');
+            chars.push(first_char..first_char + 1);
+        } else {
+            let count = counts.next()?.len();
+            let run = old.glyphs.get(used..used + count)?;
+            used += count;
+            let start = glyphs.len();
+            if is_reordered(section_text) {
+                let clusters = clusters(&section_chars);
+                let each: Vec<usize> = clusters
+                    .iter()
+                    .map(|_| counts.next().map(|run| shaped(run).len()))
+                    .collect::<Option<_>>()?;
+                let shaped = shaped(run);
+                // The glyphs show the clusters in reverse.
+                let order = clusters.iter().rev().flat_map(|cluster| cluster.clone());
+                if each.iter().sum::<usize>() == shaped.len() {
+                    let mut rest = shaped;
+                    for (cluster, &count) in clusters.iter().zip(&each).rev() {
+                        let (own, after) = rest.split_at_checked(count)?;
+                        rest = after;
+                        let first = glyphs.len();
+                        glyphs.extend(fitted(own, cluster.len())?);
+                        place_cursors(&mut glyphs[first..], &section_chars[cluster.clone()]);
+                    }
+                } else {
+                    // The font merged or split glyphs across letters: the letters share the
+                    // width of the whole section.
+                    let shown: Vec<char> = order.clone().map(|i| section_chars[i]).collect();
+                    glyphs.extend(fitted(shaped, shown.len())?);
+                    place_cursors(&mut glyphs[start..], &shown);
+                }
+                for i in order {
+                    text.push(section_chars[i]);
+                    chars.push(first_char + i..first_char + i + 1);
+                }
+            } else {
+                if run.len() < section_chars.len() {
+                    return None;
+                }
+                glyphs.extend(fitted(run, section_chars.len())?);
+                for cluster in clusters(&section_chars) {
+                    if cluster.len() > 1 {
+                        place_cursors(
+                            &mut glyphs[start..][cluster.clone()],
+                            &section_chars[cluster],
+                        );
+                    }
+                }
+                for (i, &c) in section_chars.iter().enumerate() {
+                    text.push(c);
+                    chars.push(first_char + i..first_char + i + 1);
+                }
+            }
+        }
+        first_char += section_chars.len();
+    }
+    if row + 1 != galley.rows.len() || used != galley.rows.get(row)?.glyphs.len() {
+        return None;
+    }
+    set_glyphs(aligned.rows.get_mut(row)?, glyphs);
+    Arc::make_mut(&mut aligned.job).text = text;
+    Some(Aligned {
+        galley: Arc::new(aligned),
+        chars: chars.into(),
+    })
+}
+
+/// Whether the glyphs of a section of this text are in another order than its chars.
+fn is_reordered(text: &str) -> bool {
+    text.chars().nth(1).is_some() && bidi::shapes_rtl(text)
+}
+
+/// Each letter with its marks, variation selectors and joiners, as ranges of `chars`. Lam and
+/// alef stay together, being one glyph in most fonts.
+fn clusters(chars: &[char]) -> Vec<Range<usize>> {
+    let mut clusters: Vec<Range<usize>> = Vec::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let attached = is_attached(c);
+        let alef = matches!(c, '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0627}');
+        match clusters.last_mut() {
+            Some(cluster)
+                if attached
+                    || (alef
+                        && chars[cluster.start] == '\u{0644}'
+                        && chars[cluster.start + 1..i]
+                            .iter()
+                            .all(|&m| bidi::is_combining_mark(m))) =>
+            {
+                cluster.end = i + 1;
+            }
+            _ => clusters.push(i..i + 1),
+        }
+    }
+    clusters
+}
+
+/// Whether the pointer has no business between `c` and the char before it.
+fn is_attached(c: char) -> bool {
+    bidi::is_combining_mark(c)
+        || matches!(
+            c,
+            '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}'
+        )
+}
+
+/// Lays out on a row of its own every section of `job` that is not a line break, followed by each
+/// of its clusters if it is reordered. Sections are shaped on their own, so the rows count their
+/// glyphs.
+fn probe(ui: &Ui, job: &LayoutJob) -> Option<Arc<Galley>> {
+    let mut probe = LayoutJob::default();
+    probe.wrap.max_width = f32::INFINITY;
+    let mut rows = 0;
+    for section in &job.sections {
+        let text = job.text.get(section.byte_range.as_usize())?;
         if text == "\n" {
-            if let (Some(None), Some(position)) = (rest.first(), out.first_mut()) {
-                *position = first_char..first_char + 1;
-                next += 1;
+            continue;
+        }
+        if text.contains('\n') {
+            return None;
+        }
+        let mut row = |text: &str| {
+            for piece in [text, "\n"] {
+                let start = ByteIndex(probe.text.len());
+                probe.text.push_str(piece);
+                probe.sections.push(LayoutSection {
+                    leading_space: section.leading_space,
+                    byte_range: start..ByteIndex(probe.text.len()),
+                    format: section.format.clone(),
+                });
             }
-        } else if bidi::shapes_rtl(text) {
-            next += claim_rtl(rest, &chars, first_char, out);
-        } else {
-            next += claim_ltr(rest, &chars, first_char, out);
-        }
-        first_char += chars.len();
-    }
-    positions
-}
-
-/// Match the leading glyphs of `glyphs` to the `chars` of a section shaped left to right, whose
-/// first char is number `base` of the job. Returns how many glyphs the section has.
-fn claim_ltr(
-    glyphs: &[Option<&Glyph>],
-    chars: &[char],
-    base: usize,
-    positions: &mut [Range<usize>],
-) -> usize {
-    let mut claimed = 0;
-    let mut used = 0;
-    let mut last: Option<usize> = None;
-    while claimed < chars.len()
-        && let Some(Some(glyph)) = glyphs.get(used)
-    {
-        if let Some(skipped) = chars[claimed..].iter().position(|&c| c == glyph.chr) {
-            let at = claimed + skipped;
-            // A char the shaper gave no glyph goes with the glyph before it.
-            if let Some(last) = last {
-                positions[last].end = base + at;
+            rows += 1;
+        };
+        row(text);
+        if is_reordered(text) {
+            let chars: Vec<char> = text.chars().collect();
+            for cluster in clusters(&chars) {
+                row(&chars[cluster].iter().collect::<String>());
             }
-            let start = if last.is_none() { 0 } else { at };
-            positions[used] = base + start..base + at + 1;
-            claimed = at + 1;
-            last = Some(used);
-        } else if claimed == 0 || glyph.chr != chars[claimed - 1] {
-            break;
         }
-        used += 1;
     }
-    if let Some(last) = last {
-        positions[last].end = base + chars.len();
-    }
-    used
+    let probed = ui.fonts_mut(|f| f.layout_job(probe));
+    (probed.rows.len() >= rows).then_some(probed)
 }
 
-/// [`claim_ltr`] for a section shaped right to left. Its glyphs come in visual order, the reverse
-/// of `chars`, followed by the zero-width fillers epaint adds.
-fn claim_rtl(
-    glyphs: &[Option<&Glyph>],
-    chars: &[char],
-    base: usize,
-    positions: &mut [Range<usize>],
-) -> usize {
-    // `chars[..unclaimed]` have no glyph yet.
-    let mut unclaimed = chars.len();
-    let mut used = 0;
-    let mut last = None;
-    let mut after_mark = false;
-    while let Some(Some(glyph)) = glyphs.get(used) {
-        if after_mark && chars.get(unclaimed) == Some(&glyph.chr) {
-            // The base letter of the mark before it.
-            positions[used] = positions[used - 1].clone();
-        } else if let Some(at) = chars[..unclaimed].iter().rposition(|&c| c == glyph.chr) {
-            positions[used] = base + at..base + unclaimed;
-            unclaimed = at;
-            last = Some(used);
+/// The glyphs of a right-to-left run without the zero-width fillers epaint puts after them.
+fn shaped(run: &[Glyph]) -> &[Glyph] {
+    let fillers = run
+        .iter()
+        .rev()
+        .take_while(|g| g.advance_width <= 0.0 && g.uv_rect.is_nothing())
+        .count()
+        .min(run.len().saturating_sub(1));
+    &run[..run.len() - fillers]
+}
+
+/// Places the cursor positions of glyphs that show `chars` together, such as a letter with its
+/// marks or the two letters of a ligature. The letters share the width evenly. The positions of
+/// marks are put at the middle of their letter, which egui's hit testing steps over, so that the
+/// pointer cannot part the two. Only the cursor moves; the glyphs are already in the mesh.
+fn place_cursors(glyphs: &mut [Glyph], chars: &[char]) {
+    let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+    for glyph in glyphs.iter() {
+        left = left.min(glyph.pos.x);
+        right = right.max(glyph.max_x());
+    }
+    let letters = chars.iter().skip(1).filter(|&&c| !is_attached(c)).count() + 1;
+    let share = (right - left) / letters as f32;
+    let mut x = left - share;
+    for (i, (glyph, &c)) in glyphs.iter_mut().zip(chars).enumerate() {
+        if i == 0 || !is_attached(c) {
+            x += share;
+            glyph.pos.x = x;
+            glyph.advance_width = share;
         } else {
-            break;
+            glyph.pos.x = x + share / 2.0;
+            glyph.advance_width = 0.0;
         }
-        after_mark = glyph.advance_width <= 0.0;
-        used += 1;
     }
-    if unclaimed > 0
-        && let Some(last) = last
-    {
-        positions[last].start = base;
-    }
-
-    let mut fillers = 1;
-    while fillers < chars.len()
-        && let Some(Some(glyph)) = glyphs.get(used)
-        && glyph.advance_width <= 0.0
-        && glyph.uv_rect.is_nothing()
-    {
-        fillers += 1;
-        used += 1;
-    }
-    used
 }
 
-/// `galley`, ready for a selectable label. On the passes in which egui copies label text its text
-/// is replaced by markers, which are turned into the logical text of `map` after the pass.
-/// `map` is `None` for text that was never reordered.
+/// `glyphs` cut or extended to `len`. Surplus zero-width glyphs go first.
+fn fitted(glyphs: &[Glyph], len: usize) -> Option<Vec<Glyph>> {
+    let mut glyphs = glyphs.to_vec();
+    while glyphs.len() > len {
+        match glyphs.iter().rposition(|g| g.advance_width <= 0.0) {
+            Some(i) => {
+                glyphs.remove(i);
+            }
+            None => glyphs.truncate(len),
+        }
+    }
+    while glyphs.len() < len {
+        glyphs.push(cursor_after(glyphs.last()?));
+    }
+    Some(glyphs)
+}
+
+/// A zero-width glyph that only holds a cursor position at the right edge of `glyph`.
+fn cursor_after(glyph: &Glyph) -> Glyph {
+    let mut after = *glyph;
+    after.pos.x = glyph.max_x();
+    after.advance_width = 0.0;
+    after.uv_rect = Default::default();
+    after
+}
+
+fn set_glyphs(placed: &mut PlacedRow, mut glyphs: Vec<Glyph>) {
+    let row = Arc::make_mut(&mut placed.row);
+    // egui recolors selected text by vertex ranges; a glyph without vertices starts where the
+    // next one does.
+    let mut next = row.visuals.glyph_vertex_range.end as u32;
+    for glyph in glyphs.iter_mut().rev() {
+        if glyph.uv_rect.is_nothing() {
+            glyph.first_vertex = next;
+        }
+        next = glyph.first_vertex;
+    }
+    row.glyphs = glyphs;
+}
+
+/// `galley`, ready for a selectable label. `map` is `None` for text that was never reordered.
 pub(crate) fn copyable(ui: &Ui, galley: Arc<Galley>, map: Option<&SourceMap>) -> Arc<Galley> {
     let Some(map) = map else {
         return galley;
@@ -387,36 +620,178 @@ pub(crate) fn copyable(ui: &Ui, galley: Arc<Galley>, map: Option<&SourceMap>) ->
         return galley;
     };
     let mut plugin = plugin.lock();
-    if !plugin.capturing {
+    if !plugin.selecting {
         return galley;
     }
-    let Some(markers) = plugin.register(&galley, map) else {
+    let Some(aligned) = plugin.aligned(ui, &galley) else {
         return galley;
     };
-    let mut marked = Arc::unwrap_or_clone(galley);
+    if !plugin.capturing {
+        return aligned.galley;
+    }
+    let Some(markers) = plugin.register(&aligned, map) else {
+        return aligned.galley;
+    };
+    let mut marked = Galley::clone(&aligned.galley);
     Arc::make_mut(&mut marked.job).text = markers;
     Arc::new(marked)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::bidi::TextDir;
+    use crate::bidi::{DirHint, StyledSpan, TextDir};
     use crate::fonts::FontManager;
-    use egui::{Color32, Context, FontId, TextFormat};
+    use egui::{Color32, FontId, TextFormat};
+
+    /// A small seeded generator (xorshift64*).
+    pub(crate) struct Rng(pub(crate) u64);
+
+    impl Rng {
+        pub(crate) fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        }
+
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+    }
+
+    const LETTERS: [&[&str]; 3] = [
+        &[
+            "alpha",
+            "beta",
+            "Rust",
+            "naïve",
+            "cafe\u{301}",
+            "office",
+            "x",
+        ],
+        &[
+            "مرحبا",
+            "بالعالم",
+            "مَرْحَبًا",
+            "لا",
+            "للآن",
+            "إله",
+            "الله",
+            "كتاب\u{200C}ها",
+            "سلامٌ",
+            "شَدَّة",
+            "و",
+        ],
+        &["שלום", "שָׁלוֹם", "עוֹלָם", "אבג", "ו"],
+    ];
+    const OTHERS: [&str; 17] = [
+        "123",
+        "2024",
+        "١٢٣",
+        "۴۵۶",
+        "٥٠٪",
+        "1,234.5",
+        "١٬٢٣٤٫٥",
+        "❤️",
+        "❤️❤️",
+        "⚠️",
+        "👨\u{200D}👩\u{200D}👧",
+        "👍🏽",
+        "🇸🇦",
+        "1️⃣",
+        "✌🏿",
+        "🏳️\u{200D}🌈",
+        "e\u{301}\u{301}",
+    ];
+    const ENDINGS: [&str; 9] = ["", "", "", ".", ",", "!", "؟", "،", ":"];
+
+    /// One paragraph of `words` words that mix scripts, marks, emoji clusters and repetitions.
+    pub(crate) fn random_text(rng: &mut Rng, words: usize) -> String {
+        let mut text: Vec<String> = Vec::new();
+        for i in 0..words {
+            if i > 0 && rng.below(6) == 0 {
+                let again = text[rng.below(i)].clone();
+                text.push(again);
+                continue;
+            }
+            let script = rng.below(LETTERS.len());
+            // A letter first, so that the line is never read as a list or a quote.
+            let mut word = if i == 0 || rng.below(3) > 0 {
+                rng.pick(LETTERS[script]).to_owned()
+            } else {
+                rng.pick(&OTHERS).to_owned()
+            };
+            if rng.below(8) == 0 {
+                word.push_str(rng.pick(&OTHERS));
+            }
+            if i > 0 && rng.below(10) == 0 {
+                word = format!("({word})");
+            }
+            word.push_str(rng.pick(&ENDINGS));
+            text.push(word);
+        }
+        text.join(" ")
+    }
 
     #[test]
-    fn every_cursor_position_maps_to_the_chars_of_its_glyph() {
+    fn a_full_selection_of_random_text_copies_the_source() {
+        let ctx = Context::default();
+        FontManager::new().apply_to_context(&ctx, None, None);
+        let mut rng = Rng(0x5EED_CAFE);
+        let mut mapped = 0;
+        for _batch in 0..10 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for _ in 0..100 {
+                    let words = 1 + rng.below(12);
+                    let mut text = random_text(&mut rng, words);
+                    if rng.below(8) == 0 {
+                        text = format!("{text}\n{}", random_text(&mut rng, 3));
+                    }
+                    let format = TextFormat::simple(FontId::proportional(14.0), Color32::BLACK);
+                    let dir = [TextDir::Ltr, TextDir::Rtl][rng.below(2)];
+                    // Narrow enough to wrap, wide enough for the longest word.
+                    let width = [240.0, 420.0, f32::INFINITY][rng.below(3)];
+                    let (job, map) = ui.fonts_mut(|f| {
+                        let span = StyledSpan::new(text.clone(), format);
+                        bidi::build_bidi_layout_job_mapped(
+                            f,
+                            &[span],
+                            width,
+                            DirHint::Auto,
+                            dir,
+                            None,
+                        )
+                    });
+                    let Some(map) = map else { continue };
+                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    let aligned = align(ui, &galley).expect(&text);
+                    let mut plugin = BidiCopy::default();
+                    let markers = plugin.register(&aligned, &map).expect(&text);
+                    let copied = plugin.resolve(&markers).expect(&text);
+                    assert_eq!(copied, text, "{dir:?} at {width}");
+                    assert!(copied.chars().all(|c| u32::from(c) < FIRST_MARKER));
+                    mapped += 1;
+                }
+            });
+            output.textures_delta.clear();
+        }
+        assert!(mapped > 700, "only {mapped} rounds were reordered");
+    }
+
+    #[test]
+    fn aligned_galleys_have_one_position_per_char_and_paint_the_same() {
         let ctx = Context::default();
         FontManager::new().apply_to_context(&ctx, None, None);
         for text in [
             "مرحبا بالعالم",
             "مَرْحَبًا بِكُمْ",
-            "لا إله، سلام",
+            "لا إله، سلامٌ للآن",
             "می\u{200C}شود کتاب\u{200C}ها",
             "שָׁלוֹם עוֹלָם",
-            "السعر ١٢٣ ريال (جديد)",
-            "بب اا",
+            "السعر ١٢٣ ريال (جديد) كيف؟",
+            "Hello ❤️ ❤️ مرحبا and goodbye",
+            "שלום❤️ ❤️ 👨\u{200D}👩\u{200D}👧 👍🏽 🇸🇦🇸🇦",
             "The discount is ٥٠٪ for all customers today",
             "a مرحبا b ١٬٢٣٤٫٥ c",
             "سطر\nثان",
@@ -424,32 +799,29 @@ mod tests {
             for dir in [TextDir::Ltr, TextDir::Rtl] {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let format = TextFormat::simple(FontId::proportional(16.0), Color32::BLACK);
-                    let (job, map) = bidi::layout_ui_text_mapped(text, format, dir);
-                    assert_eq!(job.text.chars().count(), map.chars.len(), "{text:?}");
+                    let (job, _) = bidi::layout_ui_text_mapped(text, format, dir);
+                    let length = job.text.chars().count();
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    let chars: Vec<char> = galley.job.text.chars().collect();
-                    let glyphs: Vec<Option<char>> = galley
-                        .rows
-                        .iter()
-                        .flat_map(|row| {
-                            let newline = row.ends_with_newline.then_some(None);
-                            row.glyphs.iter().map(|g| Some(g.chr)).chain(newline)
-                        })
-                        .collect();
-                    let positions = chars_per_position(&galley);
-                    assert_eq!(positions.len(), glyphs.len(), "{text:?}");
-                    let mut covered = vec![false; chars.len()];
-                    for (position, glyph) in positions.iter().zip(&glyphs) {
-                        if !position.is_empty() {
-                            let glyph = glyph.unwrap_or('\n');
-                            assert_eq!(chars[position.start], glyph, "{text:?} in {dir:?}");
-                        }
-                        covered[position.clone()].fill(true);
+                    let aligned = align(ui, &galley).expect(text);
+
+                    assert_eq!(aligned.chars.len(), length, "{text:?} in {dir:?}");
+                    assert_eq!(aligned.galley.job.text.chars().count(), length);
+                    assert_eq!(aligned.galley.end().index.0, length, "{text:?} in {dir:?}");
+                    let mut covered = vec![false; length];
+                    for chars in aligned.chars.iter() {
+                        covered[chars.clone()].fill(true);
                     }
-                    assert!(
-                        covered.iter().all(|&c| c),
-                        "{text:?} in {dir:?}: {positions:?}"
-                    );
+                    assert!(covered.iter().all(|&c| c), "{text:?} in {dir:?}");
+                    for (before, after) in galley.rows.iter().zip(&aligned.galley.rows) {
+                        assert_eq!(before.visuals.mesh, after.visuals.mesh, "{text:?}");
+                        let mut x = f32::NEG_INFINITY;
+                        let mut vertex = 0;
+                        for glyph in &after.glyphs {
+                            assert!(glyph.pos.x >= x - 1.0, "{text:?}: cursor order");
+                            assert!(glyph.first_vertex >= vertex, "{text:?}: vertex order");
+                            (x, vertex) = (glyph.pos.x, glyph.first_vertex);
+                        }
+                    }
                 });
                 output.textures_delta.clear();
             }

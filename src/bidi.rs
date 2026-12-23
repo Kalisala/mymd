@@ -111,7 +111,7 @@ pub(crate) fn is_bidi_control(ch: char) -> bool {
 }
 
 #[inline]
-fn is_combining_mark(ch: char) -> bool {
+pub(crate) fn is_combining_mark(ch: char) -> bool {
     bidi_class(ch) == BidiClass::NSM
 }
 
