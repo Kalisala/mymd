@@ -14,7 +14,7 @@ use crate::file_tree::{FileTree, render_file_tree};
 use crate::fonts::{AppliedFonts, FontManager};
 use crate::i18n::{I18n, LocaleRegistry};
 use crate::model::{
-    CsvDelimiter, FileType, StructuredViewMode, ThemePalette, ViewMode, ZoomState,
+    CsvDelimiter, FileType, HeadingAnchor, StructuredViewMode, ThemePalette, ViewMode, ZoomState,
 };
 use crate::preview::PreviewCache;
 use crate::structured::StructuredPreviewCache;
@@ -22,7 +22,8 @@ use crate::tab::Tab;
 use crate::tab_bar::{TabBarState, render_tab_bar};
 use crate::theme::ThemeRegistry;
 use crate::toolbar::{
-    render_disk_conflict_banner, render_status_bar, ui_menu_text, ui_widget_text,
+    render_disk_conflict_banner, render_outline_panel, render_status_bar, ui_menu_text,
+    ui_widget_text,
 };
 use crate::updater::UpdateState;
 
@@ -31,6 +32,7 @@ const LOCALES: [&str; 2] = ["en", "ar"];
 
 struct Painted {
     text: String,
+    elided: bool,
     rect: Rect,
     clip: Rect,
 }
@@ -92,6 +94,7 @@ fn collect_text(shape: &Shape, clip: Rect, out: &mut Vec<Painted>) {
         }
         Shape::Text(text) => out.push(Painted {
             text: text.galley.job.text.clone(),
+            elided: text.galley.elided || text.galley.job.text.contains('…'),
             rect: text.galley.rect.translate(text.pos.to_vec2()),
             clip,
         }),
@@ -1194,6 +1197,173 @@ fn a_drag_takes_a_family_emoji_whole_or_not_at_all() {
                 }
             }
             assert!(whole && without, "{text:?}: no drag crossed the emoji");
+        }
+    }
+}
+
+fn heading(level: u8, title: &str, line: usize) -> HeadingAnchor {
+    HeadingAnchor {
+        level,
+        title: title.to_owned(),
+        slug: title.to_lowercase().replace(' ', "-"),
+        byte_offset: line * 16,
+        line,
+    }
+}
+
+#[test]
+fn outline_headings_align_to_start_edge_with_consistent_indentation_in_ltr_and_rtl() {
+    let headings = vec![
+        heading(1, "Welcome to MyMD", 1),
+        heading(2, "Short", 5),
+        heading(2, "Quick Tips & Shortcuts", 10),
+        heading(2, "Interactive Task List", 20),
+        heading(3, "Rust Code Example", 30),
+        heading(2, "مقدمة عربية", 40),
+    ];
+
+    for locale in LOCALES {
+        let probe = Probe::new(locale);
+        let mut panel_rect = Rect::NOTHING;
+        let painted = probe.paint(|ui| {
+            let resp = ui.allocate_ui(Vec2::new(240.0, 400.0), |ui| {
+                render_outline_panel(ui, &headings, 10, &probe.palette, &probe.i18n);
+            });
+            panel_rect = resp.response.rect;
+        });
+
+        let h1 = find(&painted, "Welcome to MyMD");
+        let h2_short = find(&painted, "Short");
+        let h2_active = find(&painted, "Quick Tips & Shortcuts");
+        let h2_long = find(&painted, "Interactive Task List");
+        let h3 = find(&painted, "Rust Code Example");
+        let h2_ar = find(
+            &painted,
+            &bidi::layout_ui_text("مقدمة عربية", TextFormat::default(), TextDir::Rtl).text,
+        );
+
+        if probe.dir().is_rtl() {
+            // All H2 headings share the exact same right edge regardless of text length or script.
+            for other in [h2_active, h2_long, h2_ar] {
+                assert!(
+                    (h2_short.rect.right() - other.rect.right()).abs() <= 0.5,
+                    "RTL H2 headings misaligned: short={:?}, other={:?}",
+                    h2_short.rect,
+                    other.rect
+                );
+            }
+            assert!(
+                (h1.rect.right() - h2_short.rect.right() - 12.0).abs() <= 0.5,
+                "RTL H2 indent expected 12px from H1: h1={:?}, h2={:?}",
+                h1.rect,
+                h2_short.rect
+            );
+            assert!(
+                (h2_short.rect.right() - h3.rect.right() - 12.0).abs() <= 0.5,
+                "RTL H3 indent expected 12px from H2: h2={:?}, h3={:?}",
+                h2_short.rect,
+                h3.rect
+            );
+            assert!(h1.rect.right() <= panel_rect.right());
+        } else {
+            // All H2 headings share the exact same left edge regardless of text length or script.
+            for other in [h2_active, h2_long, h2_ar] {
+                assert!(
+                    (h2_short.rect.left() - other.rect.left()).abs() <= 0.5,
+                    "LTR H2 headings misaligned: short={:?}, other={:?}",
+                    h2_short.rect,
+                    other.rect
+                );
+            }
+            assert!(
+                (h2_short.rect.left() - h1.rect.left() - 12.0).abs() <= 0.5,
+                "LTR H2 indent expected 12px from H1: h1={:?}, h2={:?}",
+                h1.rect,
+                h2_short.rect
+            );
+            assert!(
+                (h3.rect.left() - h2_short.rect.left() - 12.0).abs() <= 0.5,
+                "LTR H3 indent expected 12px from H2: h2={:?}, h3={:?}",
+                h2_short.rect,
+                h3.rect
+            );
+            assert!(
+                (h1.rect.left() - (panel_rect.left() + 10.0)).abs() <= 1.0,
+                "LTR H1 should anchor at start padding 10px: panel={:?}, h1={:?}",
+                panel_rect,
+                h1.rect
+            );
+        }
+    }
+}
+
+#[test]
+fn outline_normalizes_relative_depth_and_truncates_long_headings_without_overflow() {
+    let headings = vec![
+        heading(2, "Section Start", 1),
+        heading(
+            3,
+            "A very long English heading title that must truncate cleanly with an ellipsis inside a narrow sidebar",
+            10,
+        ),
+        heading(
+            3,
+            "عنوان عربي طويل جدا يجب أن يتم اختصاره بشكل صحيح مع علامة الحذف داخل الشريط الجانبي الضيق",
+            20,
+        ),
+    ];
+
+    for locale in LOCALES {
+        let probe = Probe::new(locale);
+        let mut panel_rect = Rect::NOTHING;
+        let painted = probe.paint(|ui| {
+            let resp = ui.allocate_ui(Vec2::new(180.0, 300.0), |ui| {
+                render_outline_panel(ui, &headings, 1, &probe.palette, &probe.i18n);
+            });
+            panel_rect = resp.response.rect;
+        });
+
+        let root = find(&painted, "Section Start");
+        let long_en = find(&painted, "A very long");
+        let long_ar = find(&painted, "عنوان");
+
+        // H2 is the minimum level in this doc, so it sits at depth 0 (10px from start edge).
+        if probe.dir().is_rtl() {
+            assert!(
+                ((panel_rect.right() - 10.0) - root.rect.right()).abs() <= 1.5,
+                "RTL min-level heading should have depth 0: panel={:?}, root={:?}",
+                panel_rect,
+                root.rect
+            );
+        } else {
+            assert!(
+                (root.rect.left() - (panel_rect.left() + 10.0)).abs() <= 1.5,
+                "LTR min-level heading should have depth 0: panel={:?}, root={:?}",
+                panel_rect,
+                root.rect
+            );
+            assert!(
+                (long_en.rect.left() - root.rect.left() - 12.0).abs() <= 1.0,
+                "LTR H3 should indent 12px from H2 root: root={:?}, h3={:?}",
+                root.rect,
+                long_en.rect
+            );
+        }
+
+        // Both overflowing headings must truncate with an ellipsis and stay inside the panel.
+        for item in [long_en, long_ar] {
+            assert!(
+                item.elided,
+                "{locale}: expected ellipsis truncation for {:?}",
+                item.text
+            );
+            assert!(
+                item.rect.left() >= panel_rect.left() && item.rect.right() <= panel_rect.right(),
+                "{locale}: truncated heading {:?} overflowed panel {:?} (painted {:?})",
+                item.text,
+                panel_rect,
+                item.rect
+            );
         }
     }
 }

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui::containers::menu::MenuConfig;
-use egui::text::LayoutJob;
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Atom, AtomKind, AtomPaintArgs, Button, Color32, CornerRadius, FontId, Frame, Id,
+    Atom, AtomKind, AtomPaintArgs, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Id,
     IntoSizedResult, Label, Margin, Modal, Order, Popup, PopupCloseBehavior, Rect, RectAlign,
-    RichText, ScrollArea, Sense, SizedAtomKind, Stroke, TextFormat, TextWrapMode, Ui, UiKind,
+    RichText, ScrollArea, Sense, SizedAtomKind, Stroke, TextFormat, Ui, UiKind,
     UiStackInfo, Vec2, WidgetText, pos2, vec2,
 };
 
@@ -5364,6 +5364,55 @@ fn toolbar_separator(ui: &mut Ui, color: Color32, height: f32) {
     );
 }
 
+/// Build a single-line, ellipsis-truncated, BiDi-aware galley for an Outline row.
+fn outline_galley(
+    ui: &Ui,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    text_dir: TextDir,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    if !needs_ui_bidi_shaping(text, text_dir) {
+        let mut job = LayoutJob::single_section(
+            text.to_owned(),
+            TextFormat::simple(font_id, color),
+        );
+        job.wrap = TextWrapping {
+            max_width,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        return ui.fonts_mut(|f| f.layout_job(job));
+    }
+
+    let full = ui_galley(ui, text, font_id.clone(), color, text_dir);
+    if full.size().x <= max_width {
+        return full;
+    }
+
+    // Truncate in logical grapheme-safe order before BiDi shaping so RTL headings preserve their
+    // beginning and place the ellipsis at the logical end.
+    let mut lo = 0usize;
+    let mut hi = text.chars().count();
+    let mut best: Option<Arc<egui::Galley>> = None;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prefix = bidi::truncate_grapheme_safe(text, mid).trim_end();
+        let candidate = format!("{prefix}…");
+        let galley = ui_galley(ui, &candidate, font_id.clone(), color, text_dir);
+        if galley.size().x <= max_width {
+            lo = mid;
+            best = Some(galley);
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    best.unwrap_or_else(|| ui_galley(ui, "…", font_id, color, text_dir))
+}
+
 /// Render the collapsible Outline (Table of Contents) panel.
 pub fn render_outline_panel(
     ui: &mut Ui,
@@ -5372,6 +5421,10 @@ pub fn render_outline_panel(
     palette: &ThemePalette,
     i18n: &I18n,
 ) -> Option<ToolbarAction> {
+    const BASE_PAD_START: f32 = 10.0;
+    const PAD_END: f32 = 8.0;
+    const INDENT_STEP: f32 = 12.0;
+
     let mut action = None;
     let ui_dir = i18n.direction();
     let is_rtl = ui_dir.is_rtl();
@@ -5392,8 +5445,16 @@ pub fn render_outline_panel(
     let active_idx = headings
         .iter()
         .rposition(|h| h.line <= active_line);
+    let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
+    let row_h = if is_rtl { 26.0 } else { 25.0 };
+
     let accent = palette.ui.accent.to_color32();
     let active_bg = lerp_color(palette.ui.bg_panel.to_color32(), accent, 0.12);
+    let hover_bg = palette.ui.hover_bg.to_color32();
+    let text_primary = palette.ui.text_primary.to_color32();
+    let text_muted = palette.ui.text_muted.to_color32();
+    let text_secondary = lerp_color(text_muted, text_primary, 0.45);
+    let guide_color = palette.ui.border.to_color32().gamma_multiply(0.35);
 
     ScrollArea::vertical()
         .id_salt("mymd_outline_scroll")
@@ -5403,126 +5464,150 @@ pub fn render_outline_panel(
 
             for (idx, heading) in headings.iter().enumerate() {
                 let is_active = active_idx == Some(idx);
-                let indent = (heading.level.saturating_sub(1) as f32) * 12.0;
+                let depth = heading.level.saturating_sub(min_level) as usize;
+                if idx > 0 && depth == 0 {
+                    ui.add_space(2.0);
+                }
+
                 let title_text = if heading.title.trim().is_empty() {
                     i18n.t("outline.untitled")
                 } else {
                     heading.title.as_str()
                 };
 
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 24.0),
-                    bidi::row_layout(is_rtl),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(indent);
-                        let font_size = match heading.level {
-                            1 => 13.0,
-                            2 => 12.5,
-                            _ => 12.0,
-                        };
-                        let color = if is_active {
-                            accent
-                        } else if heading.level == 1 {
-                            palette.ui.text_primary.to_color32()
+                let row_w = ui.available_width().max(48.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                if ui.is_rect_visible(rect) {
+                    let painter = ui.painter();
+                    let bg = if is_active {
+                        active_bg
+                    } else if resp.hovered() {
+                        hover_bg
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        painter.rect_filled(rect, CornerRadius::same(5), bg);
+                    }
+
+                    // Active rail anchored flush to the panel's start edge.
+                    if is_active {
+                        let indicator = if is_rtl {
+                            Rect::from_min_max(
+                                pos2(rect.right() - 4.0, rect.top() + 4.0),
+                                pos2(rect.right() - 1.5, rect.bottom() - 4.0),
+                            )
                         } else {
-                            palette.ui.text_muted.to_color32()
+                            Rect::from_min_max(
+                                pos2(rect.left() + 1.5, rect.top() + 4.0),
+                                pos2(rect.left() + 4.0, rect.bottom() - 4.0),
+                            )
                         };
+                        painter.rect_filled(indicator, CornerRadius::same(1), accent);
+                    }
 
-                        let resp = if is_rtl {
-                            let row_w = ui.available_width().max(24.0);
-                            let (rect, resp) =
-                                ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
-                            if ui.is_rect_visible(rect) {
-                                let bg = if is_active {
-                                    active_bg
-                                } else if resp.hovered() {
-                                    palette.ui.hover_bg.to_color32()
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                if bg != Color32::TRANSPARENT {
-                                    ui.painter()
-                                        .rect_filled(rect, CornerRadius::same(5), bg);
-                                }
-                                if is_active {
-                                    let indicator = Rect::from_min_max(
-                                        pos2(rect.right() - 3.5, rect.top() + 4.0),
-                                        pos2(rect.right() - 1.0, rect.bottom() - 4.0),
-                                    );
-                                    ui.painter()
-                                        .rect_filled(indicator, CornerRadius::same(2), accent);
-                                }
-                                let heading_dir = bidi::detect_paragraph_dir(
-                                    title_text,
-                                    DirHint::Auto,
-                                    ui_dir,
-                                );
-                                let galley = ui_galley(
-                                    ui,
-                                    title_text,
-                                    FontId::proportional(font_size),
-                                    color,
-                                    heading_dir,
-                                );
-                                let clip = Rect::from_min_max(
-                                    pos2(rect.left() + 6.0, rect.top()),
-                                    pos2(rect.right() - 8.0, rect.bottom()),
-                                );
-                                ui.painter()
-                                    .with_clip_rect(ui.clip_rect().intersect(clip))
-                                    .galley(
-                                        pos2(
-                                            rect.right() - 8.0 - galley.size().x,
-                                            rect.center().y - galley.size().y * 0.5,
-                                        ),
-                                        galley,
-                                        color,
-                                    );
-                            }
-                            resp
+                    let max_indent = (rect.width() * 0.40).min(60.0);
+                    let indent = ((depth as f32) * INDENT_STEP).min(max_indent);
+
+                    // Subtle vertical hierarchy guide lines inside nested rows.
+                    if depth >= 1 {
+                        let text_start = if is_rtl {
+                            rect.right() - BASE_PAD_START - indent
                         } else {
-                            let widget_text = ui_widget_text(
-                                title_text,
-                                FontId::proportional(font_size),
-                                color,
-                                ui_dir,
-                            );
-                            let btn = Button::new(widget_text)
-                                .fill(if is_active {
-                                    active_bg
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(5))
-                                .wrap_mode(TextWrapMode::Truncate);
-
-                            let resp = ui.add_sized(vec2(ui.available_width(), 24.0), btn);
-                            if is_active {
-                                let indicator = Rect::from_min_max(
-                                    pos2(resp.rect.left() + 1.0, resp.rect.top() + 4.0),
-                                    pos2(resp.rect.left() + 3.5, resp.rect.bottom() - 4.0),
-                                );
-                                ui.painter()
-                                    .rect_filled(indicator, CornerRadius::same(2), accent);
-                            }
-                            resp
+                            rect.left() + BASE_PAD_START + indent
                         };
-
-                        let line_str = heading.line.to_string();
-                        let tooltip = i18n.tf(
-                            "outline.line_tooltip",
-                            &[("line", &line_str), ("title", title_text)],
-                        );
-                        if with_tooltip(resp, &tooltip, ui_dir).clicked() {
-                            action = Some(ToolbarAction::JumpToHeading {
-                                slug: heading.slug.clone(),
-                                byte_offset: heading.byte_offset,
-                            });
+                        for g in 0..depth {
+                            let gx = if is_rtl {
+                                (rect.right() - BASE_PAD_START - (g as f32) * INDENT_STEP - 4.0)
+                                    .round()
+                                    - 0.5
+                            } else {
+                                (rect.left() + BASE_PAD_START + (g as f32) * INDENT_STEP + 4.0)
+                                    .round()
+                                    + 0.5
+                            };
+                            let inside_gutter = if is_rtl {
+                                gx > text_start + 2.0
+                            } else {
+                                gx < text_start - 2.0
+                            };
+                            if inside_gutter {
+                                painter.vline(
+                                    gx,
+                                    rect.top()..=rect.bottom(),
+                                    Stroke::new(1.0, guide_color),
+                                );
+                            }
                         }
-                    },
+                    }
+
+                    let font_size = match depth {
+                        0 => 13.0,
+                        1 => 12.5,
+                        _ => 12.0,
+                    };
+                    let color = if is_active {
+                        accent
+                    } else if resp.hovered() {
+                        text_primary
+                    } else if depth == 0 {
+                        text_primary
+                    } else if depth == 1 {
+                        text_secondary
+                    } else {
+                        text_muted
+                    };
+
+                    let max_text_w = (rect.width() - BASE_PAD_START - PAD_END - indent).max(24.0);
+                    let heading_dir =
+                        bidi::detect_paragraph_dir(title_text, DirHint::Auto, ui_dir);
+                    let galley = outline_galley(
+                        ui,
+                        title_text,
+                        FontId::proportional(font_size),
+                        color,
+                        heading_dir,
+                        max_text_w,
+                    );
+
+                    let (text_clip, text_x) = if is_rtl {
+                        (
+                            Rect::from_min_max(
+                                pos2(rect.left() + PAD_END, rect.top()),
+                                pos2(rect.right() - BASE_PAD_START - indent, rect.bottom()),
+                            ),
+                            rect.right() - BASE_PAD_START - indent - galley.size().x,
+                        )
+                    } else {
+                        (
+                            Rect::from_min_max(
+                                pos2(rect.left() + BASE_PAD_START + indent, rect.top()),
+                                pos2(rect.right() - PAD_END, rect.bottom()),
+                            ),
+                            rect.left() + BASE_PAD_START + indent,
+                        )
+                    };
+                    let text_y = rect.center().y - galley.size().y * 0.5;
+                    painter
+                        .with_clip_rect(ui.clip_rect().intersect(text_clip))
+                        .galley(pos2(text_x, text_y), galley, color);
+                }
+
+                let line_str = heading.line.to_string();
+                let tooltip = i18n.tf(
+                    "outline.line_tooltip",
+                    &[("line", &line_str), ("title", title_text)],
                 );
+                if with_tooltip(resp, &tooltip, ui_dir).clicked() {
+                    action = Some(ToolbarAction::JumpToHeading {
+                        slug: heading.slug.clone(),
+                        byte_offset: heading.byte_offset,
+                    });
+                }
             }
         });
 

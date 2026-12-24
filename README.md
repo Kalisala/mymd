@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.8.7-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.9.0-blue">
   <img alt="Rust Edition" src="https://img.shields.io/badge/Rust-2024-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
@@ -57,7 +57,7 @@
   - **Edit Area**: Restricted strictly to equal-width (monospace) system fonts verified from SFNT `cmap`/`hhea`/`hmtx` tables.
   - **Preview Area**: Supports any usable installed system text font (with automatic bold face pairing), in-memory monochrome bitmap stripping so outline tinting always works, and automatic visual-height + vertical-metric baseline normalization against inline code pills.
 - **8 Built-In Themes + Custom JSON Themes**: `One Dark`, `Catppuccin Mocha`, `Tokyo Night`, `Dracula`, `Nord`, `GitHub Light`, `Catppuccin Latte`, and `Solarized Light`, plus JSON theme import/export and native Windows DWM dark/light titlebar synchronization.
-- **6 Shipped Locales**: English (`en`), Traditional Chinese (`zh-TW`), Japanese (`ja`), Spanish (`es`), French (`fr`), and German (`de`), backed by externalizable TOML locale files.
+- **8 Shipped Locales & Full RTL / BiDi Support**: English (`en`), Traditional Chinese (`zh-TW`), Japanese (`ja`), Spanish (`es`), French (`fr`), German (`de`), Arabic (`ar`), and Hebrew (`he`), backed by externalizable TOML locale files, with dual-axis BiDi text shaping, mirrored RTL chrome and icons, per-tab content direction (`Auto` / `LTR` / `RTL`), and RTL-aware preview, HTML/PDF export, Mermaid, and selection/copy.
 
 ### Lightweight Native Packaging & Auto-Updates
 - **Single-Binary Release**: Static CRT, `opt-level = "z"`, fat LTO, and stripped symbols keep the Windows executable around ~3.4 MB MSI.
@@ -148,7 +148,7 @@ MyMD stores settings, custom themes, and custom locale files under the platform 
 ```text
 mymd/
 ├── assets/               # App icon and SVG UI icons
-├── locales/              # Built-in TOML locales (en, zh-TW, ja, es, fr, de)
+├── locales/              # Built-in TOML locales (en, zh-TW, ja, es, fr, de, ar, he)
 ├── src/
 │   ├── app.rs            # Main eframe application shell & global shortcuts
 │   ├── config.rs         # Persistent JSON configuration & recent files
