@@ -548,6 +548,8 @@ struct Preview {
     probe: Probe,
     cache: PreviewCache,
     markdown: String,
+    /// A text field above the preview, as the editor is in split view.
+    field: Option<String>,
     /// Tells the cache that `markdown` changed.
     version: u64,
     frame: u32,
@@ -568,6 +570,7 @@ impl Preview {
             probe,
             cache,
             markdown: markdown.to_owned(),
+            field: None,
             version: 1,
             frame: 0,
         }
@@ -585,10 +588,14 @@ impl Preview {
             probe,
             cache,
             markdown,
+            field,
             version,
             ..
         } = self;
         let mut output = probe.ctx.run_ui(input, |ui| {
+            if let Some(field) = field {
+                ui.add(egui::TextEdit::singleline(field).id(egui::Id::unique("field")));
+            }
             cache.render(
                 ui,
                 markdown,
@@ -676,6 +683,22 @@ impl Preview {
         let copied = self.copy();
         assert_eq!(settled.as_deref(), Some(copied.as_str()), "Copy menu text");
         copied
+    }
+
+    /// Press at `from`, then Copy at every pixel of the way to `to`, as the highlight grows.
+    fn copies_along(&mut self, from: Pos2, to: Pos2) -> Vec<String> {
+        self.run(vec![egui::Event::PointerMoved(from)]);
+        self.run(vec![Self::button(from, true)]);
+        let step = (to.x - from.x).signum();
+        let copies = (0..=(to.x - from.x).abs().ceil() as u16)
+            .map(|i| {
+                let at = Pos2::new(from.x + step * f32::from(i), from.y);
+                self.run(vec![egui::Event::PointerMoved(at)]);
+                self.copy()
+            })
+            .collect();
+        self.run(vec![Self::button(to, false)]);
+        copies
     }
 
     fn drag_copy(&mut self, start: Pos2, end: Pos2) -> String {
@@ -1010,10 +1033,167 @@ fn dragging_over_random_paragraphs_copies_the_source() {
             preview.run(vec![Preview::button(outside, false)]);
             preview.frame += 20;
             let lines = preview.lines();
-            // Ending below the text also takes zero-width glyphs at the end of the last row.
-            let below = Pos2::new(lines[lines.len() - 1].end().x, SCREEN.y - 2.0);
-            let copied = preview.drag_copy(lines[0].before(0), below);
+            let (first, last) = (&lines[0], &lines[lines.len() - 1]);
+            let copied = preview.drag_copy(first.before(0), last.end());
             assert_eq!(copied, preview.markdown, "round {round} in the {locale} UI");
+        }
+    }
+}
+
+/// Points at both ends of `text` on the line that shows it, given from left to right.
+fn ends_of(lines: &[Line], text: &str) -> (Pos2, Pos2) {
+    for line in lines {
+        let shown: String = line.0.iter().map(|g| g.0).collect();
+        if let Some(at) = shown.find(text) {
+            let first = shown[..at].chars().count();
+            return (
+                line.before(first),
+                line.after(first + text.chars().count() - 1),
+            );
+        }
+    }
+    panic!("{text:?} is not on screen");
+}
+
+#[test]
+fn copy_menu_has_the_text_of_plain_labels_beside_right_to_left_ones() {
+    let document =
+        "Plain English paragraph\n\n- a list item here\n\n```\nlet code = 1;\n```\n\nمرحبا بالعالم";
+    let arabic_as_shown: String = "مرحبا بالعالم".chars().rev().collect();
+    for locale in LOCALES {
+        for (shown, expected) in [
+            ("Plain English paragraph", "Plain English paragraph"),
+            ("a list item here", "a list item here"),
+            ("let code = 1;", "let code = 1;"),
+            (arabic_as_shown.as_str(), "مرحبا بالعالم"),
+        ] {
+            let mut preview = Preview::new(locale, document);
+            let (start, end) = ends_of(&preview.lines(), shown);
+            // `drag_copy` also compares the Copy menu's text with this.
+            assert_eq!(preview.drag_copy(start, end), expected, "{locale} UI");
+        }
+    }
+}
+
+#[test]
+fn copy_menu_never_takes_the_text_of_a_focused_field() {
+    let mut preview = Preview::new("en", "Plain English paragraph\n\nمرحبا بالعالم");
+    preview.field = Some("typed in a field".to_owned());
+    preview.lines();
+    let id = egui::Id::unique("field");
+    let mut state = egui::TextEdit::load_state(&preview.probe.ctx, id).unwrap_or_default();
+    let typed =
+        egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(5));
+    state.cursor.set_char_range(Some(typed));
+    state.store(&preview.probe.ctx, id);
+    preview
+        .probe
+        .ctx
+        .memory_mut(|memory| memory.request_focus(id));
+    let (start, end) = ends_of(&preview.lines(), "Plain English paragraph");
+
+    let mut settled = Vec::new();
+    for events in [
+        vec![egui::Event::PointerMoved(start)],
+        vec![Preview::button(start, true)],
+        vec![egui::Event::PointerMoved(end)],
+        vec![Preview::button(end, false)],
+        Vec::new(),
+        Vec::new(),
+    ] {
+        for command in preview.run(events).platform_output.commands {
+            match command {
+                egui::OutputCommand::TextSelectionSettled(text) => settled.push(text),
+                egui::OutputCommand::CopyText(text) => panic!("unasked copy of {text:?}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(settled, ["Plain English paragraph"]);
+    // The field kept the focus through all this: it still answers a Copy.
+    assert_eq!(preview.copy(), "typed");
+}
+
+#[test]
+fn every_drag_boundary_copies_the_highlighted_letters() {
+    use std::collections::BTreeSet;
+
+    // Lam and alef are drawn as one shape, and the vowelled line also has marks and ligatures.
+    for text in ["السلام عليكم ولا بأس", "بِسْمِ اللَّهِ الرَّحْمَنِ لَا إِلَٰهَ"]
+    {
+        let chars: Vec<char> = text.chars().collect();
+        // Where a selection may end: before a letter, never before a mark on it.
+        let boundaries: Vec<usize> = (0..=chars.len())
+            .filter(|&i| i == chars.len() || !bidi::is_combining_mark(chars[i]))
+            .collect();
+        for locale in LOCALES {
+            for from_the_right in [true, false] {
+                let mut preview = Preview::new(locale, text);
+                let line = &preview.lines()[0];
+                let (right, left) = (line.end(), line.before(0));
+                let (from, to) = if from_the_right {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+
+                let mut seen = BTreeSet::new();
+                for copied in preview.copies_along(from, to) {
+                    // The text runs right to left: from the right it is selected from its start.
+                    let rest = if from_the_right {
+                        text.strip_prefix(&copied)
+                    } else {
+                        text.strip_suffix(&copied)
+                    };
+                    assert!(rest.is_some(), "copied {copied:?} of {text:?} in {locale}");
+                    seen.insert(copied.chars().count());
+                }
+                // Every letter boundary is reachable, and nothing else is.
+                let expected: BTreeSet<usize> = boundaries
+                    .iter()
+                    .map(|&i| if from_the_right { i } else { chars.len() - i })
+                    .filter(|&len| len > 0)
+                    .collect();
+                assert_eq!(seen, expected, "{text:?} in the {locale} UI");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drag_takes_a_family_emoji_whole_or_not_at_all() {
+    const FAMILY: &str = "👨\u{200D}👩\u{200D}👧";
+    for text in [
+        format!("final {FAMILY} مرحبا"),
+        format!("مرحبا final {FAMILY}"),
+        format!("مرحبا {FAMILY} بالعالم"),
+        // The only right-to-left text is one letter, so nothing is reordered within a section.
+        format!("final {FAMILY} و"),
+    ] {
+        for locale in LOCALES {
+            // Over both directions, some selections must have the emoji and some not.
+            let (mut whole, mut without) = (false, false);
+            for leftwards in [false, true] {
+                let mut preview = Preview::new(locale, &text);
+                let line = &preview.lines()[0];
+                let (left, right) = (line.before(0), line.end());
+                let (from, to) = if leftwards {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+
+                for copied in preview.copies_along(from, to) {
+                    let parts = copied.chars().filter(|&c| FAMILY.contains(c)).count();
+                    assert!(
+                        parts == 0 || copied.contains(FAMILY),
+                        "copied {copied:?} of {text:?} in the {locale} UI"
+                    );
+                    whole |= parts > 0;
+                    without |= parts == 0;
+                }
+            }
+            assert!(whole && without, "{text:?}: no drag crossed the emoji");
         }
     }
 }

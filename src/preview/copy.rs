@@ -145,11 +145,18 @@ impl Plugin for BidiCopy {
 
     // Runs after egui's `LabelSelectionState`, which was added first and emits the copied text.
     fn on_end_pass(&mut self, ui: &mut Ui) {
+        let selected = has_label_selection(ui.ctx());
         // Without a copy in this pass, label text was read as it is shown.
-        let report_again =
-            !self.capturing && !self.aligned.is_empty() && has_label_selection(ui.ctx());
+        let report_again = !self.capturing && !self.aligned.is_empty() && selected;
         let mut dropped = false;
         ui.ctx().output_mut(|output| {
+            // A focused text field answers an added Copy event too. egui adds the label
+            // selection's copy at the end of the pass, after those of all widgets.
+            let mut copies = output
+                .commands
+                .iter()
+                .filter(|command| matches!(command, OutputCommand::CopyText(_)))
+                .count();
             output.commands.retain_mut(|command| match command {
                 OutputCommand::TextSelectionSettled(_) if report_again => {
                     dropped = true;
@@ -157,8 +164,14 @@ impl Plugin for BidiCopy {
                 }
                 OutputCommand::CopyText(text) if self.reporting => {
                     // The added Copy event must not reach the clipboard.
-                    let report = self.resolve(text).map(OutputCommand::TextSelectionSettled);
-                    report.map(|report| *command = report).is_some()
+                    copies -= 1;
+                    if copies > 0 || !selected {
+                        return false;
+                    }
+                    // Text of labels that were never reordered holds no markers.
+                    let logical = self.resolve(text).unwrap_or_else(|| std::mem::take(text));
+                    *command = OutputCommand::TextSelectionSettled(logical);
+                    true
                 }
                 OutputCommand::CopyText(text) | OutputCommand::TextSelectionSettled(text) => {
                     if let Some(logical) = self.resolve(text) {
@@ -363,7 +376,8 @@ fn align(ui: &Ui, galley: &Arc<Galley>) -> Option<Aligned> {
         .sections
         .iter()
         .any(|section| text_of(section).is_some_and(is_reordered));
-    if positions == length && !reordered {
+    // A joined emoji sequence has one position per char as it is, but a selection could end inside.
+    if positions == length && !reordered && !job.text.contains('\u{200D}') {
         return Some(Aligned {
             galley: Arc::clone(galley),
             chars: (0..length).map(|i| i..i + 1).collect(),
@@ -402,8 +416,13 @@ fn align(ui: &Ui, galley: &Arc<Galley>) -> Option<Aligned> {
                     .map(|_| counts.next().map(|run| shaped(run).len()))
                     .collect::<Option<_>>()?;
                 let shaped = shaped(run);
-                // The glyphs show the clusters in reverse.
-                let order = clusters.iter().rev().flat_map(|cluster| cluster.clone());
+                // The glyphs show the letters last to first, also those of one cluster: in lam
+                // and alef, the alef is on the left.
+                let order: Vec<usize> = letters(&section_chars)
+                    .into_iter()
+                    .rev()
+                    .flatten()
+                    .collect();
                 if each.iter().sum::<usize>() == shaped.len() {
                     let mut rest = shaped;
                     for (cluster, &count) in clusters.iter().zip(&each).rev() {
@@ -411,12 +430,16 @@ fn align(ui: &Ui, galley: &Arc<Galley>) -> Option<Aligned> {
                         rest = after;
                         let first = glyphs.len();
                         glyphs.extend(fitted(own, cluster.len())?);
-                        place_cursors(&mut glyphs[first..], &section_chars[cluster.clone()]);
+                        let shown: Vec<char> = order[first - start..][..cluster.len()]
+                            .iter()
+                            .map(|&i| section_chars[i])
+                            .collect();
+                        place_cursors(&mut glyphs[first..], &shown);
                     }
                 } else {
                     // The font merged or split glyphs across letters: the letters share the
                     // width of the whole section.
-                    let shown: Vec<char> = order.clone().map(|i| section_chars[i]).collect();
+                    let shown: Vec<char> = order.iter().map(|&i| section_chars[i]).collect();
                     glyphs.extend(fitted(shaped, shown.len())?);
                     place_cursors(&mut glyphs[start..], &shown);
                 }
@@ -429,12 +452,9 @@ fn align(ui: &Ui, galley: &Arc<Galley>) -> Option<Aligned> {
                     return None;
                 }
                 glyphs.extend(fitted(run, section_chars.len())?);
-                for cluster in clusters(&section_chars) {
-                    if cluster.len() > 1 {
-                        place_cursors(
-                            &mut glyphs[start..][cluster.clone()],
-                            &section_chars[cluster],
-                        );
+                for letter in letters(&section_chars) {
+                    if letter.len() > 1 {
+                        place_cursors(&mut glyphs[start..][letter.clone()], &section_chars[letter]);
                     }
                 }
                 for (i, &c) in section_chars.iter().enumerate() {
@@ -461,37 +481,52 @@ fn is_reordered(text: &str) -> bool {
     text.chars().nth(1).is_some() && bidi::shapes_rtl(text)
 }
 
-/// Each letter with its marks, variation selectors and joiners, as ranges of `chars`. Lam and
-/// alef stay together, being one glyph in most fonts.
-fn clusters(chars: &[char]) -> Vec<Range<usize>> {
-    let mut clusters: Vec<Range<usize>> = Vec::new();
-    for (i, &c) in chars.iter().enumerate() {
-        let attached = is_attached(c);
-        let alef = matches!(c, '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0627}');
-        match clusters.last_mut() {
-            Some(cluster)
-                if attached
-                    || (alef
-                        && chars[cluster.start] == '\u{0644}'
-                        && chars[cluster.start + 1..i]
-                            .iter()
-                            .all(|&m| bidi::is_combining_mark(m))) =>
-            {
-                cluster.end = i + 1;
-            }
-            _ => clusters.push(i..i + 1),
-        }
-    }
-    clusters
-}
-
-/// Whether the pointer has no business between `c` and the char before it.
-fn is_attached(c: char) -> bool {
+/// Whether the pointer has no business between `chars[i]` and the char before it.
+fn is_attached(chars: &[char], i: usize) -> bool {
+    let c = chars[i];
     bidi::is_combining_mark(c)
         || matches!(
             c,
             '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}'
         )
+        // The next emoji of a sequence held together by a joiner.
+        || (i > 0 && chars[i - 1] == '\u{200D}' && c >= '\u{2600}' && !bidi::is_rtl_script_char(c))
+}
+
+/// Each letter or emoji with all that is attached to it, as ranges of `chars`.
+fn letters(chars: &[char]) -> Vec<Range<usize>> {
+    let mut letters: Vec<Range<usize>> = Vec::new();
+    for i in 0..chars.len() {
+        match letters.last_mut() {
+            Some(letter) if is_attached(chars, i) => letter.end = i + 1,
+            _ => letters.push(i..i + 1),
+        }
+    }
+    letters
+}
+
+/// The letters that are shaped together. Lam and alef are one glyph in many fonts.
+fn clusters(chars: &[char]) -> Vec<Range<usize>> {
+    let mut clusters: Vec<Range<usize>> = Vec::new();
+    for letter in letters(chars) {
+        let alef = matches!(
+            chars[letter.start],
+            '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0627}'
+        );
+        match clusters.last_mut() {
+            Some(cluster)
+                if alef
+                    && chars[cluster.start] == '\u{0644}'
+                    && chars[cluster.start + 1..letter.start]
+                        .iter()
+                        .all(|&mark| bidi::is_combining_mark(mark)) =>
+            {
+                cluster.end = letter.end;
+            }
+            _ => clusters.push(letter),
+        }
+    }
+    clusters
 }
 
 /// Lays out on a row of its own every section of `job` that is not a line break, followed by each
@@ -554,17 +589,19 @@ fn place_cursors(glyphs: &mut [Glyph], chars: &[char]) {
         left = left.min(glyph.pos.x);
         right = right.max(glyph.max_x());
     }
-    let letters = chars.iter().skip(1).filter(|&&c| !is_attached(c)).count() + 1;
-    let share = (right - left) / letters as f32;
-    let mut x = left - share;
-    for (i, (glyph, &c)) in glyphs.iter_mut().zip(chars).enumerate() {
-        if i == 0 || !is_attached(c) {
-            x += share;
-            glyph.pos.x = x;
-            glyph.advance_width = share;
-        } else {
-            glyph.pos.x = x + share / 2.0;
-            glyph.advance_width = 0.0;
+    let letters = letters(chars);
+    let share = (right - left) / letters.len() as f32;
+    for (n, letter) in letters.into_iter().enumerate() {
+        let x = left + share * n as f32;
+        for i in letter.clone() {
+            let Some(glyph) = glyphs.get_mut(i) else {
+                return;
+            };
+            (glyph.pos.x, glyph.advance_width) = if i == letter.start {
+                (x, share)
+            } else {
+                (x + share / 2.0, 0.0)
+            };
         }
     }
 }
