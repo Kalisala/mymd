@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
+use egui::epaint::text::{
+    FallbackRequest, FontInsert, FontPriority, FontProvider, FontTweak, InsertFontFamily,
+};
 use egui::{FontData, FontDefinitions, FontFamily};
-use egui::epaint::text::FontTweak;
 use resvg::usvg::fontdb::{self, Database, Source, Stretch, Style, Weight};
 
 const EDITOR_FAMILY_NAME: &str = "mymd_editor";
@@ -325,6 +327,286 @@ fn hebrew_fallback_font_candidates() -> Vec<PathBuf> {
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
         ],
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CjkRegion {
+    TraditionalChinese,
+    SimplifiedChinese,
+    Japanese,
+    Korean,
+}
+
+fn system_locale_tag() -> Option<String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        }
+        let mut buf = [0u16; 85];
+        // SAFETY: `buf` is a writable stack buffer of 85 UTF-16 code units (`LOCALE_NAME_MAX_LENGTH`).
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 1 {
+            return Some(String::from_utf16_lossy(&buf[..(len as usize - 1)]));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
+                    let tag = trimmed
+                        .split('.')
+                        .next()
+                        .unwrap_or(trimmed)
+                        .replace('_', "-");
+                    return Some(tag);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn cjk_region_from_locale(locale: Option<&str>) -> CjkRegion {
+    let Some(raw) = locale else {
+        return CjkRegion::SimplifiedChinese;
+    };
+    let tag = raw.trim().replace('_', "-").to_ascii_lowercase();
+    if tag.starts_with("ja") {
+        CjkRegion::Japanese
+    } else if tag.starts_with("ko") {
+        CjkRegion::Korean
+    } else if tag.starts_with("zh")
+        && (tag.contains("-hant")
+            || tag.contains("-tw")
+            || tag.contains("-hk")
+            || tag.contains("-mo"))
+    {
+        CjkRegion::TraditionalChinese
+    } else {
+        CjkRegion::SimplifiedChinese
+    }
+}
+
+/// Platform CJK outline font files ordered by regional preference (best first).
+fn cjk_fallback_font_candidates(region: CjkRegion) -> Vec<PathBuf> {
+    let win: &[&str] = match region {
+        CjkRegion::TraditionalChinese => &[
+            "msjh.ttc",
+            "msyh.ttc",
+            "YuGothR.ttc",
+            "malgun.ttf",
+            "mingliu.ttc",
+            "simsun.ttc",
+            "msgothic.ttc",
+        ],
+        CjkRegion::Japanese => &[
+            "YuGothR.ttc",
+            "meiryo.ttc",
+            "msgothic.ttc",
+            "msyh.ttc",
+            "msjh.ttc",
+            "malgun.ttf",
+        ],
+        CjkRegion::Korean => &[
+            "malgun.ttf",
+            "msyh.ttc",
+            "msjh.ttc",
+            "YuGothR.ttc",
+            "meiryo.ttc",
+        ],
+        CjkRegion::SimplifiedChinese => &[
+            "msyh.ttc",
+            "msjh.ttc",
+            "YuGothR.ttc",
+            "malgun.ttf",
+            "meiryo.ttc",
+            "simsun.ttc",
+            "mingliu.ttc",
+            "msgothic.ttc",
+        ],
+    };
+    let other: &[&str] = match region {
+        CjkRegion::TraditionalChinese => &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansTC-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ],
+        CjkRegion::Japanese => &[
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ],
+        CjkRegion::Korean => &[
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansKR-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ],
+        CjkRegion::SimplifiedChinese => &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansTC-Regular.otf",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ],
+    };
+    font_candidates(win, other)
+}
+
+/// Returns `true` for characters whose Unicode script is `Common` (or fullwidth Latin/ASCII)
+/// that `egui_system_font_provider` 0.37 fails to resolve because generic OS families lack them
+/// and only CJK fonts provide their glyphs (e.g. `１；２；３；`, `：＂｜（）`, `、。「」〜`, `￥`, `①`).
+fn needs_cjk_fallback(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2027               // HYPHENATION POINT `‧`
+        | 0x203B             // REFERENCE MARK `※`
+        | 0x2460..=0x24FF    // Enclosed Alphanumerics (`①`..`⑳`)
+        | 0x25CE             // BULLSEYE `◎`
+        | 0x3000..=0x303F    // CJK Symbols and Punctuation (`　`, `、`, `。`, `「`, `」`, `〜`, …)
+        | 0x3200..=0x33FF    // Enclosed CJK Letters & Months, CJK Compatibility
+        | 0xFE10..=0xFE1F    // Vertical Forms
+        | 0xFE30..=0xFE6F    // CJK Compatibility Forms & Small Form Variants
+        | 0xFF00..=0xFFEF    // Halfwidth and Fullwidth Forms (`１`, `；`, `：`, `Ａ`, `￥`, …)
+    )
+}
+
+struct FallbackFontSlot {
+    path: PathBuf,
+    name: String,
+    /// `None` = not read yet; `Some(None)` = unreadable/invalid; `Some(Some(data))` = loaded.
+    loaded: Option<Option<FontData>>,
+}
+
+/// Lazy fallback [`FontProvider`] installed after `eframe`'s `SystemFontProvider`.
+///
+/// `egui_system_font_provider` 0.37 only queries generic families (`Consolas`, `Segoe UI`,
+/// `Times New Roman`, …) for characters whose Unicode script is `Common` — which includes all
+/// fullwidth digits/punctuation (`１；２；３；`, `（`, `）`, `：`, `￥`) and CJK punctuation
+/// (`、`, `。`, `「`, `」`). When a family (typically `Monospace` in the editor) has not yet
+/// discovered a CJK font from a Han character, those characters fall through to `.notdef` tofu.
+/// This provider lazily loads the locale-preferred system CJK outline font on demand.
+struct ScriptlessFallbackFontProvider {
+    slots: Mutex<Vec<FallbackFontSlot>>,
+}
+
+impl ScriptlessFallbackFontProvider {
+    fn for_system() -> Self {
+        let region = cjk_region_from_locale(system_locale_tag().as_deref());
+        Self::for_region(region)
+    }
+
+    fn for_region(region: CjkRegion) -> Self {
+        let mut slots = Vec::new();
+        // Keep at most one primary CJK outline font (first existing on disk) so a miss never
+        // reads multiple ~20 MB CJK collections into memory.
+        if let Some(cjk_path) = cjk_fallback_font_candidates(region)
+            .into_iter()
+            .find(|p| p.is_file())
+        {
+            let file_stem = cjk_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cjk");
+            slots.push(FallbackFontSlot {
+                name: format!("mymd_cjk_fallback:{file_stem}:0"),
+                path: cjk_path,
+                loaded: None,
+            });
+        }
+        Self {
+            slots: Mutex::new(slots),
+        }
+    }
+}
+
+impl FontProvider for ScriptlessFallbackFontProvider {
+    fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
+        let base_char = request.cluster.chars().next()?;
+        if !needs_cjk_fallback(base_char) {
+            return None;
+        }
+        let mut slots = self.slots.lock().ok()?;
+        for slot in slots.iter_mut() {
+            if slot.loaded.is_none() {
+                let loaded = std::fs::read(&slot.path).ok().and_then(|mut raw| {
+                    strip_monochrome_bitmap_tables(&mut raw);
+                    let has_outlines = resolve_sfnt_face_offset(&raw, 0)
+                        .and_then(|off| parse_sfnt_tables(&raw, off))
+                        .is_some_and(|t| t.has_outlines);
+                    has_outlines.then(|| FontData::from_blob(Arc::new(raw), 0))
+                });
+                slot.loaded = Some(loaded);
+            }
+            if let Some(Some(data)) = &slot.loaded
+                && sfnt_face_covers_char(data.bytes(), data.index, base_char)
+            {
+                return Some(FontInsert::new(
+                    &slot.name,
+                    data.clone(),
+                    vec![InsertFontFamily {
+                        family: request.family.clone(),
+                        priority: FontPriority::Lowest,
+                    }],
+                ));
+            }
+        }
+        None
+    }
+}
+
+fn ensure_fallback_font_provider(ctx: &egui::Context) {
+    let id = egui::Id::unique("mymd_scriptless_fallback_font_provider");
+    let already_installed = ctx.data_mut(|d| {
+        let flag = d.get_temp_mut_or_default::<bool>(id);
+        let prev = *flag;
+        *flag = true;
+        prev
+    });
+    if !already_installed {
+        static PROVIDER: OnceLock<Arc<ScriptlessFallbackFontProvider>> = OnceLock::new();
+        let provider = Arc::clone(
+            PROVIDER.get_or_init(|| Arc::new(ScriptlessFallbackFontProvider::for_system())),
+        );
+        ctx.add_font_provider(provider);
+    }
 }
 
 fn font_candidates(windows_files: &[&str], other_paths: &[&str]) -> Vec<PathBuf> {
@@ -734,6 +1016,7 @@ impl FontManager {
         defs.families
             .insert(preview_bold_font_family(), preview_bold_chain);
 
+        ensure_fallback_font_provider(ctx);
         ctx.set_fonts(defs);
 
         // Keep only recently used blobs in cache to bound memory usage.
@@ -1971,5 +2254,129 @@ mod tests {
                 EGUI_ICONS_DATA_KEY,
             ]
         );
+    }
+
+    #[test]
+    fn cjk_region_mapping_distinguishes_hant_hans_ja_and_ko() {
+        assert_eq!(
+            cjk_region_from_locale(Some("zh-TW")),
+            CjkRegion::TraditionalChinese
+        );
+        assert_eq!(
+            cjk_region_from_locale(Some("zh_HK.UTF-8")),
+            CjkRegion::TraditionalChinese
+        );
+        assert_eq!(
+            cjk_region_from_locale(Some("zh-Hant")),
+            CjkRegion::TraditionalChinese
+        );
+        assert_eq!(
+            cjk_region_from_locale(Some("zh-CN")),
+            CjkRegion::SimplifiedChinese
+        );
+        assert_eq!(
+            cjk_region_from_locale(Some("en-US")),
+            CjkRegion::SimplifiedChinese
+        );
+        assert_eq!(cjk_region_from_locale(None), CjkRegion::SimplifiedChinese);
+        assert_eq!(cjk_region_from_locale(Some("ja-JP")), CjkRegion::Japanese);
+        assert_eq!(cjk_region_from_locale(Some("ko-KR")), CjkRegion::Korean);
+    }
+
+    #[test]
+    fn scriptless_fallback_provider_skips_unrelated_chars_without_loading_fonts() {
+        let provider = ScriptlessFallbackFontProvider::for_system();
+        for cluster in ["\u{E000}", "❤", "👨"] {
+            let req = FallbackRequest {
+                cluster,
+                family: &FontFamily::Monospace,
+            };
+            assert!(provider.font_for(&req).is_none());
+        }
+        let slots = provider.slots.lock().unwrap();
+        assert!(
+            slots.iter().all(|s| s.loaded.is_none()),
+            "Unrelated chars must not trigger loading CJK fallback font files"
+        );
+    }
+
+    #[test]
+    fn fullwidth_and_cjk_punctuation_render_without_tofu_in_editor_and_preview() {
+        let mut mgr = FontManager::new();
+        mgr.catalog = SystemFontCatalog::scan_system_fonts();
+        let ctx = egui::Context::default();
+        ctx.set_missing_glyph_policy(egui::epaint::text::MissingGlyphPolicy::Panic);
+
+        let applied = mgr.apply_to_context(&ctx, None, None);
+
+        // Regression test for fullwidth digits/semicolons (`１；２；３；`) and CJK punctuation
+        // rendering as `.notdef` tofu boxes in the editor (`FontFamily::Monospace`) when no Han
+        // character has previously populated that family's fallback chain.
+        let sample = "1;2;3\n\n１；２；３；";
+        let extra_chars = "：＂｜（）、。「」〜～￥Ａ";
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for family in [
+                applied.editor_family.clone(),
+                applied.preview_family.clone(),
+            ] {
+                let font_id = egui::FontId::new(14.5, family.clone());
+                ui.fonts_mut(|f| {
+                    for ch in "１；２；３；".chars().chain(extra_chars.chars()) {
+                        assert!(
+                            f.has_glyph(&font_id, ch),
+                            "Missing glyph for {ch:?} (U+{:04X}) in {family:?}",
+                            ch as u32
+                        );
+                    }
+                    let galley = f.layout_no_wrap(
+                        sample.to_owned(),
+                        font_id.clone(),
+                        egui::Color32::BLACK,
+                    );
+                    assert_eq!(galley.rows.len(), 3);
+                    let row0 = &galley.rows[0].row;
+                    let row2 = &galley.rows[2].row;
+                    assert_eq!(row2.glyphs.len(), 6);
+                    for g in &row2.glyphs {
+                        assert!(
+                            !g.is_color,
+                            "Fallback glyph {:?} in {family:?} rendered as untintable color glyph",
+                            g.chr
+                        );
+                        assert!(
+                            !g.uv_rect.is_nothing(),
+                            "Fallback glyph {:?} in {family:?} produced an empty UV rect",
+                            g.chr
+                        );
+                    }
+                    assert!(
+                        (row0.size.y - row2.size.y).abs() <= 1.0,
+                        "Fullwidth row height drifted from ASCII row in {family:?}: {} vs {}",
+                        row2.size.y,
+                        row0.size.y
+                    );
+                });
+            }
+        });
+        out.textures_delta.clear();
+
+        // Also verify custom system monospace editor font (e.g. Consolas / Courier New).
+        if let Some(mono) = mgr.catalog.editor_fonts().first().cloned() {
+            let applied_custom = mgr.apply_to_context(&ctx, Some(&mono.family), None);
+            assert_eq!(applied_custom.editor_family, editor_font_family());
+            let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let font_id = egui::FontId::new(14.5, applied_custom.editor_family.clone());
+                let galley = ui.fonts_mut(|f| {
+                    f.layout_no_wrap("１；２；３；".to_owned(), font_id, egui::Color32::BLACK)
+                });
+                assert_eq!(galley.rows.len(), 1);
+                assert_eq!(galley.rows[0].row.glyphs.len(), 6);
+                for g in &galley.rows[0].row.glyphs {
+                    assert!(!g.is_color && !g.uv_rect.is_nothing());
+                }
+            });
+            out2.textures_delta.clear();
+        }
     }
 }
